@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - run: helm lint charts/powermap --set database.existingSecret=dummy-db
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set cloudflared.enabled=true --set cloudflared.existingSecret=dummy-cf > /dev/null
 
