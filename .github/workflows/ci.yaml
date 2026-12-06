@@ -13,7 +13,7 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -24,14 +24,14 @@ jobs:
   lua-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lua5.4
       - run: luac5.4 -p flex/power.lua
 
   helm-lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - run: helm lint charts/powermap --set database.existingSecret=dummy-db
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set cloudflared.enabled=true --set cloudflared.existingSecret=dummy-cf > /dev/null
@@ -39,7 +39,7 @@ jobs:
   tofu-validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: opentofu/setup-opentofu@v2
       - working-directory: tofu/cloudflare
         run: tofu fmt -check && tofu init -backend=false && tofu validate
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [rust, lua-check]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build powermap-worker image
         run: docker build -t powermap-worker:ci -f worker/Dockerfile .
       - name: Start PostGIS 18 and run Luxembourg bootstrap
