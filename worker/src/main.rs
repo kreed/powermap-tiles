@@ -153,7 +153,8 @@ async fn main() -> Result<()> {
             };
 
             if !db::is_bootstrapped(&client).await? {
-                info!("database is empty; starting initial bootstrap");
+                info!("database not bootstrapped; starting initial bootstrap");
+                db::drop_dependent_views(&client).await?;
                 let (effective_pbf, should_delete) = match pbf_path {
                     Some(path) => (path, false),
                     None => {
@@ -171,11 +172,13 @@ async fn main() -> Result<()> {
                 if should_delete {
                     let _ = tokio::fs::remove_file(&effective_pbf).await;
                 }
+                db::apply_sql_dir(&client, &cli.sql_dir).await?;
+                db::mark_bootstrapped(&client).await?;
             } else {
-                info!("existing powermap tables detected; skipping bootstrap");
+                info!("completed bootstrap marker detected; skipping bootstrap");
+                db::apply_sql_dir(&client, &cli.sql_dir).await?;
             }
 
-            db::apply_sql_dir(&client, &cli.sql_dir).await?;
             metrics.ready.store(true, Ordering::Relaxed);
             info!("worker ready");
 

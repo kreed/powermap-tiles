@@ -39,11 +39,51 @@ pub async fn ensure_postgis(client: &Client) -> Result<()> {
 }
 
 pub async fn is_bootstrapped(client: &Client) -> Result<bool> {
-    let row = client
-        .query_one("SELECT to_regclass('public.power_line') IS NOT NULL", &[])
+    let has_meta: bool = client
+        .query_one(
+            "SELECT to_regclass('public.powermap_meta') IS NOT NULL",
+            &[],
+        )
         .await
-        .context("failed to check bootstrap state")?;
-    Ok(row.get::<_, bool>(0))
+        .context("failed to check powermap_meta table")?
+        .get(0);
+    if !has_meta {
+        return Ok(false);
+    }
+
+    let completed: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM powermap_meta WHERE key = 'bootstrap_completed_at')",
+            &[],
+        )
+        .await
+        .context("failed to check bootstrap completion marker")?
+        .get(0);
+    Ok(completed)
+}
+
+pub async fn drop_dependent_views(client: &Client) -> Result<()> {
+    client
+        .batch_execute("DROP MATERIALIZED VIEW IF EXISTS power_line_lowzoom;")
+        .await
+        .context("failed to drop dependent views before bootstrap")?;
+    Ok(())
+}
+
+pub async fn mark_bootstrapped(client: &Client) -> Result<()> {
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS powermap_meta (
+                 key   text PRIMARY KEY,
+                 value text NOT NULL
+             );
+             INSERT INTO powermap_meta (key, value)
+             VALUES ('bootstrap_completed_at', now()::text)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
+        )
+        .await
+        .context("failed to record bootstrap completion marker")?;
+    Ok(())
 }
 
 pub fn list_sql_files(sql_dir: &Path) -> Result<Vec<PathBuf>> {
