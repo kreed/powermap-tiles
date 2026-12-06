@@ -1,0 +1,76 @@
+# Default values for powermap.
+# Generic appliance defaults — cluster-specific storage classes, CNPG secrets,
+# and Tailscale/Cloudflare overrides belong in the consumer's HelmRelease values.
+
+database:
+  # Secret containing the PostgreSQL connection URI (compatible with CloudNativePG <cluster>-app secrets).
+  existingSecret: ""
+  uriKey: "uri"
+
+martin:
+  image:
+    repository: ghcr.io/maplibre/martin
+    tag: "2.0.0"
+    pullPolicy: IfNotPresent
+  replicas: 1
+  poolSize: 20
+  service:
+    port: 3000
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+  ingress:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts: []
+    tls: []
+
+worker:
+  image:
+    repository: ghcr.io/kreed/powermap-worker
+    tag: "latest"
+    pullPolicy: IfNotPresent
+  pbfUrl: "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
+  cacheMb: 2048
+  processes: 4
+  maxDiffSizeMb: 50
+  replicationIntervalSecs: 60
+  lowzoomRefreshIntervalSecs: 900
+  disableReplication: false
+  metricsPort: 9101
+  flatnodes:
+    enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 120Gi
+  scratch:
+    # Scratch volume for initial planet-latest.osm.pbf download (~85 GB for planet)
+    enabled: true
+    sizeLimit: 100Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      memory: 6Gi
+
+cloudflared:
+  enabled: false
+  image:
+    repository: cloudflare/cloudflared
+    tag: "2026.2.0"
+    pullPolicy: IfNotPresent
+  replicas: 1
+  # Secret containing the Cloudflare Tunnel token under `tokenKey`
+  existingSecret: ""
+  tokenKey: "token"
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi

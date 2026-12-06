@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "powermap.fullname" . }}-martin-config
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    listen_addresses: "0.0.0.0:{{ .Values.martin.service.port }}"
+
+    postgres:
+      connection_string: ${DATABASE_URL}
+      pool_size: {{ .Values.martin.poolSize }}
+      auto_publish:
+        tables: false
+        functions: false
+      functions:
+        power:
+          schema: public
+          function: power_tile
+          minzoom: 0
+          maxzoom: 14

@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "powermap.fullname" . }}-martin
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+    app.kubernetes.io/component: martin
+spec:
+  replicas: {{ .Values.martin.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: martin
+  template:
+    metadata:
+      labels:
+        {{- include "powermap.labels" . | nindent 8 }}
+        app.kubernetes.io/component: martin
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-martin.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: martin
+          image: "{{ .Values.martin.image.repository }}:{{ .Values.martin.image.tag }}"
+          imagePullPolicy: {{ .Values.martin.image.pullPolicy }}
+          args: ["--config", "/config/config.yaml"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "database.existingSecret is required" .Values.database.existingSecret }}
+                  key: {{ .Values.database.uriKey }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.martin.service.port }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+          resources:
+            {{- toYaml .Values.martin.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "powermap.fullname" . }}-martin-config

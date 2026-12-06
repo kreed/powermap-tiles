@@ -1,0 +1,17 @@
+# Martin tile server configuration
+# Connection string is supplied via DATABASE_URL environment variable.
+
+listen_addresses: "0.0.0.0:3000"
+
+postgres:
+  connection_string: ${DATABASE_URL}
+  pool_size: 20
+  auto_publish:
+    tables: false
+    functions: false
+  functions:
+    power:
+      schema: public
+      function: power_tile
+      minzoom: 0
+      maxzoom: 14

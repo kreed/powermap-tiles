@@ -1,0 +1,15 @@
+[package]
+name = "powermap-worker"
+version = "0.1.0"
+edition = "2024"
+description = "Bootstrap, minutely OSM replication, and low-zoom refresh daemon for powermap"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

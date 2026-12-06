@@ -1,0 +1,421 @@
+-- osm2pgsql v2 Flex configuration for powermap
+-- Produces three unified tables in EPSG:3857:
+--   - power_line    (ways: transmission/distribution lines & cables)
+--   - power_point   (nodes + polygon pole_of_inaccessibility labels + site centroids)
+--   - power_polygon (closed ways & multipolygons: minimal fill attributes)
+
+local power_line = osm2pgsql.define_table({
+    name = 'power_line',
+    ids = { type = 'way', id_column = 'osm_id' },
+    columns = {
+        { column = 'kind',           type = 'text', not_null = true },
+        { column = 'line_subtype',   type = 'text' },
+        { column = 'location',       type = 'text' },
+        { column = 'construction',   type = 'bool', not_null = true },
+        { column = 'disused',        type = 'bool', not_null = true },
+        { column = 'voltages',       sql_type = 'int4[]', not_null = true },
+        { column = 'max_voltage',    type = 'int4' },
+        { column = 'voltage_pretty', type = 'text' },
+        { column = 'frequency',      type = 'text' },
+        { column = 'is_dc',          type = 'bool', not_null = true },
+        { column = 'cables',         type = 'text' },
+        { column = 'circuits',       type = 'text' },
+        { column = 'name',           type = 'text' },
+        { column = 'ref',            type = 'text' },
+        { column = 'operator',       type = 'text' },
+        { column = 'wikidata',       type = 'text' },
+        { column = 'wikipedia',      type = 'text' },
+        { column = 'website',        type = 'text' },
+        { column = 'geom',           type = 'linestring', projection = 3857, not_null = true },
+    },
+})
+
+local power_point = osm2pgsql.define_table({
+    name = 'power_point',
+    ids = { type = 'any', type_column = 'osm_type', id_column = 'osm_id' },
+    columns = {
+        { column = 'kind',            type = 'text', not_null = true },
+        { column = 'substation',      type = 'text' },
+        { column = 'construction',    type = 'bool', not_null = true },
+        { column = 'disused',         type = 'bool', not_null = true },
+        { column = 'max_voltage',     type = 'int4' },
+        { column = 'voltage_pretty',  type = 'text' },
+        { column = 'frequency',       type = 'text' },
+        { column = 'is_dc',           type = 'bool', not_null = true },
+        { column = 'fuel',            type = 'text' },
+        { column = 'capacity',        type = 'int8' },
+        { column = 'capacity_pretty', type = 'text' },
+        { column = 'name',            type = 'text' },
+        { column = 'ref',             type = 'text' },
+        { column = 'operator',        type = 'text' },
+        { column = 'wikidata',        type = 'text' },
+        { column = 'wikipedia',       type = 'text' },
+        { column = 'website',         type = 'text' },
+        { column = 'geom',            type = 'point', projection = 3857, not_null = true },
+    },
+})
+
+local power_polygon = osm2pgsql.define_table({
+    name = 'power_polygon',
+    ids = { type = 'any', type_column = 'osm_type', id_column = 'osm_id' },
+    columns = {
+        { column = 'kind',         type = 'text', not_null = true },
+        { column = 'substation',   type = 'text' },
+        { column = 'fuel',         type = 'text' },
+        { column = 'construction', type = 'bool', not_null = true },
+        { column = 'disused',      type = 'bool', not_null = true },
+        { column = 'geom',         type = 'multipolygon', projection = 3857, not_null = true },
+    },
+})
+
+local LINE_KINDS = {
+    line = true,
+    minor_line = true,
+    cable = true,
+    minor_cable = true,
+}
+
+local AREA_KINDS = {
+    substation = true,
+    plant = true,
+    generator = true,
+}
+
+local POINT_KINDS = {
+    substation = true,
+    plant = true,
+    generator = true,
+    tower = true,
+    pole = true,
+    portal = true,
+    switch = true,
+    transformer = true,
+    compensator = true,
+    converter = true,
+}
+
+local SITE_KINDS = {
+    plant = true,
+    substation = true,
+}
+
+local function normalize_kind(raw)
+    if not raw then
+        return nil
+    end
+    if raw == 'sub_station' or raw == 'station' then
+        return 'substation'
+    end
+    return raw
+end
+
+local function resolve_power(tags)
+    local p = tags.power
+    if p == 'construction' then
+        local target = normalize_kind(tags['construction:power'] or tags.construction)
+        if target then
+            return target, true, false
+        end
+        return nil, false, false
+    elseif p == 'disused' then
+        local target = normalize_kind(tags['disused:power'] or tags.disused)
+        if target then
+            return target, false, true
+        end
+        return nil, false, false
+    elseif p then
+        return normalize_kind(p), false, false
+    elseif tags['construction:power'] then
+        return normalize_kind(tags['construction:power']), true, false
+    elseif tags['disused:power'] then
+        return normalize_kind(tags['disused:power']), false, true
+    end
+    return nil, false, false
+end
+
+local function trim(s)
+    if not s then
+        return nil
+    end
+    local r = s:match('^%s*(.-)%s*$')
+    if r == '' then
+        return nil
+    end
+    return r
+end
+
+local function format_single_voltage(volts)
+    if volts >= 1000 then
+        local kv = volts / 1000.0
+        local formatted = string.format('%.1f', kv):gsub('%.0$', '')
+        return formatted .. ' kV'
+    end
+    return tostring(volts) .. ' V'
+end
+
+local function parse_voltages(raw)
+    if not raw then
+        return '{}', nil, nil
+    end
+
+    local seen = {}
+    local list = {}
+    for token in raw:gmatch('[^;/]+') do
+        local cleaned = trim(token)
+        if cleaned then
+            local v = tonumber(cleaned)
+            if v then
+                v = math.floor(v)
+                if v > 0 and v < 20000000 and not seen[v] then
+                    seen[v] = true
+                    list[#list + 1] = v
+                end
+            end
+        end
+    end
+
+    if #list == 0 then
+        return '{}', nil, nil
+    end
+
+    table.sort(list, function(a, b) return a > b end)
+
+    local pg_parts = {}
+    local pretty_parts = {}
+    for i = 1, #list do
+        pg_parts[i] = tostring(list[i])
+        pretty_parts[i] = format_single_voltage(list[i])
+    end
+
+    return '{' .. table.concat(pg_parts, ',') .. '}', list[1], table.concat(pretty_parts, '; ')
+end
+
+local function format_capacity(watts)
+    if not watts then
+        return nil
+    end
+    if watts >= 1000000000 then
+        local gw = string.format('%.2f', watts / 1000000000.0):gsub('0+$', ''):gsub('%.$', '')
+        return gw .. ' GW'
+    elseif watts >= 1000000 then
+        local mw = string.format('%.2f', watts / 1000000.0):gsub('0+$', ''):gsub('%.$', '')
+        return mw .. ' MW'
+    elseif watts >= 1000 then
+        local kw = string.format('%.1f', watts / 1000.0):gsub('%.0$', '')
+        return kw .. ' kW'
+    end
+    return tostring(watts) .. ' W'
+end
+
+local function parse_capacity(tags)
+    local raw = tags['plant:output:electricity']
+        or tags['generator:output:electricity']
+        or tags.capacity
+    if not raw then
+        return nil, nil
+    end
+
+    local num, unit = raw:match('^%s*([0-9]+%.?[0-9]*)%s*([gGmMkK]?[wW])%s*$')
+    if not num then
+        return nil, nil
+    end
+
+    local value = tonumber(num)
+    if not value or value <= 0 then
+        return nil, nil
+    end
+
+    local mult = 1
+    local u = unit:lower()
+    if u == 'gw' then
+        mult = 1000000000
+    elseif u == 'mw' then
+        mult = 1000000
+    elseif u == 'kw' then
+        mult = 1000
+    end
+
+    local watts = math.floor(value * mult)
+    return watts, format_capacity(watts)
+end
+
+local function parse_fuel(tags)
+    local raw = tags['plant:source'] or tags['generator:source']
+    if not raw then
+        return nil
+    end
+    local primary = raw:match('^%s*([^;]+)')
+    if not primary then
+        return nil
+    end
+    return trim(primary):lower()
+end
+
+local function is_non_electric(kind, tags)
+    if kind == 'generator' and tags['generator:output:electricity'] == 'no' then
+        return true
+    end
+    if kind == 'plant' and tags['plant:output:electricity'] == 'no' then
+        return true
+    end
+    return false
+end
+
+local function build_point_row(kind, construction, disused, tags, geom)
+    local _, max_voltage, voltage_pretty = parse_voltages(tags.voltage)
+    local capacity, capacity_pretty = parse_capacity(tags)
+    local frequency = trim(tags.frequency)
+
+    return {
+        kind = kind,
+        substation = trim(tags.substation),
+        construction = construction,
+        disused = disused,
+        max_voltage = max_voltage,
+        voltage_pretty = voltage_pretty,
+        frequency = frequency,
+        is_dc = (frequency == '0'),
+        fuel = parse_fuel(tags),
+        capacity = capacity,
+        capacity_pretty = capacity_pretty,
+        name = trim(tags.name),
+        ref = trim(tags.ref),
+        operator = trim(tags.operator),
+        wikidata = trim(tags.wikidata),
+        wikipedia = trim(tags.wikipedia),
+        website = trim(tags.website),
+        geom = geom,
+    }
+end
+
+function osm2pgsql.process_node(object)
+    local kind, construction, disused = resolve_power(object.tags)
+    if not kind or not POINT_KINDS[kind] then
+        return
+    end
+    if is_non_electric(kind, object.tags) then
+        return
+    end
+
+    power_point:insert(build_point_row(kind, construction, disused, object.tags, object:as_point()))
+end
+
+function osm2pgsql.process_way(object)
+    local kind, construction, disused = resolve_power(object.tags)
+    if not kind then
+        return
+    end
+
+    if LINE_KINDS[kind] then
+        local voltages_pg, max_voltage, voltage_pretty = parse_voltages(object.tags.voltage)
+        if kind == 'line' and max_voltage and max_voltage < 40000 then
+            kind = 'minor_line'
+        elseif kind == 'cable' and max_voltage and max_voltage < 40000 then
+            kind = 'minor_cable'
+        end
+
+        local frequency = trim(object.tags.frequency)
+        power_line:insert({
+            kind = kind,
+            line_subtype = trim(object.tags.line),
+            location = trim(object.tags.location),
+            construction = construction,
+            disused = disused,
+            voltages = voltages_pg,
+            max_voltage = max_voltage,
+            voltage_pretty = voltage_pretty,
+            frequency = frequency,
+            is_dc = (frequency == '0'),
+            cables = trim(object.tags.cables),
+            circuits = trim(object.tags.circuits),
+            name = trim(object.tags.name),
+            ref = trim(object.tags.ref),
+            operator = trim(object.tags.operator),
+            wikidata = trim(object.tags.wikidata),
+            wikipedia = trim(object.tags.wikipedia),
+            website = trim(object.tags.website),
+            geom = object:as_linestring(),
+        })
+        return
+    end
+
+    if object.is_closed and AREA_KINDS[kind] then
+        if is_non_electric(kind, object.tags) then
+            return
+        end
+
+        local poly = object:as_polygon()
+        if not poly or poly:is_null() then
+            return
+        end
+
+        power_polygon:insert({
+            kind = kind,
+            substation = trim(object.tags.substation),
+            fuel = parse_fuel(object.tags),
+            construction = construction,
+            disused = disused,
+            geom = poly,
+        })
+
+        local label_pt = poly:pole_of_inaccessibility()
+        if label_pt and not label_pt:is_null() then
+            power_point:insert(build_point_row(kind, construction, disused, object.tags, label_pt))
+        end
+    end
+end
+
+function osm2pgsql.select_relation_members(relation)
+    if relation.tags.type ~= 'site' then
+        return
+    end
+    local kind = resolve_power(relation.tags)
+    if kind and SITE_KINDS[kind] then
+        return {
+            nodes = osm2pgsql.node_member_ids(relation),
+            ways = osm2pgsql.way_member_ids(relation),
+        }
+    end
+end
+
+function osm2pgsql.process_relation(object)
+    local rel_type = object.tags.type
+    local kind, construction, disused = resolve_power(object.tags)
+    if not kind then
+        return
+    end
+    if is_non_electric(kind, object.tags) then
+        return
+    end
+
+    if rel_type == 'multipolygon' and AREA_KINDS[kind] then
+        local mp = object:as_multipolygon()
+        if not mp or mp:is_null() then
+            return
+        end
+
+        power_polygon:insert({
+            kind = kind,
+            substation = trim(object.tags.substation),
+            fuel = parse_fuel(object.tags),
+            construction = construction,
+            disused = disused,
+            geom = mp,
+        })
+
+        local label_pt = mp:pole_of_inaccessibility()
+        if label_pt and not label_pt:is_null() then
+            power_point:insert(build_point_row(kind, construction, disused, object.tags, label_pt))
+        end
+    elseif rel_type == 'site' and SITE_KINDS[kind] then
+        local gc = object:as_geometrycollection()
+        if not gc or gc:is_null() then
+            return
+        end
+
+        local centroid = gc:centroid()
+        if centroid and not centroid:is_null() then
+            power_point:insert(build_point_row(kind, construction, disused, object.tags, centroid))
+        end
+    end
+end

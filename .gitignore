@@ -1,5 +1,6 @@
-*.pbf
+/worker/target
+*.osm.pbf
 *.o5m
 *.osc
-*.osm.bz2
-/cache/
+*.bin
+cache/

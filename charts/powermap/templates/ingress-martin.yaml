@@ -1,0 +1,34 @@
+{{- if .Values.martin.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "powermap.fullname" . }}-martin
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+    app.kubernetes.io/component: martin
+  {{- with .Values.martin.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.martin.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.martin.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.martin.ingress.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          - path: {{ .path | default "/" }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "powermap.fullname" $ }}-martin
+                port:
+                  name: http
+    {{- end }}
+{{- end }}

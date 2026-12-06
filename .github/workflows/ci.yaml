@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master, main]
+  push:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --manifest-path worker/Cargo.toml --check
+      - run: cargo clippy --manifest-path worker/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path worker/Cargo.toml
+
+  lua-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lua5.4
+      - run: luac5.4 -p flex/power.lua
+
+  helm-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint charts/powermap --set database.existingSecret=dummy-db
+      - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set cloudflared.enabled=true --set cloudflared.existingSecret=dummy-cf > /dev/null
+
+  tofu-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: opentofu/setup-opentofu@v1
+      - working-directory: tofu/cloudflare
+        run: tofu fmt -check && tofu init -backend=false && tofu validate
+
+  integration-bench:
+    runs-on: ubuntu-latest
+    needs: [rust, lua-check]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build powermap-worker image
+        run: docker build -t powermap-worker:ci -f worker/Dockerfile .
+      - name: Start PostGIS 18 and run Luxembourg bootstrap
+        run: |
+          docker network create powermap-ci
+          docker run -d --name pg --network powermap-ci \
+            -e POSTGRES_USER=power -e POSTGRES_PASSWORD=power -e POSTGRES_DB=power \
+            postgis/postgis:18-3.6
+          for i in $(seq 1 30); do
+            docker exec pg pg_isready -U power -d power && break
+            sleep 2
+          done
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power \
+            -e PBF_URL=https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf \
+            -e DISABLE_REPLICATION=true \
+            -e OSM2PGSQL_CACHE_MB=512 \
+            -e OSM2PGSQL_PROCESSES=2 \
+            powermap-worker:ci run
+      - name: Start Martin and run k6 tile benchmark
+        run: |
+          docker run -d --name martin --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power \
+            -v "$PWD/martin/config.yaml:/config/config.yaml:ro" \
+            ghcr.io/maplibre/martin:2.0.0 --config /config/config.yaml
+          for i in $(seq 1 20); do
+            docker run --rm --network powermap-ci curlimages/curl:latest -fsS http://martin:3000/health && break
+            sleep 2
+          done
+          docker run --rm --network powermap-ci \
+            -v "$PWD/bench:/bench:ro" \
+            -e BASE_URL=http://martin:3000 \
+            -e CORPUS=/bench/tiles-luxembourg.json \
+            -e VUS=4 -e DURATION=15s \
+            grafana/k6:latest run /bench/loadtest.js
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f martin pg || true
+          docker network rm powermap-ci || true

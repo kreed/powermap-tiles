@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "powermap.fullname" . }}-worker
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "powermap.labels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: worker
+          image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
+          imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          args: ["run"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "database.existingSecret is required" .Values.database.existingSecret }}
+                  key: {{ .Values.database.uriKey }}
+            - name: PBF_URL
+              value: {{ .Values.worker.pbfUrl | quote }}
+            - name: OSM2PGSQL_CACHE_MB
+              value: {{ .Values.worker.cacheMb | quote }}
+            - name: OSM2PGSQL_PROCESSES
+              value: {{ .Values.worker.processes | quote }}
+            - name: MAX_DIFF_SIZE_MB
+              value: {{ .Values.worker.maxDiffSizeMb | quote }}
+            - name: REPLICATION_INTERVAL_SECS
+              value: {{ .Values.worker.replicationIntervalSecs | quote }}
+            - name: LOWZOOM_REFRESH_INTERVAL_SECS
+              value: {{ .Values.worker.lowzoomRefreshIntervalSecs | quote }}
+            - name: DISABLE_REPLICATION
+              value: {{ .Values.worker.disableReplication | quote }}
+            - name: METRICS_ADDR
+              value: "0.0.0.0:{{ .Values.worker.metricsPort }}"
+            {{- if .Values.worker.flatnodes.enabled }}
+            - name: FLATNODES_PATH
+              value: /flatnodes/nodes.bin
+            {{- end }}
+            {{- if .Values.worker.scratch.enabled }}
+            - name: WORK_DIR
+              value: /scratch
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.worker.metricsPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          volumeMounts:
+            {{- if .Values.worker.flatnodes.enabled }}
+            - name: flatnodes
+              mountPath: /flatnodes
+            {{- end }}
+            {{- if .Values.worker.scratch.enabled }}
+            - name: scratch
+              mountPath: /scratch
+            {{- end }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+      volumes:
+        {{- if .Values.worker.flatnodes.enabled }}
+        - name: flatnodes
+          persistentVolumeClaim:
+            claimName: {{ .Values.worker.flatnodes.existingClaim | default (printf "%s-flatnodes" (include "powermap.fullname" .)) }}
+        {{- end }}
+        {{- if .Values.worker.scratch.enabled }}
+        - name: scratch
+          emptyDir:
+            sizeLimit: {{ .Values.worker.scratch.sizeLimit }}
+        {{- end }}

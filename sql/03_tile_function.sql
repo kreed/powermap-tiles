@@ -1,0 +1,184 @@
+-- Martin PostGIS MVT function source: /power/{z}/{x}/{y}
+-- Serves z0-z14 (clients overzoom cleanly to z20+).
+
+CREATE OR REPLACE FUNCTION power_tile(z integer, x integer, y integer)
+RETURNS bytea
+LANGUAGE plpgsql
+STABLE
+PARALLEL SAFE
+AS $$
+DECLARE
+    bounds      geometry := ST_TileEnvelope(z, x, y);
+    mvt_line    bytea;
+    mvt_point   bytea;
+    mvt_polygon bytea;
+    simplify_tol double precision;
+BEGIN
+    IF z < 0 OR z > 14 THEN
+        RETURN ''::bytea;
+    END IF;
+
+    -- 1. power-line layer
+    IF z <= 5 THEN
+        SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt_line
+        FROM (
+            SELECT
+                kind,
+                max_voltage,
+                is_dc,
+                construction,
+                grid_id,
+                ST_AsMVTGeom(geom, bounds, 4096, 16, true) AS geom
+            FROM power_line_lowzoom
+            WHERE geom && bounds
+              AND (
+                  is_dc
+                  OR max_voltage >= CASE WHEN z < 3 THEN 300000 ELSE 100000 END
+              )
+            ORDER BY max_voltage NULLS FIRST
+        ) q
+        WHERE q.geom IS NOT NULL;
+    ELSE
+        -- Half-MVT-unit simplification tolerance for z6-z10; full precision for z11+
+        simplify_tol := CASE
+            WHEN z <= 10 THEN 40075016.68557849 / (4096.0 * (1 << z))
+            ELSE 0.0
+        END;
+
+        SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt_line
+        FROM (
+            SELECT
+                l.osm_id,
+                l.kind,
+                l.line_subtype,
+                l.location,
+                l.construction,
+                l.disused,
+                l.max_voltage,
+                l.voltages[1] AS voltage1,
+                l.voltages[2] AS voltage2,
+                l.voltages[3] AS voltage3,
+                cardinality(l.voltages) AS voltage_count,
+                l.voltage_pretty,
+                l.frequency,
+                l.is_dc,
+                l.cables,
+                l.circuits,
+                l.name,
+                l.ref,
+                l.operator,
+                l.wikidata,
+                l.wikipedia,
+                l.website,
+                g.grid_id,
+                ST_AsMVTGeom(
+                    CASE WHEN simplify_tol > 0 THEN ST_Simplify(l.geom, simplify_tol) ELSE l.geom END,
+                    bounds,
+                    4096,
+                    CASE WHEN z >= 12 THEN 64 ELSE 32 END,
+                    true
+                ) AS geom
+            FROM power_line l
+            LEFT JOIN power_grid_membership g
+                ON g.osm_type = 'W' AND g.osm_id = l.osm_id
+            WHERE l.geom && bounds
+              AND (
+                  z >= 12
+                  OR (l.kind IN ('line', 'cable') AND (l.max_voltage >= 40000 OR l.is_dc))
+              )
+            ORDER BY l.max_voltage NULLS FIRST
+        ) q
+        WHERE q.geom IS NOT NULL;
+    END IF;
+
+    -- 2. power-point layer (unified nodes, polygon polylabels, and site relation centroids)
+    IF z >= 5 THEN
+        SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt_point
+        FROM (
+            SELECT
+                p.osm_type,
+                p.osm_id,
+                p.kind,
+                p.substation,
+                p.construction,
+                p.disused,
+                p.max_voltage,
+                p.voltage_pretty,
+                p.frequency,
+                p.is_dc,
+                p.fuel,
+                p.capacity,
+                p.capacity_pretty,
+                p.name,
+                p.ref,
+                p.operator,
+                p.wikidata,
+                p.wikipedia,
+                p.website,
+                g.grid_id,
+                ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
+            FROM power_point p
+            LEFT JOIN power_grid_membership g
+                ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
+            WHERE p.geom && bounds
+              AND (
+                  (p.kind = 'substation' AND CASE
+                      WHEN z < 8  THEN p.max_voltage >= 200000 OR p.is_dc
+                      WHEN z < 10 THEN p.max_voltage >= 40000 OR p.is_dc
+                      WHEN z < 12 THEN COALESCE(p.substation, '') <> 'minor_distribution'
+                      ELSE true
+                  END)
+                  OR (p.kind = 'plant' AND CASE
+                      WHEN z < 8  THEN p.capacity > 300000000
+                      WHEN z < 11 THEN p.capacity > 30000000
+                      ELSE true
+                  END)
+                  OR (p.kind = 'generator' AND z >= 9)
+                  OR (z >= 13 AND p.kind IN ('tower', 'converter'))
+                  OR (z >= 14 AND p.kind IN ('pole', 'portal', 'switch', 'transformer', 'compensator'))
+              )
+            ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
+        ) q
+        WHERE q.geom IS NOT NULL;
+    END IF;
+
+    -- 3. power-polygon layer (substations, plants, and solar/generator areas)
+    IF z >= 11 THEN
+        SELECT ST_AsMVT(q, 'power-polygon', 4096, 'geom') INTO mvt_polygon
+        FROM (
+            SELECT
+                osm_type,
+                osm_id,
+                kind,
+                substation,
+                fuel,
+                construction,
+                disused,
+                ST_AsMVTGeom(geom, bounds, 4096, 32, true) AS geom
+            FROM power_polygon
+            WHERE geom && bounds
+              AND (
+                  kind IN ('substation', 'plant')
+                  OR (z >= 13 AND kind = 'generator')
+              )
+        ) q
+        WHERE q.geom IS NOT NULL;
+    END IF;
+
+    RETURN COALESCE(mvt_line, ''::bytea)
+        || COALESCE(mvt_point, ''::bytea)
+        || COALESCE(mvt_polygon, ''::bytea);
+END;
+$$;
+
+COMMENT ON FUNCTION power_tile(integer, integer, integer) IS $tj${
+  "description": "Worldwide OpenStreetMap power infrastructure vector tiles",
+  "minzoom": 0,
+  "maxzoom": 14,
+  "attribution": "© OpenStreetMap contributors",
+  "vector_layers": [
+    {"id": "power-line", "minzoom": 0, "maxzoom": 14, "fields": {}},
+    {"id": "power-point", "minzoom": 5, "maxzoom": 14, "fields": {}},
+    {"id": "power-polygon", "minzoom": 11, "maxzoom": 14, "fields": {}}
+  ]
+}$tj$;

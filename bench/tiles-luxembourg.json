@@ -1,0 +1,25 @@
+{
+  "z0_z5": [
+    { "z": 0, "x": 0, "y": 0, "label": "world" },
+    { "z": 4, "x": 8, "y": 5, "label": "western-europe" },
+    { "z": 5, "x": 16, "y": 10, "label": "benelux" }
+  ],
+  "z6_z9": [
+    { "z": 7, "x": 66, "y": 43, "label": "luxembourg-region" },
+    { "z": 8, "x": 132, "y": 87, "label": "luxembourg-full" },
+    { "z": 9, "x": 264, "y": 174, "label": "luxembourg-north" },
+    { "z": 9, "x": 264, "y": 175, "label": "luxembourg-south" }
+  ],
+  "z10_z12": [
+    { "z": 10, "x": 529, "y": 348, "label": "luxembourg-city" },
+    { "z": 11, "x": 1058, "y": 697, "label": "luxembourg-metro" },
+    { "z": 12, "x": 2117, "y": 1394, "label": "luxembourg-core" }
+  ],
+  "z13_z14": [
+    { "z": 13, "x": 4235, "y": 2789, "label": "luxembourg-grid" },
+    { "z": 14, "x": 8471, "y": 5579, "label": "luxembourg-towers" }
+  ],
+  "ocean": [
+    { "z": 10, "x": 100, "y": 500, "label": "empty" }
+  ]
+}

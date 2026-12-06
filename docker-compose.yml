@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgis/postgis:18-3.6
+    environment:
+      POSTGRES_USER: power
+      POSTGRES_PASSWORD: power
+      POSTGRES_DB: power
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - jit=off
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U power -d power"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  worker:
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://power:power@postgres:5432/power
+      # Default to small Luxembourg extract for fast local development;
+      # override PBF_URL for Texas or planet.
+      PBF_URL: ${PBF_URL:-https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf}
+      DISABLE_REPLICATION: ${DISABLE_REPLICATION:-true}
+      OSM2PGSQL_CACHE_MB: ${OSM2PGSQL_CACHE_MB:-512}
+      OSM2PGSQL_PROCESSES: ${OSM2PGSQL_PROCESSES:-2}
+    ports:
+      - "9101:9101"
+
+  martin:
+    image: ghcr.io/maplibre/martin:2.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://power:power@postgres:5432/power
+    command: ["--config", "/config/config.yaml"]
+    volumes:
+      - ./martin/config.yaml:/config/config.yaml:ro
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:

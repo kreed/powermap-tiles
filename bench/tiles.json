@@ -1,0 +1,52 @@
+{
+  "z0_z5": [
+    { "z": 0, "x": 0, "y": 0, "label": "world" },
+    { "z": 2, "x": 0, "y": 1, "label": "north-america" },
+    { "z": 2, "x": 2, "y": 1, "label": "europe" },
+    { "z": 3, "x": 1, "y": 3, "label": "us-west-central" },
+    { "z": 3, "x": 2, "y": 3, "label": "us-east" },
+    { "z": 3, "x": 4, "y": 2, "label": "europe-core" },
+    { "z": 4, "x": 3, "y": 6, "label": "texas-mexico" },
+    { "z": 4, "x": 8, "y": 5, "label": "central-europe" },
+    { "z": 4, "x": 14, "y": 6, "label": "japan" },
+    { "z": 5, "x": 7, "y": 13, "label": "ercot-overview" },
+    { "z": 5, "x": 16, "y": 10, "label": "germany-benelux" }
+  ],
+  "z6_z9": [
+    { "z": 6, "x": 14, "y": 26, "label": "texas-central" },
+    { "z": 6, "x": 33, "y": 21, "label": "ruhr-rhine" },
+    { "z": 6, "x": 56, "y": 25, "label": "tokyo-kanto" },
+    { "z": 7, "x": 29, "y": 52, "label": "houston-austin-dfw" },
+    { "z": 7, "x": 66, "y": 42, "label": "nrw-germany" },
+    { "z": 7, "x": 37, "y": 48, "label": "us-northeast" },
+    { "z": 8, "x": 58, "y": 105, "label": "austin-san-antonio" },
+    { "z": 8, "x": 60, "y": 105, "label": "houston-metro" },
+    { "z": 8, "x": 133, "y": 85, "label": "ruhr-valley" },
+    { "z": 9, "x": 120, "y": 211, "label": "houston-ship-channel" },
+    { "z": 9, "x": 266, "y": 170, "label": "essen-dortmund" }
+  ],
+  "z10_z12": [
+    { "z": 10, "x": 241, "y": 422, "label": "houston-core" },
+    { "z": 10, "x": 233, "y": 421, "label": "austin-core" },
+    { "z": 10, "x": 511, "y": 340, "label": "london-core" },
+    { "z": 10, "x": 532, "y": 340, "label": "ruhr-core" },
+    { "z": 11, "x": 482, "y": 844, "label": "houston-substation-belt" },
+    { "z": 11, "x": 467, "y": 843, "label": "austin-grid" },
+    { "z": 12, "x": 964, "y": 1689, "label": "houston-east" },
+    { "z": 12, "x": 1819, "y": 1612, "label": "tokyo-bay" }
+  ],
+  "z13_z14": [
+    { "z": 13, "x": 1929, "y": 3379, "label": "houston-switchyard" },
+    { "z": 13, "x": 1869, "y": 3373, "label": "austin-substation" },
+    { "z": 13, "x": 4260, "y": 2722, "label": "ruhr-switchyard" },
+    { "z": 14, "x": 3858, "y": 6758, "label": "houston-towers" },
+    { "z": 14, "x": 3738, "y": 6746, "label": "austin-towers" },
+    { "z": 14, "x": 3832, "y": 6816, "label": "stp-nuclear" }
+  ],
+  "ocean": [
+    { "z": 4, "x": 1, "y": 9, "label": "south-pacific" },
+    { "z": 8, "x": 85, "y": 115, "label": "mid-atlantic" },
+    { "z": 12, "x": 300, "y": 2200, "label": "pacific-empty" },
+    { "z": 14, "x": 1200, "y": 8800, "label": "pacific-hi-empty" }
+  ]
+}

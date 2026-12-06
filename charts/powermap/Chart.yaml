@@ -1,0 +1,6 @@
+apiVersion: v2
+name: powermap
+description: Deployable worldwide OpenStreetMap power infrastructure tile backend (osm2pgsql Flex + Martin + optional Cloudflare Tunnel)
+type: application
+version: 0.1.0
+appVersion: "2.0.0"

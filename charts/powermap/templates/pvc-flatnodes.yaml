@@ -1,0 +1,17 @@
+{{- if and .Values.worker.flatnodes.enabled (not .Values.worker.flatnodes.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "powermap.fullname" . }}-flatnodes
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.worker.flatnodes.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.worker.flatnodes.size }}
+{{- end }}
