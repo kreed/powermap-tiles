@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: opentofu/setup-opentofu@v1
+      - uses: opentofu/setup-opentofu@v2
       - working-directory: tofu/cloudflare
         run: tofu fmt -check && tofu init -backend=false && tofu validate
 
