@@ -50,7 +50,7 @@ services:
       DATABASE_URL: postgres://power:power@postgres:5432/power
     command: ["--config", "/config/config.yaml"]
     volumes:
-      - ./martin/config.yaml:/config/config.yaml:ro
+      - ./charts/powermap/files/martin.yaml:/config/config.yaml:ro
     ports:
       - "3000:3000"
 

@@ -1,4 +1,4 @@
-# Martin tile server configuration
+# Martin tile server configuration (shared by Helm chart and docker-compose).
 # Connection string is supplied via DATABASE_URL environment variable.
 
 listen_addresses: "0.0.0.0:3000"

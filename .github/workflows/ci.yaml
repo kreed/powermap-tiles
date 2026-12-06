@@ -34,15 +34,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - run: helm lint charts/powermap --set database.existingSecret=dummy-db
-      - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set cloudflared.enabled=true --set cloudflared.existingSecret=dummy-cf > /dev/null
-
-  tofu-validate:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: opentofu/setup-opentofu@v2
-      - working-directory: tofu/cloudflare
-        run: tofu fmt -check && tofu init -backend=false && tofu validate
+      - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db > /dev/null
 
   integration-bench:
     runs-on: ubuntu-latest
@@ -72,7 +64,7 @@ jobs:
         run: |
           docker run -d --name martin --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power \
-            -v "$PWD/martin/config.yaml:/config/config.yaml:ro" \
+            -v "$PWD/charts/powermap/files/martin.yaml:/config/config.yaml:ro" \
             ghcr.io/maplibre/martin:2.0.0 --config /config/config.yaml
           for i in $(seq 1 20); do
             docker run --rm --network powermap-ci curlimages/curl:latest -fsS http://martin:3000/health && break

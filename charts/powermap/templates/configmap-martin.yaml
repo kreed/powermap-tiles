@@ -6,17 +6,4 @@ metadata:
     {{- include "powermap.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    listen_addresses: "0.0.0.0:{{ .Values.martin.service.port }}"
-
-    postgres:
-      connection_string: ${DATABASE_URL}
-      pool_size: {{ .Values.martin.poolSize }}
-      auto_publish:
-        tables: false
-        functions: false
-      functions:
-        power:
-          schema: public
-          function: power_tile
-          minzoom: 0
-          maxzoom: 14
+    {{- .Files.Get "files/martin.yaml" | nindent 4 }}

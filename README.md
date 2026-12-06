@@ -10,19 +10,19 @@ Vector tile backend and deployable appliance for worldwide OpenStreetMap electri
   - `02_lowzoom.sql`: Lock-free `power_line_lowzoom` materialized view (`z0–z5`).
   - `03_tile_function.sql`: Martin `power_tile(z, x, y)` MVT function (`z0–z14`, overzoomed by clients to `z20+`).
 - **`worker/`**: Single Rust daemon (`powermap-worker`) + `osm2pgsql` v2 container handling initial PBF bootstrap, 60-second `osm2pgsql-replication` updates, 15-minute `REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom`, and Prometheus `/metrics` + `/healthz`/`/readyz`.
-- **`martin/`**: Martin tile server configuration (`512 MB` RAM tile cache, explicit function publishing).
+- **`charts/powermap/`**: Cloud-agnostic OCI Helm chart (`martin` + `powermap-worker` + flatnodes PVC + optional `Ingress`), with `files/martin.yaml` shared by both Helm and `docker-compose.yml`.
 - **`bench/`**: Stratified `k6` tile-generation load test (`tiles.json` for planet, `tiles-luxembourg.json` for CI/local) and `EXPLAIN (ANALYZE, BUFFERS)` helper.
 
 ## Local Development
 
 ```bash
 # Run Rust unit tests & lints
-make test
-make clippy
+just test
+just clippy
 
 # Boot PostGIS 18 + worker (Luxembourg extract) + Martin on :3000
-make up
+just up
 
 # Run k6 load test against local Martin
-make bench-local
+just bench-local
 ```
