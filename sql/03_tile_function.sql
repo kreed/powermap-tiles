@@ -172,7 +172,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION power_tile(integer, integer, integer) IS $tj${
-  "description": "Worldwide OpenStreetMap power infrastructure vector tiles",
+  "description": "ΩSM (ohmsm.org) — Worldwide OpenStreetMap power infrastructure vector tiles",
   "minzoom": 0,
   "maxzoom": 14,
   "attribution": "© OpenStreetMap contributors",

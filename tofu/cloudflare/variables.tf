@@ -5,12 +5,31 @@ variable "account_id" {
 
 variable "zone_id" {
   type        = string
-  description = "Cloudflare zone ID for the root domain (e.g. kreed.org)."
+  description = "Cloudflare zone ID for the canonical domain (e.g. ohmsm.org)."
 }
 
 variable "origin_hostname" {
   type        = string
-  description = "Single-level subdomain under the zone used as the proxied Cloudflare Tunnel origin for the Worker (e.g. power-origin.kreed.org)."
+  description = "Subdomain under the zone used as the proxied Cloudflare Tunnel origin for the Worker (e.g. origin.ohmsm.org)."
+}
+
+variable "canonical_origin" {
+  type        = string
+  default     = "https://ohmsm.org"
+  description = "Canonical public origin (target for optional redirect rules)."
+}
+
+variable "redirect_zones" {
+  type = map(object({
+    zone_id   = string
+    hostnames = optional(list(string), [])
+    path_prefixes = optional(list(object({
+      hostname = string
+      prefix   = string
+    })), [])
+  }))
+  default     = {}
+  description = "Optional map of Cloudflare zones to configure 308 permanent redirects to canonical_origin (preserving path and query string; browsers preserve URL hash)."
 }
 
 variable "tunnel_name" {
