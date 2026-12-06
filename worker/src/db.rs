@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use tokio_postgres::{Client, NoTls};
 use tracing::{info, warn};
 
@@ -93,20 +92,14 @@ pub async fn replication_lag_seconds(client: &Client) -> Result<Option<i64>> {
 
     let row = client
         .query_opt(
-            "SELECT value FROM osm2pgsql_properties WHERE property = 'replication_timestamp'",
+            "SELECT GREATEST(0, EXTRACT(EPOCH FROM (now() - value::timestamptz))::bigint) \
+             FROM osm2pgsql_properties \
+             WHERE property = 'replication_timestamp'",
             &[],
         )
         .await?;
 
-    let Some(row) = row else {
-        return Ok(None);
-    };
-
-    let raw: String = row.get(0);
-    let parsed = DateTime::parse_from_rfc3339(&raw)
-        .with_context(|| format!("invalid replication_timestamp: {raw}"))?;
-    let lag = Utc::now().signed_duration_since(parsed.with_timezone(&Utc));
-    Ok(Some(lag.num_seconds().max(0)))
+    Ok(row.map(|r| r.get::<_, i64>(0)))
 }
 
 #[cfg(test)]
