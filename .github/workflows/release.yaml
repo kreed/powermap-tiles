@@ -2,8 +2,7 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main, v2]
 
 permissions:
   contents: read
@@ -14,16 +13,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v6
+      - uses: docker/metadata-action@v5
         id: meta
         with:
           images: ghcr.io/${{ github.repository_owner }}/powermap-worker
-      - uses: docker/build-push-action@v7
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+      - uses: docker/build-push-action@v6
         with:
           context: .
           file: worker/Dockerfile
@@ -40,7 +42,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="2.0.${{ github.run_number }}"
+          APP_VERSION="${GITHUB_SHA::7}"
           echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm package charts/powermap --version "$VERSION" --app-version "$VERSION"
+          helm package charts/powermap --version "$VERSION" --app-version "$APP_VERSION"
           helm push "powermap-${VERSION}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
