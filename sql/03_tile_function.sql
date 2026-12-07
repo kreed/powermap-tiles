@@ -66,6 +66,7 @@ BEGIN
                 l.circuits,
                 l.name,
                 l.ref,
+                l.refs::text AS refs,
                 l.operator,
                 l.wikidata,
                 l.wikipedia,
@@ -111,6 +112,7 @@ BEGIN
                 p.capacity_pretty,
                 p.name,
                 p.ref,
+                p.refs::text AS refs,
                 p.operator,
                 p.wikidata,
                 p.wikipedia,
@@ -131,6 +133,7 @@ BEGIN
                   OR (p.kind = 'plant' AND CASE
                       WHEN z < 8  THEN p.capacity > 300000000
                       WHEN z < 11 THEN p.capacity > 30000000
+                      WHEN z < 12 THEN p.capacity IS NOT NULL
                       ELSE true
                   END)
                   OR (p.kind = 'generator' AND z >= 9)
@@ -147,19 +150,37 @@ BEGIN
         SELECT ST_AsMVT(q, 'power-polygon', 4096, 'geom') INTO mvt_polygon
         FROM (
             SELECT
-                osm_type,
-                osm_id,
-                kind,
-                substation,
-                fuel,
-                construction,
-                disused,
-                ST_AsMVTGeom(geom, bounds, 4096, 32, true) AS geom
-            FROM power_polygon
-            WHERE geom && bounds
+                poly.osm_type,
+                poly.osm_id,
+                poly.kind,
+                poly.substation,
+                poly.fuel,
+                poly.construction,
+                poly.disused,
+                p.max_voltage,
+                p.voltage_pretty,
+                p.frequency,
+                COALESCE(p.is_dc, false) AS is_dc,
+                p.capacity,
+                p.capacity_pretty,
+                p.name,
+                p.ref,
+                p.refs::text AS refs,
+                p.operator,
+                p.wikidata,
+                p.wikipedia,
+                p.website,
+                g.grid_id,
+                ST_AsMVTGeom(poly.geom, bounds, 4096, 32, true) AS geom
+            FROM power_polygon poly
+            LEFT JOIN power_point p
+                ON p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id
+            LEFT JOIN power_grid_membership g
+                ON g.osm_type = poly.osm_type AND g.osm_id = poly.osm_id
+            WHERE poly.geom && bounds
               AND (
-                  kind IN ('substation', 'plant')
-                  OR (z >= 13 AND kind = 'generator')
+                  poly.kind IN ('substation', 'plant')
+                  OR (z >= 13 AND poly.kind = 'generator')
               )
         ) q
         WHERE q.geom IS NOT NULL;

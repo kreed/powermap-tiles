@@ -153,24 +153,32 @@ async fn main() -> Result<()> {
             };
 
             if !db::is_bootstrapped(&client).await? {
-                info!("database not bootstrapped; starting initial bootstrap");
-                db::drop_dependent_views(&client).await?;
-                let (effective_pbf, should_delete) = match pbf_path {
-                    Some(path) => (path, false),
-                    None => {
-                        tokio::fs::create_dir_all(&work_dir).await?;
-                        let dest = work_dir.join("bootstrap.osm.pbf");
-                        replication::download_pbf(&pbf_url, &dest).await?;
-                        (dest, true)
-                    }
+                let (effective_pbf, should_delete) = if !db::is_import_completed(&client).await? {
+                    info!("database not bootstrapped; starting initial bootstrap");
+                    db::drop_dependent_views(&client).await?;
+                    let (pbf, del) = match pbf_path {
+                        Some(path) => (path, false),
+                        None => {
+                            tokio::fs::create_dir_all(&work_dir).await?;
+                            let dest = work_dir.join("bootstrap.osm.pbf");
+                            replication::download_pbf(&pbf_url, &dest).await?;
+                            (dest, true)
+                        }
+                    };
+
+                    replication::run_initial_import(&osm_cfg, &pbf).await?;
+                    db::mark_import_completed(&client).await?;
+                    (Some(pbf), del)
+                } else {
+                    info!("completed osm2pgsql import marker detected; resuming post-import setup");
+                    (pbf_path, false)
                 };
 
-                replication::run_initial_import(&osm_cfg, &effective_pbf).await?;
                 if !disable_replication {
-                    replication::init_replication(&osm_cfg, &effective_pbf).await?;
+                    replication::init_replication(&osm_cfg, effective_pbf.as_deref()).await?;
                 }
-                if should_delete {
-                    let _ = tokio::fs::remove_file(&effective_pbf).await;
+                if should_delete && let Some(pbf) = effective_pbf {
+                    let _ = tokio::fs::remove_file(&pbf).await;
                 }
                 db::apply_sql_dir(&client, &cli.sql_dir).await?;
                 db::mark_bootstrapped(&client).await?;

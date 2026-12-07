@@ -22,6 +22,7 @@ local power_line = osm2pgsql.define_table({
         { column = 'circuits',       type = 'text' },
         { column = 'name',           type = 'text' },
         { column = 'ref',            type = 'text' },
+        { column = 'refs',           type = 'jsonb' },
         { column = 'operator',       type = 'text' },
         { column = 'wikidata',       type = 'text' },
         { column = 'wikipedia',      type = 'text' },
@@ -47,6 +48,7 @@ local power_point = osm2pgsql.define_table({
         { column = 'capacity_pretty', type = 'text' },
         { column = 'name',            type = 'text' },
         { column = 'ref',             type = 'text' },
+        { column = 'refs',            type = 'jsonb' },
         { column = 'operator',        type = 'text' },
         { column = 'wikidata',        type = 'text' },
         { column = 'wikipedia',       type = 'text' },
@@ -261,6 +263,23 @@ local function is_non_electric(kind, tags)
     return false
 end
 
+local function extract_refs(tags)
+    local refs = nil
+    for k, v in pairs(tags) do
+        local suffix = k:match('^ref:(.+)$')
+        if suffix then
+            local val = trim(v)
+            if val then
+                if not refs then
+                    refs = {}
+                end
+                refs[suffix] = val
+            end
+        end
+    end
+    return refs
+end
+
 local function build_point_row(kind, construction, disused, tags, geom)
     local _, max_voltage, voltage_pretty = parse_voltages(tags.voltage)
     local capacity, capacity_pretty = parse_capacity(tags)
@@ -280,6 +299,7 @@ local function build_point_row(kind, construction, disused, tags, geom)
         capacity_pretty = capacity_pretty,
         name = trim(tags.name),
         ref = trim(tags.ref),
+        refs = extract_refs(tags),
         operator = trim(tags.operator),
         wikidata = trim(tags.wikidata),
         wikipedia = trim(tags.wikipedia),
@@ -330,6 +350,7 @@ function osm2pgsql.process_way(object)
             circuits = trim(object.tags.circuits),
             name = trim(object.tags.name),
             ref = trim(object.tags.ref),
+            refs = extract_refs(object.tags),
             operator = trim(object.tags.operator),
             wikidata = trim(object.tags.wikidata),
             wikipedia = trim(object.tags.wikipedia),

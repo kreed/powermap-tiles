@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
 pub struct Osm2pgsqlConfig {
@@ -82,20 +82,46 @@ pub async fn run_initial_import(cfg: &Osm2pgsqlConfig, pbf_path: &Path) -> Resul
     Ok(())
 }
 
-pub async fn init_replication(cfg: &Osm2pgsqlConfig, pbf_path: &Path) -> Result<()> {
+const DEFAULT_REPLICATION_SERVER: &str = "https://planet.openstreetmap.org/replication/minute/";
+
+pub async fn init_replication(cfg: &Osm2pgsqlConfig, pbf_path: Option<&Path>) -> Result<()> {
     info!("initializing osm2pgsql-replication metadata");
+
+    if let Some(path) = pbf_path
+        && path.exists()
+    {
+        let status = Command::new("osm2pgsql-replication")
+            .args([
+                "init",
+                &format!("--database={}", cfg.database_url),
+                &format!("--osm-file={}", path.display()),
+            ])
+            .status()
+            .await
+            .context("failed to spawn osm2pgsql-replication init")?;
+
+        if status.success() {
+            return Ok(());
+        }
+        warn!(
+            %status,
+            server = DEFAULT_REPLICATION_SERVER,
+            "osm2pgsql-replication init with --osm-file failed; falling back to --server"
+        );
+    }
+
     let status = Command::new("osm2pgsql-replication")
         .args([
             "init",
             &format!("--database={}", cfg.database_url),
-            &format!("--osm-file={}", pbf_path.display()),
+            &format!("--server={DEFAULT_REPLICATION_SERVER}"),
         ])
         .status()
         .await
-        .context("failed to spawn osm2pgsql-replication init")?;
+        .context("failed to spawn osm2pgsql-replication init --server")?;
 
     if !status.success() {
-        bail!("osm2pgsql-replication init failed with exit status {status}");
+        bail!("osm2pgsql-replication init --server failed with exit status {status}");
     }
     Ok(())
 }

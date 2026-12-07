@@ -38,7 +38,7 @@ pub async fn ensure_postgis(client: &Client) -> Result<()> {
     Ok(())
 }
 
-pub async fn is_bootstrapped(client: &Client) -> Result<bool> {
+async fn has_meta_key(client: &Client, key: &str) -> Result<bool> {
     let has_meta: bool = client
         .query_one(
             "SELECT to_regclass('public.powermap_meta') IS NOT NULL",
@@ -51,15 +51,49 @@ pub async fn is_bootstrapped(client: &Client) -> Result<bool> {
         return Ok(false);
     }
 
-    let completed: bool = client
+    let exists: bool = client
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM powermap_meta WHERE key = 'bootstrap_completed_at')",
-            &[],
+            "SELECT EXISTS (SELECT 1 FROM powermap_meta WHERE key = $1)",
+            &[&key],
         )
         .await
-        .context("failed to check bootstrap completion marker")?
+        .with_context(|| format!("failed to check powermap_meta key {key}"))?
         .get(0);
-    Ok(completed)
+    Ok(exists)
+}
+
+async fn set_meta_timestamp(client: &Client, key: &str) -> Result<()> {
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS powermap_meta (
+                 key   text PRIMARY KEY,
+                 value text NOT NULL
+             );",
+        )
+        .await
+        .context("failed to ensure powermap_meta table")?;
+    client
+        .execute(
+            "INSERT INTO powermap_meta (key, value)
+             VALUES ($1, now()::text)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[&key],
+        )
+        .await
+        .with_context(|| format!("failed to record powermap_meta key {key}"))?;
+    Ok(())
+}
+
+pub async fn is_import_completed(client: &Client) -> Result<bool> {
+    has_meta_key(client, "import_completed_at").await
+}
+
+pub async fn mark_import_completed(client: &Client) -> Result<()> {
+    set_meta_timestamp(client, "import_completed_at").await
+}
+
+pub async fn is_bootstrapped(client: &Client) -> Result<bool> {
+    has_meta_key(client, "bootstrap_completed_at").await
 }
 
 pub async fn drop_dependent_views(client: &Client) -> Result<()> {
@@ -71,19 +105,7 @@ pub async fn drop_dependent_views(client: &Client) -> Result<()> {
 }
 
 pub async fn mark_bootstrapped(client: &Client) -> Result<()> {
-    client
-        .batch_execute(
-            "CREATE TABLE IF NOT EXISTS powermap_meta (
-                 key   text PRIMARY KEY,
-                 value text NOT NULL
-             );
-             INSERT INTO powermap_meta (key, value)
-             VALUES ('bootstrap_completed_at', now()::text)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
-        )
-        .await
-        .context("failed to record bootstrap completion marker")?;
-    Ok(())
+    set_meta_timestamp(client, "bootstrap_completed_at").await
 }
 
 pub fn list_sql_files(sql_dir: &Path) -> Result<Vec<PathBuf>> {
