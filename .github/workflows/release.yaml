@@ -11,6 +11,8 @@ permissions:
 jobs:
   publish-worker:
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/login-action@v4
@@ -26,6 +28,7 @@ jobs:
             type=raw,value=latest
             type=sha,prefix=sha-
       - uses: docker/build-push-action@v7
+        id: build
         with:
           context: .
           file: worker/Dockerfile
@@ -35,15 +38,51 @@ jobs:
 
   publish-chart:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.push.outputs.version }}
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - name: Package and push OCI Helm chart
+        id: push
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           VERSION="2.0.${{ github.run_number }}"
           APP_VERSION="${GITHUB_SHA::7}"
           echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm package charts/powermap --version "$VERSION" --app-version "$APP_VERSION"
-          helm push "powermap-${VERSION}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
+          PUSH_OUT="$(helm push "powermap-${VERSION}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts" 2>&1)"
+          echo "$PUSH_OUT"
+          DIGEST="$(printf '%s\n' "$PUSH_OUT" | awk '/^Digest:/ {print $2}')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+  notify-deploy:
+    needs: [publish-worker, publish-chart]
+    if: vars.DEPLOY_DISPATCH_REPO != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify downstream deployment repository
+        env:
+          GH_TOKEN: ${{ secrets.DEPLOY_DISPATCH_TOKEN }}
+          DISPATCH_REPO: ${{ vars.DEPLOY_DISPATCH_REPO }}
+          WORKER_DIGEST: ${{ needs.publish-worker.outputs.digest }}
+          CHART_VERSION: ${{ needs.publish-chart.outputs.version }}
+          CHART_DIGEST: ${{ needs.publish-chart.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "DEPLOY_DISPATCH_TOKEN not set; skipping downstream dispatch"
+            exit 0
+          fi
+          jq -n \
+            --arg worker_digest "$WORKER_DIGEST" \
+            --arg chart_version "$CHART_VERSION" \
+            --arg chart_digest "$CHART_DIGEST" \
+            --arg sha "${GITHUB_SHA::7}" \
+            '{event_type: "ohmsm-release", client_payload: {artifact: "tiles", worker_digest: $worker_digest, chart_version: $chart_version, chart_digest: $chart_digest, sha: $sha}}' | \
+            gh api --method POST "repos/${DISPATCH_REPO}/dispatches" --input -
+          echo "Dispatched ohmsm-release (tiles chart=${CHART_VERSION} worker=${WORKER_DIGEST}) to ${DISPATCH_REPO}"
