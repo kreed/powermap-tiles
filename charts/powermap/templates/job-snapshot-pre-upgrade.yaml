@@ -1,0 +1,123 @@
+{{- if .Values.snapshotBeforeUpgrade.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "powermap.fullname" . }}-pre-upgrade-snapshot
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snapshot
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "powermap.labels" . | nindent 8 }}
+        app.kubernetes.io/component: snapshot
+    spec:
+      serviceAccountName: {{ include "powermap.fullname" . }}-snapshot
+      restartPolicy: Never
+      containers:
+        - name: snapshot
+          image: {{ .Values.snapshotBeforeUpgrade.kubectlImage | quote }}
+          env:
+            - name: RELEASE_FULLNAME
+              value: {{ include "powermap.fullname" . | quote }}
+            - name: SNAPSHOT_CLASS
+              value: {{ .Values.snapshotBeforeUpgrade.snapshotClassName | quote }}
+            - name: FLATNODES_PVC
+              value: {{ if .Values.worker.flatnodes.enabled }}{{ default (printf "%s-flatnodes" (include "powermap.fullname" .)) .Values.worker.flatnodes.existingClaim | quote }}{{ else }}""{{ end }}
+            - name: EXTRA_PVCS
+              value: {{ join " " .Values.snapshotBeforeUpgrade.pvcNames | quote }}
+            - name: PVC_SELECTORS
+              value: {{ join ";" .Values.snapshotBeforeUpgrade.pvcLabelSelectors | quote }}
+          command:
+            - /bin/bash
+            - -euo
+            - pipefail
+            - -c
+            - |
+              WORKER_DEPLOY="${RELEASE_FULLNAME}-worker"
+              READY="$(kubectl get deploy "$WORKER_DEPLOY" -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo 0)"
+              if [ "${READY:-0}" -lt 1 ]; then
+                echo "Worker deployment ${WORKER_DEPLOY} is not Ready (readyReplicas=${READY:-0}); skipping snapshot to preserve last known-good snapshot."
+                exit 0
+              fi
+
+              PVCS=()
+              if [ -n "$FLATNODES_PVC" ] && kubectl get pvc "$FLATNODES_PVC" >/dev/null 2>&1; then
+                PVCS+=("$FLATNODES_PVC")
+              fi
+              for p in $EXTRA_PVCS; do
+                if kubectl get pvc "$p" >/dev/null 2>&1; then
+                  PVCS+=("$p")
+                fi
+              done
+              IFS=';' read -ra SELECTORS <<< "$PVC_SELECTORS"
+              for sel in "${SELECTORS[@]}"; do
+                [ -z "$sel" ] && continue
+                for p in $(kubectl get pvc -l "$sel" -o jsonpath='{.items[*].metadata.name}'); do
+                  PVCS+=("$p")
+                done
+              done
+
+              # Deduplicate PVC list
+              UNIQUE_PVCS=($(printf '%s\n' "${PVCS[@]}" | sort -u))
+              if [ "${#UNIQUE_PVCS[@]}" -eq 0 ]; then
+                echo "No target PVCs found; skipping snapshot."
+                exit 0
+              fi
+
+              BATCH="$(date -u +%Y%m%d-%H%M%S)"
+              CREATED=()
+              for pvc in "${UNIQUE_PVCS[@]}"; do
+                RAW_NAME="${RELEASE_FULLNAME}-pre-${pvc}-${BATCH}"
+                SNAP_NAME="${RAW_NAME:0:63}"
+                SNAP_NAME="${SNAP_NAME%-}"
+                echo "Creating VolumeSnapshot ${SNAP_NAME} for PVC ${pvc}..."
+                cat <<EOF | kubectl apply -f -
+              apiVersion: snapshot.storage.k8s.io/v1
+              kind: VolumeSnapshot
+              metadata:
+                name: ${SNAP_NAME}
+                labels:
+                  ohmsm.org/snapshot-purpose: pre-upgrade
+                  ohmsm.org/snapshot-release: ${RELEASE_FULLNAME}
+                  ohmsm.org/snapshot-batch: "${BATCH}"
+                  ohmsm.org/snapshot-pvc: ${pvc}
+              spec:
+                $([ -n "$SNAPSHOT_CLASS" ] && echo "volumeSnapshotClassName: ${SNAPSHOT_CLASS}")
+                source:
+                  persistentVolumeClaimName: ${pvc}
+              EOF
+                CREATED+=("$SNAP_NAME")
+              done
+
+              for snap in "${CREATED[@]}"; do
+                echo "Waiting for VolumeSnapshot ${snap} to become ready..."
+                for i in $(seq 1 60); do
+                  READY_TO_USE="$(kubectl get volumesnapshot "$snap" -o jsonpath='{.status.readyToUse}' 2>/dev/null || true)"
+                  if [ "$READY_TO_USE" = "true" ]; then
+                    echo "VolumeSnapshot ${snap} is ready."
+                    break
+                  fi
+                  if [ "$i" -eq 60 ]; then
+                    echo "Timed out waiting for VolumeSnapshot ${snap}" >&2
+                    exit 1
+                  fi
+                  sleep 2
+                done
+              done
+
+              echo "Pruning previous pre-upgrade snapshots for ${RELEASE_FULLNAME} (keeping batch ${BATCH})..."
+              OLD_SNAPS="$(kubectl get volumesnapshot \
+                -l "ohmsm.org/snapshot-purpose=pre-upgrade,ohmsm.org/snapshot-release=${RELEASE_FULLNAME},ohmsm.org/snapshot-batch!=${BATCH}" \
+                -o jsonpath='{.items[*].metadata.name}')"
+              if [ -n "$OLD_SNAPS" ]; then
+                kubectl delete volumesnapshot $OLD_SNAPS
+              fi
+{{- end }}

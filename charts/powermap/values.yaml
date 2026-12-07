@@ -56,3 +56,14 @@ worker:
       memory: 2Gi
     limits:
       memory: 6Gi
+
+snapshotBeforeUpgrade:
+  # Opt-in: take a VolumeSnapshot of flatnodes + database PVCs before each Helm upgrade
+  # (only when worker is Ready), keeping at most 1 snapshot batch and expiring it after ttlHours.
+  enabled: false
+  snapshotClassName: ""
+  pvcNames: []
+  pvcLabelSelectors: []
+  ttlHours: 48
+  cleanupSchedule: "17 */6 * * *"
+  kubectlImage: "docker.io/alpine/k8s:1.32.3"

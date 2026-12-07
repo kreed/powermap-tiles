@@ -1,0 +1,53 @@
+{{- if .Values.snapshotBeforeUpgrade.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "powermap.fullname" . }}-snapshot-cleanup
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snapshot
+spec:
+  schedule: {{ .Values.snapshotBeforeUpgrade.cleanupSchedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            {{- include "powermap.labels" . | nindent 12 }}
+            app.kubernetes.io/component: snapshot
+        spec:
+          serviceAccountName: {{ include "powermap.fullname" . }}-snapshot
+          restartPolicy: Never
+          containers:
+            - name: cleanup
+              image: {{ .Values.snapshotBeforeUpgrade.kubectlImage | quote }}
+              env:
+                - name: RELEASE_FULLNAME
+                  value: {{ include "powermap.fullname" . | quote }}
+                - name: TTL_HOURS
+                  value: {{ .Values.snapshotBeforeUpgrade.ttlHours | quote }}
+              command:
+                - /bin/bash
+                - -euo
+                - pipefail
+                - -c
+                - |
+                  EXPIRED="$(kubectl get volumesnapshot \
+                    -l "ohmsm.org/snapshot-purpose=pre-upgrade,ohmsm.org/snapshot-release=${RELEASE_FULLNAME}" \
+                    -o json | jq -r --argjson ttl "$TTL_HOURS" '
+                      .items[]
+                      | select((now - (.metadata.creationTimestamp | fromdateiso8601)) > ($ttl * 3600))
+                      | .metadata.name
+                    ')"
+                  if [ -z "$EXPIRED" ]; then
+                    echo "No expired pre-upgrade snapshots (TTL=${TTL_HOURS}h)."
+                    exit 0
+                  fi
+                  echo "Deleting expired pre-upgrade snapshots: ${EXPIRED}"
+                  kubectl delete volumesnapshot $EXPIRED
+{{- end }}
