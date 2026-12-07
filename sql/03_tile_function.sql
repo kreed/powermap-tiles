@@ -85,7 +85,13 @@ BEGIN
             WHERE l.geom && bounds
               AND (
                   z >= 12
-                  OR (l.kind IN ('line', 'cable') AND (l.max_voltage >= 40000 OR l.is_dc))
+                  OR (l.kind IN ('line', 'cable') AND (
+                      l.is_dc
+                      OR l.max_voltage >= CASE
+                          WHEN z < 8 THEN 200000
+                          ELSE 40000
+                      END
+                  ))
               )
             ORDER BY l.max_voltage NULLS FIRST
         ) q
@@ -136,7 +142,24 @@ BEGIN
                       WHEN z < 12 THEN p.capacity IS NOT NULL
                       ELSE true
                   END)
-                  OR (p.kind = 'generator' AND z >= 9)
+                  OR (p.kind = 'generator' AND CASE
+                      WHEN z < 10 THEN false
+                      WHEN z < 14 THEN COALESCE(p.capacity, CASE p.fuel
+                          WHEN 'nuclear'    THEN 500000000
+                          WHEN 'coal'       THEN 100000000
+                          WHEN 'gas'        THEN 50000000
+                          WHEN 'oil'        THEN 10000000
+                          WHEN 'geothermal' THEN 10000000
+                          WHEN 'wind'       THEN 2000000
+                          WHEN 'hydro'      THEN 500000
+                          WHEN 'biomass'    THEN 500000
+                          WHEN 'biogas'     THEN 500000
+                          WHEN 'waste'      THEN 500000
+                          WHEN 'battery'    THEN 100000
+                          ELSE 0
+                      END) >= CASE WHEN z < 12 THEN 1000000 ELSE 100000 END
+                      ELSE true
+                  END)
                   OR (z >= 13 AND p.kind IN ('tower', 'converter'))
                   OR (z >= 14 AND p.kind IN ('pole', 'portal', 'switch', 'transformer', 'compensator'))
               )
