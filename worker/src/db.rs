@@ -1,24 +1,26 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use tokio_postgres::{Client, NoTls};
+use sqlx::migrate::Migrator;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
-pub async fn connect_with_retry(database_url: &str, max_attempts: u32) -> Result<Client> {
+static MIGRATOR: Migrator = sqlx::migrate!("../migrations");
+
+pub async fn connect_with_retry(database_url: &str, max_attempts: u32) -> Result<PgPool> {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match tokio_postgres::connect(database_url, NoTls).await {
-            Ok((client, connection)) => {
-                tokio::spawn(async move {
-                    if let Err(err) = connection.await {
-                        warn!(%err, "postgres connection terminated");
-                    }
-                });
-                return Ok(client);
-            }
+        match PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect(database_url)
+            .await
+        {
+            Ok(pool) => return Ok(pool),
             Err(err) if attempt < max_attempts => {
                 warn!(attempt, max_attempts, %err, "waiting for postgres");
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -30,82 +32,91 @@ pub async fn connect_with_retry(database_url: &str, max_attempts: u32) -> Result
     }
 }
 
-pub async fn ensure_postgis(client: &Client) -> Result<()> {
-    client
-        .batch_execute("CREATE EXTENSION IF NOT EXISTS postgis;")
+pub async fn ensure_postgis(pool: &PgPool) -> Result<()> {
+    sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS postgis;")
+        .execute(pool)
         .await
         .context("failed to ensure postgis extension")?;
     Ok(())
 }
 
-async fn has_meta_key(client: &Client, key: &str) -> Result<bool> {
-    let has_meta: bool = client
-        .query_one(
-            "SELECT to_regclass('public.powermap_meta') IS NOT NULL",
-            &[],
-        )
-        .await
-        .context("failed to check powermap_meta table")?
-        .get(0);
+async fn has_meta_key(pool: &PgPool, key: &str) -> Result<bool> {
+    let has_meta: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.powermap_meta') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .context("failed to check powermap_meta table")?;
     if !has_meta {
         return Ok(false);
     }
 
-    let exists: bool = client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM powermap_meta WHERE key = $1)",
-            &[&key],
-        )
-        .await
-        .with_context(|| format!("failed to check powermap_meta key {key}"))?
-        .get(0);
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM powermap_meta WHERE key = $1)")
+            .bind(key)
+            .fetch_one(pool)
+            .await
+            .with_context(|| format!("failed to check powermap_meta key {key}"))?;
     Ok(exists)
 }
 
-async fn set_meta_timestamp(client: &Client, key: &str) -> Result<()> {
-    client
-        .batch_execute(
-            "CREATE TABLE IF NOT EXISTS powermap_meta (
-                 key   text PRIMARY KEY,
-                 value text NOT NULL
-             );",
-        )
-        .await
-        .context("failed to ensure powermap_meta table")?;
-    client
-        .execute(
-            "INSERT INTO powermap_meta (key, value)
-             VALUES ($1, now()::text)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            &[&key],
-        )
-        .await
-        .with_context(|| format!("failed to record powermap_meta key {key}"))?;
+async fn set_meta_timestamp(pool: &PgPool, key: &str) -> Result<()> {
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS powermap_meta (
+             key   text PRIMARY KEY,
+             value text NOT NULL
+         );",
+    )
+    .execute(pool)
+    .await
+    .context("failed to ensure powermap_meta table")?;
+    sqlx::query(
+        "INSERT INTO powermap_meta (key, value)
+         VALUES ($1, now()::text)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(key)
+    .execute(pool)
+    .await
+    .with_context(|| format!("failed to record powermap_meta key {key}"))?;
     Ok(())
 }
 
-pub async fn is_import_completed(client: &Client) -> Result<bool> {
-    has_meta_key(client, "import_completed_at").await
+pub async fn is_import_completed(pool: &PgPool) -> Result<bool> {
+    has_meta_key(pool, "import_completed_at").await
 }
 
-pub async fn mark_import_completed(client: &Client) -> Result<()> {
-    set_meta_timestamp(client, "import_completed_at").await
+pub async fn mark_import_completed(pool: &PgPool) -> Result<()> {
+    set_meta_timestamp(pool, "import_completed_at").await
 }
 
-pub async fn is_bootstrapped(client: &Client) -> Result<bool> {
-    has_meta_key(client, "bootstrap_completed_at").await
+pub async fn is_bootstrapped(pool: &PgPool) -> Result<bool> {
+    has_meta_key(pool, "bootstrap_completed_at").await
 }
 
-pub async fn drop_dependent_views(client: &Client) -> Result<()> {
-    client
-        .batch_execute("DROP MATERIALIZED VIEW IF EXISTS power_line_lowzoom;")
+pub async fn drop_dependent_views(pool: &PgPool) -> Result<()> {
+    sqlx::raw_sql("DROP MATERIALIZED VIEW IF EXISTS power_line_lowzoom;")
+        .execute(pool)
         .await
         .context("failed to drop dependent views before bootstrap")?;
     Ok(())
 }
 
-pub async fn mark_bootstrapped(client: &Client) -> Result<()> {
-    set_meta_timestamp(client, "bootstrap_completed_at").await
+pub async fn mark_bootstrapped(pool: &PgPool) -> Result<()> {
+    set_meta_timestamp(pool, "bootstrap_completed_at").await
+}
+
+pub async fn apply_migrations(pool: &PgPool) -> Result<()> {
+    let start = Instant::now();
+    MIGRATOR
+        .run(pool)
+        .await
+        .context("failed to apply sqlx database migrations")?;
+    info!(
+        elapsed_ms = start.elapsed().as_millis(),
+        count = MIGRATOR.migrations.len(),
+        "database migrations up to date"
+    );
+    Ok(())
 }
 
 pub fn list_sql_files(sql_dir: &Path) -> Result<Vec<PathBuf>> {
@@ -118,23 +129,23 @@ pub fn list_sql_files(sql_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub async fn apply_sql_dir(client: &Client, sql_dir: &Path) -> Result<()> {
+pub async fn apply_sql_dir(pool: &PgPool, sql_dir: &Path) -> Result<()> {
     let files = list_sql_files(sql_dir)?;
     for path in files {
         info!(file = %path.display(), "applying SQL file");
         let sql = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        client
-            .batch_execute(&sql)
+        sqlx::raw_sql(&sql)
+            .execute(pool)
             .await
             .with_context(|| format!("failed to execute {}", path.display()))?;
     }
     Ok(())
 }
 
-pub async fn refresh_lowzoom(client: &Client) -> Result<()> {
-    client
-        .batch_execute("REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom;")
+pub async fn refresh_lowzoom(pool: &PgPool) -> Result<()> {
+    sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom;")
+        .execute(pool)
         .await
         .context("failed to refresh power_line_lowzoom")?;
     Ok(())
@@ -147,30 +158,26 @@ pub struct ReplicationState {
     pub lag_seconds: i64,
 }
 
-pub async fn replication_state(client: &Client) -> Result<Option<ReplicationState>> {
-    let exists: bool = client
-        .query_one(
-            "SELECT to_regclass('public.osm2pgsql_properties') IS NOT NULL",
-            &[],
-        )
-        .await?
-        .get(0);
+pub async fn replication_state(pool: &PgPool) -> Result<Option<ReplicationState>> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.osm2pgsql_properties') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
     if !exists {
         return Ok(None);
     }
 
-    let row = client
-        .query_opt(
-            "SELECT \
-                 u.value AS base_url, \
-                 t.value AS ts, \
-                 GREATEST(0, EXTRACT(EPOCH FROM (now() - t.value::timestamptz))::bigint) AS lag_secs \
-             FROM osm2pgsql_properties u \
-             JOIN osm2pgsql_properties t ON t.property = 'replication_timestamp' \
-             WHERE u.property = 'replication_base_url'",
-            &[],
-        )
-        .await?;
+    let row = sqlx::query(
+        "SELECT \
+             u.value AS base_url, \
+             t.value AS ts, \
+             GREATEST(0, EXTRACT(EPOCH FROM (now() - t.value::timestamptz))::bigint) AS lag_secs \
+         FROM osm2pgsql_properties u \
+         JOIN osm2pgsql_properties t ON t.property = 'replication_timestamp' \
+         WHERE u.property = 'replication_base_url'",
+    )
+    .fetch_optional(pool)
+    .await?;
 
     Ok(row.map(|r| ReplicationState {
         base_url: r.get(0),
@@ -195,5 +202,16 @@ mod tests {
             names,
             vec!["01_indexes.sql", "02_lowzoom.sql", "03_tile_function.sql"]
         );
+    }
+
+    #[test]
+    fn embeds_expected_sqlx_migrations() {
+        let versions: Vec<i64> = MIGRATOR.migrations.iter().map(|m| m.version).collect();
+        assert!(
+            versions.windows(2).all(|w| w[0] < w[1]),
+            "migrations must be strictly ascending: {versions:?}"
+        );
+        assert!(versions.contains(&1));
+        assert!(versions.contains(&2));
     }
 }

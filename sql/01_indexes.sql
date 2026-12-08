@@ -1,9 +1,5 @@
--- Sidecar tables, schema migrations & partial spatial indexes for powermap.
+-- Sidecar tables & partial spatial indexes for powermap.
 -- Idempotent: safe to re-run on worker startup after osm2pgsql Flex import.
-
--- Schema migrations for existing deployments (metadata-only, no table rewrite)
-ALTER TABLE power_line ADD COLUMN IF NOT EXISTS refs jsonb;
-ALTER TABLE power_point ADD COLUMN IF NOT EXISTS refs jsonb;
 
 -- P1a synchronous grid membership sidecar (empty in P0; swapped atomically by powermap-worker grid pass)
 CREATE TABLE IF NOT EXISTS power_grid_membership (
