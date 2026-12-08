@@ -14,18 +14,6 @@ Vector tile backend and deployable appliance for worldwide OpenStreetMap electri
 - **`charts/powermap/`**: Cloud-agnostic OCI Helm chart (`martin` + `powermap-worker` + flatnodes PVC + optional `Ingress`), with `files/martin.yaml` shared by both Helm and `docker-compose.yml`.
 - **`bench/`**: Stratified `k6` tile-generation load test (`tiles.json` for planet, `tiles-luxembourg.json` for CI/local) and `EXPLAIN (ANALYZE, BUFFERS)` helper.
 
-## `migrations/` vs `sql/`
-
-`powermap-worker` runs `migrations/` first and `sql/` second on every startup (and after initial `osm2pgsql` bootstrap):
-
-- **Put it in `migrations/` (`NNNN_description.sql`)** when it is a **one-time state transition** on existing databases:
-  - `ALTER TABLE` changes to tables owned by `flex/power.lua` (`ADD COLUMN`, `DROP COLUMN`, type changes)
-  - Data backfills or cleanups
-  - Dropping/rebuilding objects PostgreSQL cannot update in place (such as materialized views) before `sql/` recreates them
-- **Put it in `sql/`** when it is a **declarative, repeatable definition** that should stay in sync with code without adding a numbered migration per edit:
-  - Functions (`CREATE OR REPLACE FUNCTION power_tile(...)`)
-  - Sidecar tables, partial indexes, and materialized view definitions (`CREATE ... IF NOT EXISTS`)
-
 ## Local Development
 
 ```bash
