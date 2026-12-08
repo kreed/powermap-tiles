@@ -8,7 +8,7 @@ STABLE
 PARALLEL SAFE
 AS $$
 DECLARE
-    bounds      geometry := ST_TileEnvelope(z, x, y);
+    bounds      geometry;
     mvt_line    bytea;
     mvt_point   bytea;
     mvt_polygon bytea;
@@ -17,6 +17,8 @@ BEGIN
     IF z < 0 OR z > 14 THEN
         RETURN ''::bytea;
     END IF;
+
+    bounds := ST_TileEnvelope(z, x, y);
 
     -- 1. power-line layer
     IF z <= 5 THEN

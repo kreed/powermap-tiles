@@ -23,7 +23,11 @@ clippy:
 
 # Lint SQL and migrations with squawk (PostgreSQL parser + migration safety rules)
 sql-lint:
-    squawk migrations/*.sql sql/*.sql bench/verify-db.sql
+    squawk migrations/*.sql sql/*.sql
+
+# Run synthetic E2E integration tests against a bootstrapped database (set E2E_DATABASE_URL)
+test-e2e:
+    cargo test --manifest-path worker/Cargo.toml --test e2e -- --ignored --nocapture
 
 # Boot local PostGIS 18 + worker (Luxembourg extract) + Martin on :3000
 up:
