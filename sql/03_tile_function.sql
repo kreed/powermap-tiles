@@ -88,7 +88,7 @@ BEGIN
                   OR (l.kind IN ('line', 'cable') AND (
                       l.is_dc
                       OR l.max_voltage >= CASE
-                          WHEN z < 8 THEN 200000
+                          WHEN z < 8 THEN 100000
                           ELSE 40000
                       END
                   ))
