@@ -7,6 +7,16 @@
   "timezone": "America/Los_Angeles",
   "schedule": ["before 6am on monday"],
   "automerge": false,
+  "customManagers": [
+    {
+      "description": "Track osm2pgsql source version in worker/Dockerfile",
+      "customType": "regex",
+      "managerFilePatterns": ["worker/Dockerfile"],
+      "matchStrings": ["ARG OSM2PGSQL_VERSION=(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"],
+      "depNameTemplate": "osm2pgsql-dev/osm2pgsql",
+      "datasourceTemplate": "github-releases"
+    }
+  ],
   "packageRules": [
     {
       "description": "Batch all non-major updates into a single weekly PR",
