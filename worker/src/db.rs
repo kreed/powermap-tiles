@@ -213,5 +213,6 @@ mod tests {
         );
         assert!(versions.contains(&1));
         assert!(versions.contains(&2));
+        assert!(versions.contains(&3));
     }
 }

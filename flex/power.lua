@@ -24,6 +24,7 @@ local power_line = osm2pgsql.define_table({
         { column = 'ref',            type = 'text' },
         { column = 'refs',           type = 'jsonb' },
         { column = 'operator',       type = 'text' },
+        { column = 'operator_wikidata', type = 'text' },
         { column = 'wikidata',       type = 'text' },
         { column = 'wikipedia',      type = 'text' },
         { column = 'website',        type = 'text' },
@@ -50,6 +51,7 @@ local power_point = osm2pgsql.define_table({
         { column = 'ref',             type = 'text' },
         { column = 'refs',            type = 'jsonb' },
         { column = 'operator',        type = 'text' },
+        { column = 'operator_wikidata', type = 'text' },
         { column = 'wikidata',        type = 'text' },
         { column = 'wikipedia',       type = 'text' },
         { column = 'website',         type = 'text' },
@@ -263,6 +265,15 @@ local function is_non_electric(kind, tags)
     return false
 end
 
+local function parse_operator(tags)
+    local full = trim(tags.operator)
+    local short = trim(tags['operator:short'])
+    if short and (not full or (not full:find(';', 1, true) and not short:find(';', 1, true))) then
+        return short
+    end
+    return full
+end
+
 local function extract_refs(tags)
     local refs = nil
     for k, v in pairs(tags) do
@@ -316,7 +327,8 @@ local function build_point_row(kind, construction, disused, tags, geom)
         name = trim(tags.name),
         ref = trim(tags.ref),
         refs = extract_refs(tags),
-        operator = trim(tags.operator),
+        operator = parse_operator(tags),
+        operator_wikidata = trim(tags['operator:wikidata']),
         wikidata = trim(tags.wikidata),
         wikipedia = trim(tags.wikipedia),
         website = trim(tags.website),
@@ -367,7 +379,8 @@ function osm2pgsql.process_way(object)
             name = trim(object.tags.name),
             ref = trim(object.tags.ref),
             refs = extract_refs(object.tags),
-            operator = trim(object.tags.operator),
+            operator = parse_operator(object.tags),
+            operator_wikidata = trim(object.tags['operator:wikidata']),
             wikidata = trim(object.tags.wikidata),
             wikipedia = trim(object.tags.wikipedia),
             website = trim(object.tags.website),
