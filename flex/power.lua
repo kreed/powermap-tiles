@@ -280,6 +280,22 @@ local function extract_refs(tags)
     return refs
 end
 
+local function label_point_for_area(geom)
+    -- osm2pgsql's pole_of_inaccessibility() only accepts a single Polygon and
+    -- returns NULL on a MultiPolygon; fall back to area-weighted centroid()
+    -- (consistent with type=site relations and centered across multi-parcel plants).
+    local pt = geom:pole_of_inaccessibility()
+    if pt and not pt:is_null() then
+        return pt
+    end
+
+    pt = geom:centroid()
+    if pt and not pt:is_null() then
+        return pt
+    end
+    return nil
+end
+
 local function build_point_row(kind, construction, disused, tags, geom)
     local _, max_voltage, voltage_pretty = parse_voltages(tags.voltage)
     local capacity, capacity_pretty = parse_capacity(tags)
@@ -379,8 +395,8 @@ function osm2pgsql.process_way(object)
             geom = poly,
         })
 
-        local label_pt = poly:pole_of_inaccessibility()
-        if label_pt and not label_pt:is_null() then
+        local label_pt = label_point_for_area(poly)
+        if label_pt then
             power_point:insert(build_point_row(kind, construction, disused, object.tags, label_pt))
         end
     end
@@ -424,8 +440,8 @@ function osm2pgsql.process_relation(object)
             geom = mp,
         })
 
-        local label_pt = mp:pole_of_inaccessibility()
-        if label_pt and not label_pt:is_null() then
+        local label_pt = label_point_for_area(mp)
+        if label_pt then
             power_point:insert(build_point_row(kind, construction, disused, object.tags, label_pt))
         end
     elseif rel_type == 'site' and SITE_KINDS[kind] then
