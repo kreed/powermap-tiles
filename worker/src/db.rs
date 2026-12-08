@@ -135,7 +135,7 @@ pub async fn apply_sql_dir(pool: &PgPool, sql_dir: &Path) -> Result<()> {
         info!(file = %path.display(), "applying SQL file");
         let sql = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        sqlx::raw_sql(&sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(pool)
             .await
             .with_context(|| format!("failed to execute {}", path.display()))?;
