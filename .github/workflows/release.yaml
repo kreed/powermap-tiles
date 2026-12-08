@@ -9,7 +9,11 @@ permissions:
   packages: write
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yaml
+
   publish-worker:
+    needs: [ci]
     runs-on: ubuntu-latest
     outputs:
       digest: ${{ steps.build.outputs.digest }}
@@ -40,6 +44,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   publish-chart:
+    needs: [ci]
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.push.outputs.version }}
