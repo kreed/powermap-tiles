@@ -5,7 +5,7 @@ edition = "2024"
 description = "Bootstrap, minutely OSM replication, and low-zoom refresh daemon for powermap"
 
 [features]
-e2e = []
+e2e = ["dep:mvt-reader"]
 
 [[test]]
 name = "e2e"
@@ -15,6 +15,7 @@ required-features = ["e2e"]
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+mvt-reader = { version = "2.5", optional = true }
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "macros",
@@ -25,6 +26,3 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-[dev-dependencies]
-mvt-reader = "2.5"
