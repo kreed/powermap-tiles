@@ -89,6 +89,11 @@ spec:
         {{- end }}
         {{- if .Values.worker.scratch.enabled }}
         - name: scratch
+          {{- if or .Values.worker.scratch.existingClaim .Values.worker.scratch.storageClass }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.worker.scratch.existingClaim | default (printf "%s-scratch" (include "powermap.fullname" .)) }}
+          {{- else }}
           emptyDir:
             sizeLimit: {{ .Values.worker.scratch.sizeLimit }}
+          {{- end }}
         {{- end }}

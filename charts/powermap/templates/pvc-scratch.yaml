@@ -1,0 +1,15 @@
+{{- if and .Values.worker.scratch.enabled (not .Values.worker.scratch.existingClaim) .Values.worker.scratch.storageClass }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "powermap.fullname" . }}-scratch
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: {{ .Values.worker.scratch.storageClass }}
+  resources:
+    requests:
+      storage: {{ .Values.worker.scratch.size }}
+{{- end }}

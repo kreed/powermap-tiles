@@ -47,8 +47,13 @@ worker:
     storageClass: ""
     size: 120Gi
   scratch:
-    # Scratch volume for initial planet-latest.osm.pbf download (~85 GB for planet)
+    # Scratch volume for initial planet-latest.osm.pbf download (~85 GB for planet).
+    # Set storageClass (or existingClaim) to back /scratch with a PVC instead of emptyDir
+    # so large PBF downloads don't share I/O with node root/etcd disks.
     enabled: true
+    existingClaim: ""
+    storageClass: ""
+    size: 100Gi
     sizeLimit: 100Gi
   resources:
     requests:
