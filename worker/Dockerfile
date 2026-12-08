@@ -4,7 +4,8 @@ ARG OSM2PGSQL_VERSION=2.3.1
 
 FROM rust:1-trixie AS rust-builder
 WORKDIR /src/worker
-COPY worker/Cargo.toml worker/Cargo.lock ./
+COPY migrations /src/migrations
+COPY worker/Cargo.toml worker/Cargo.lock worker/build.rs ./
 COPY worker/src ./src
 RUN cargo build --release
 

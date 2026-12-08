@@ -105,9 +105,10 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::ApplySql => {
-            let client = db::connect_with_retry(&cli.database_url, 30).await?;
-            db::ensure_postgis(&client).await?;
-            db::apply_sql_dir(&client, &cli.sql_dir).await?;
+            let pool = db::connect_with_retry(&cli.database_url, 30).await?;
+            db::ensure_postgis(&pool).await?;
+            db::apply_migrations(&pool).await?;
+            db::apply_sql_dir(&pool, &cli.sql_dir).await?;
             info!("SQL scripts applied");
         }
         Command::RefreshLowzoom => {
@@ -180,10 +181,12 @@ async fn main() -> Result<()> {
                 if should_delete && let Some(pbf) = effective_pbf {
                     let _ = tokio::fs::remove_file(&pbf).await;
                 }
+                db::apply_migrations(&client).await?;
                 db::apply_sql_dir(&client, &cli.sql_dir).await?;
                 db::mark_bootstrapped(&client).await?;
             } else {
                 info!("completed bootstrap marker detected; skipping bootstrap");
+                db::apply_migrations(&client).await?;
                 db::apply_sql_dir(&client, &cli.sql_dir).await?;
             }
 
