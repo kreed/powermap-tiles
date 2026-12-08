@@ -18,7 +18,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --manifest-path worker/Cargo.toml --check
-      - run: cargo clippy --manifest-path worker/Cargo.toml --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path worker/Cargo.toml --all-targets --all-features -- -D warnings
       - run: cargo test --manifest-path worker/Cargo.toml
 
   lua-check:
@@ -85,7 +85,7 @@ jobs:
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             powermap-worker:ci refresh-lowzoom
           E2E_DATABASE_URL=postgres://power:power@127.0.0.1:5432/power_e2e \
-            cargo test --manifest-path worker/Cargo.toml --test e2e -- --ignored --nocapture
+            cargo test --manifest-path worker/Cargo.toml --features e2e --test e2e -- --nocapture
       - name: Run Luxembourg bootstrap
         run: |
           docker run --rm --network powermap-ci \

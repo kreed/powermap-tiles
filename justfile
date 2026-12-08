@@ -19,7 +19,7 @@ fmt:
 
 # Run Clippy with warnings denied
 clippy:
-    cargo clippy --manifest-path worker/Cargo.toml --all-targets -- -D warnings
+    cargo clippy --manifest-path worker/Cargo.toml --all-targets --all-features -- -D warnings
 
 # Lint SQL and migrations with squawk (PostgreSQL parser + migration safety rules)
 sql-lint:
@@ -27,7 +27,7 @@ sql-lint:
 
 # Run synthetic E2E integration tests against a bootstrapped database (set E2E_DATABASE_URL)
 test-e2e:
-    cargo test --manifest-path worker/Cargo.toml --test e2e -- --ignored --nocapture
+    cargo test --manifest-path worker/Cargo.toml --features e2e --test e2e -- --nocapture
 
 # Boot local PostGIS 18 + worker (Luxembourg extract) + Martin on :3000
 up:

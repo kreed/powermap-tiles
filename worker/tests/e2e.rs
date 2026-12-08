@@ -78,7 +78,6 @@ fn has_bool(features: &[HashMap<String, Value>], key: &str, expected: bool) -> b
 }
 
 #[tokio::test]
-#[ignore = "requires bootstrapped E2E_DATABASE_URL"]
 async fn sqlx_migrations_succeeded() {
     let pool = connect().await;
     let row = sqlx::query(
@@ -96,7 +95,6 @@ async fn sqlx_migrations_succeeded() {
 }
 
 #[tokio::test]
-#[ignore = "requires bootstrapped E2E_DATABASE_URL"]
 async fn lowzoom_materialized_view_populated_and_refreshable() {
     let pool = connect().await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM power_line_lowzoom")
@@ -115,7 +113,6 @@ async fn lowzoom_materialized_view_populated_and_refreshable() {
 }
 
 #[tokio::test]
-#[ignore = "requires bootstrapped E2E_DATABASE_URL"]
 async fn every_polygon_has_matching_label_point() {
     let pool = connect().await;
     let total: i64 = sqlx::query_scalar("SELECT count(*) FROM power_polygon")
@@ -144,7 +141,6 @@ async fn every_polygon_has_matching_label_point() {
 }
 
 #[tokio::test]
-#[ignore = "requires bootstrapped E2E_DATABASE_URL"]
 async fn multipolygon_plant_has_centroid_and_metadata() {
     let pool = connect().await;
     let row = sqlx::query(
@@ -176,7 +172,6 @@ async fn multipolygon_plant_has_centroid_and_metadata() {
 }
 
 #[tokio::test]
-#[ignore = "requires bootstrapped E2E_DATABASE_URL"]
 async fn site_relation_and_closed_way_substation_imported() {
     let pool = connect().await;
 
@@ -203,7 +198,6 @@ async fn site_relation_and_closed_way_substation_imported() {
 }
 
 #[tokio::test]
-#[ignore = "requires bootstrapped E2E_DATABASE_URL"]
 async fn out_of_range_zooms_return_empty() {
     let pool = connect().await;
     assert!(fetch_tile(&pool, -1, 0, 0).await.is_empty());
@@ -211,7 +205,6 @@ async fn out_of_range_zooms_return_empty() {
 }
 
 #[tokio::test]
-#[ignore = "requires bootstrapped E2E_DATABASE_URL"]
 async fn power_tile_zoom_tiers_and_z5_to_z6_continuity() {
     let pool = connect().await;
 

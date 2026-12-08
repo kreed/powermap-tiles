@@ -4,6 +4,13 @@ version = "0.1.0"
 edition = "2024"
 description = "Bootstrap, minutely OSM replication, and low-zoom refresh daemon for powermap"
 
+[features]
+e2e = []
+
+[[test]]
+name = "e2e"
+required-features = ["e2e"]
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"
