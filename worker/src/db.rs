@@ -140,7 +140,14 @@ pub async fn refresh_lowzoom(client: &Client) -> Result<()> {
     Ok(())
 }
 
-pub async fn replication_lag_seconds(client: &Client) -> Result<Option<i64>> {
+#[derive(Debug, Clone)]
+pub struct ReplicationState {
+    pub base_url: String,
+    pub timestamp: String,
+    pub lag_seconds: i64,
+}
+
+pub async fn replication_state(client: &Client) -> Result<Option<ReplicationState>> {
     let exists: bool = client
         .query_one(
             "SELECT to_regclass('public.osm2pgsql_properties') IS NOT NULL",
@@ -154,14 +161,22 @@ pub async fn replication_lag_seconds(client: &Client) -> Result<Option<i64>> {
 
     let row = client
         .query_opt(
-            "SELECT GREATEST(0, EXTRACT(EPOCH FROM (now() - value::timestamptz))::bigint) \
-             FROM osm2pgsql_properties \
-             WHERE property = 'replication_timestamp'",
+            "SELECT \
+                 u.value AS base_url, \
+                 t.value AS ts, \
+                 GREATEST(0, EXTRACT(EPOCH FROM (now() - t.value::timestamptz))::bigint) AS lag_secs \
+             FROM osm2pgsql_properties u \
+             JOIN osm2pgsql_properties t ON t.property = 'replication_timestamp' \
+             WHERE u.property = 'replication_base_url'",
             &[],
         )
         .await?;
 
-    Ok(row.map(|r| r.get::<_, i64>(0)))
+    Ok(row.map(|r| ReplicationState {
+        base_url: r.get(0),
+        timestamp: r.get(1),
+        lag_seconds: r.get(2),
+    }))
 }
 
 #[cfg(test)]

@@ -208,6 +208,21 @@ async fn main() -> Result<()> {
                         break;
                     }
                     _ = repl_tick.tick() => {
+                        if let Ok(Some(state)) = db::replication_state(&client).await {
+                            metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
+                            if let Some(target_server) =
+                                replication::desired_replication_server(&state.base_url, state.lag_seconds)
+                                && let Err(err) = replication::switch_replication_server(
+                                    &osm_cfg,
+                                    target_server,
+                                    &state.timestamp,
+                                )
+                                .await
+                            {
+                                warn!(%err, %target_server, "failed to switch replication server; continuing with current server");
+                            }
+                        }
+
                         metrics.replication_runs_total.fetch_add(1, Ordering::Relaxed);
                         let start = Instant::now();
                         match replication::run_replication_update(&osm_cfg).await {
@@ -215,8 +230,20 @@ async fn main() -> Result<()> {
                                 let ms = start.elapsed().as_millis() as u64;
                                 metrics.last_diff_duration_ms.store(ms, Ordering::Relaxed);
                                 info!(elapsed_ms = ms, "replication cycle complete");
-                                if let Ok(Some(lag)) = db::replication_lag_seconds(&client).await {
-                                    metrics.replication_lag_seconds.store(lag, Ordering::Relaxed);
+                                if let Ok(Some(state)) = db::replication_state(&client).await {
+                                    metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
+                                    if let Some(target_server) = replication::desired_replication_server(
+                                        &state.base_url,
+                                        state.lag_seconds,
+                                    ) && let Err(err) = replication::switch_replication_server(
+                                        &osm_cfg,
+                                        target_server,
+                                        &state.timestamp,
+                                    )
+                                    .await
+                                    {
+                                        warn!(%err, %target_server, "failed to switch replication server after catch-up");
+                                    }
                                 }
                             }
                             Err(err) => {

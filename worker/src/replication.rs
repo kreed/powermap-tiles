@@ -82,7 +82,51 @@ pub async fn run_initial_import(cfg: &Osm2pgsqlConfig, pbf_path: &Path) -> Resul
     Ok(())
 }
 
-const DEFAULT_REPLICATION_SERVER: &str = "https://planet.openstreetmap.org/replication/minute/";
+pub const MINUTE_REPLICATION_SERVER: &str = "https://planet.openstreetmap.org/replication/minute/";
+pub const HOUR_REPLICATION_SERVER: &str = "https://planet.openstreetmap.org/replication/hour/";
+pub const HOUR_CATCHUP_THRESHOLD_SECS: i64 = 2 * 3600;
+
+/// Decide whether to switch between OSM's hourly and minutely replication
+/// feeds based on current backlog lag. Leaves non-standard servers untouched.
+pub fn desired_replication_server(
+    current_base_url: &str,
+    lag_seconds: i64,
+) -> Option<&'static str> {
+    let normalized = current_base_url.trim_end_matches('/');
+    let minute = MINUTE_REPLICATION_SERVER.trim_end_matches('/');
+    let hour = HOUR_REPLICATION_SERVER.trim_end_matches('/');
+
+    if normalized == minute && lag_seconds >= HOUR_CATCHUP_THRESHOLD_SECS {
+        Some(HOUR_REPLICATION_SERVER)
+    } else if normalized == hour && lag_seconds < HOUR_CATCHUP_THRESHOLD_SECS {
+        Some(MINUTE_REPLICATION_SERVER)
+    } else {
+        None
+    }
+}
+
+pub async fn switch_replication_server(
+    cfg: &Osm2pgsqlConfig,
+    server: &str,
+    start_at: &str,
+) -> Result<()> {
+    info!(%server, %start_at, "switching osm2pgsql-replication server");
+    let status = Command::new("osm2pgsql-replication")
+        .args([
+            "init",
+            &format!("--database={}", cfg.database_url),
+            &format!("--server={server}"),
+            &format!("--start-at={start_at}"),
+        ])
+        .status()
+        .await
+        .context("failed to spawn osm2pgsql-replication init for server switch")?;
+
+    if !status.success() {
+        bail!("osm2pgsql-replication init --server={server} failed with exit status {status}");
+    }
+    Ok(())
+}
 
 pub async fn init_replication(cfg: &Osm2pgsqlConfig, pbf_path: Option<&Path>) -> Result<()> {
     info!("initializing osm2pgsql-replication metadata");
@@ -105,7 +149,7 @@ pub async fn init_replication(cfg: &Osm2pgsqlConfig, pbf_path: Option<&Path>) ->
         }
         warn!(
             %status,
-            server = DEFAULT_REPLICATION_SERVER,
+            server = MINUTE_REPLICATION_SERVER,
             "osm2pgsql-replication init with --osm-file failed; falling back to --server"
         );
     }
@@ -114,7 +158,7 @@ pub async fn init_replication(cfg: &Osm2pgsqlConfig, pbf_path: Option<&Path>) ->
         .args([
             "init",
             &format!("--database={}", cfg.database_url),
-            &format!("--server={DEFAULT_REPLICATION_SERVER}"),
+            &format!("--server={MINUTE_REPLICATION_SERVER}"),
         ])
         .status()
         .await
@@ -174,5 +218,39 @@ mod tests {
         assert_eq!(args[0], "update");
         assert!(args.contains(&"--max-diff-size=25".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--flat-nodes=")));
+    }
+
+    #[test]
+    fn switches_between_minute_and_hour_servers_based_on_lag() {
+        assert_eq!(
+            desired_replication_server(MINUTE_REPLICATION_SERVER, 3 * 3600),
+            Some(HOUR_REPLICATION_SERVER)
+        );
+        assert_eq!(
+            desired_replication_server(
+                "https://planet.openstreetmap.org/replication/minute",
+                2 * 3600
+            ),
+            Some(HOUR_REPLICATION_SERVER)
+        );
+        assert_eq!(
+            desired_replication_server(MINUTE_REPLICATION_SERVER, 3600),
+            None
+        );
+        assert_eq!(
+            desired_replication_server(HOUR_REPLICATION_SERVER, 3600),
+            Some(MINUTE_REPLICATION_SERVER)
+        );
+        assert_eq!(
+            desired_replication_server(HOUR_REPLICATION_SERVER, 3 * 3600),
+            None
+        );
+        assert_eq!(
+            desired_replication_server(
+                "https://download.geofabrik.de/europe/luxembourg-updates/",
+                10 * 3600
+            ),
+            None
+        );
     }
 }
