@@ -36,7 +36,7 @@ worker:
   pbfUrl: "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
   cacheMb: 2048
   processes: 4
-  maxDiffSizeMb: 50
+  maxDiffSizeMb: 500
   replicationIntervalSecs: 60
   lowzoomRefreshIntervalSecs: 900
   disableReplication: false

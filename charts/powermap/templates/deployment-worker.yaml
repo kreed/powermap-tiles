@@ -54,6 +54,8 @@ spec:
             {{- if .Values.worker.scratch.enabled }}
             - name: WORK_DIR
               value: /scratch
+            - name: TMPDIR
+              value: /scratch
             {{- end }}
           ports:
             - name: metrics

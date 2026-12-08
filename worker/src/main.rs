@@ -67,7 +67,7 @@ enum Command {
         processes: u32,
 
         /// Max diff size in MB per replication cycle
-        #[arg(long, env = "MAX_DIFF_SIZE_MB", default_value_t = 50)]
+        #[arg(long, env = "MAX_DIFF_SIZE_MB", default_value_t = 500)]
         max_diff_size_mb: u32,
 
         /// Interval between replication cycles in seconds (0 = bootstrap once and exit)
