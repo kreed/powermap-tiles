@@ -28,6 +28,19 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lua5.4
       - run: luac5.4 -p flex/power.lua
 
+  sql-lint:
+    runs-on: ubuntu-latest
+    env:
+      SQUAWK_VERSION: v2.75.0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install squawk
+        run: |
+          curl -fsSL "https://github.com/sbdchd/squawk/releases/download/${SQUAWK_VERSION}/squawk-linux-x64" -o /tmp/squawk
+          chmod +x /tmp/squawk
+      - name: Lint SQL and migrations
+        run: /tmp/squawk migrations/*.sql sql/*.sql bench/verify-db.sql
+
   helm-lint:
     runs-on: ubuntu-latest
     steps:
@@ -38,7 +51,7 @@ jobs:
 
   integration-bench:
     runs-on: ubuntu-latest
-    needs: [rust, lua-check]
+    needs: [rust, lua-check, sql-lint]
     steps:
       - uses: actions/checkout@v7
       - name: Build powermap-worker image
@@ -60,6 +73,10 @@ jobs:
             -e OSM2PGSQL_CACHE_MB=512 \
             -e OSM2PGSQL_PROCESSES=2 \
             powermap-worker:ci run
+      - name: Run plpgsql_check and SQL integration assertions
+        run: |
+          docker exec pg sh -c "apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-plpgsql-check >/dev/null"
+          docker exec -i pg psql -v ON_ERROR_STOP=1 -U power -d power < bench/verify-db.sql
       - name: Start Martin and run k6 tile benchmark
         run: |
           docker run -d --name martin --network powermap-ci \

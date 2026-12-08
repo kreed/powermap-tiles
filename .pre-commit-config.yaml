@@ -1,0 +1,6 @@
+repos:
+  - repo: https://github.com/sbdchd/squawk
+    rev: v2.75.0
+    hooks:
+      - id: squawk
+        files: ^(migrations/.*\.sql|sql/.*\.sql|bench/verify-db\.sql)$

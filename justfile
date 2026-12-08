@@ -21,6 +21,10 @@ fmt:
 clippy:
     cargo clippy --manifest-path worker/Cargo.toml --all-targets -- -D warnings
 
+# Lint SQL and migrations with squawk (PostgreSQL parser + migration safety rules)
+sql-lint:
+    squawk migrations/*.sql sql/*.sql bench/verify-db.sql
+
 # Boot local PostGIS 18 + worker (Luxembourg extract) + Martin on :3000
 up:
     {{compose}} up --build
