@@ -73,9 +73,14 @@ jobs:
             -e OSM2PGSQL_CACHE_MB=512 \
             -e OSM2PGSQL_PROCESSES=2 \
             powermap-worker:ci run
-      - name: Run plpgsql_check and SQL integration assertions
+      - name: Run DB E2E assertions (idempotency, lowzoom refresh, tile tiers, invariants)
         run: |
-          docker exec pg sh -c "apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-plpgsql-check >/dev/null"
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power \
+            powermap-worker:ci apply-sql
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power \
+            powermap-worker:ci refresh-lowzoom
           docker exec -i pg psql -v ON_ERROR_STOP=1 -U power -d power < bench/verify-db.sql
       - name: Start Martin and run k6 tile benchmark
         run: |
