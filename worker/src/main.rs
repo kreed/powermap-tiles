@@ -82,6 +82,14 @@ enum Command {
         #[arg(long, env = "DISABLE_REPLICATION", default_value_t = false)]
         disable_replication: bool,
 
+        /// Minimum free space (MiB) required on the flatnodes filesystem before running osm2pgsql
+        #[arg(long, env = "MIN_FLATNODES_FREE_MB", default_value_t = 4096)]
+        min_flatnodes_free_mb: u64,
+
+        /// Minimum free space (MiB) required on the scratch/temp filesystem before running osm2pgsql
+        #[arg(long, env = "MIN_SCRATCH_FREE_MB", default_value_t = 2048)]
+        min_scratch_free_mb: u64,
+
         /// Bind address for /healthz, /readyz, and /metrics
         #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9101")]
         metrics_addr: SocketAddr,
@@ -131,8 +139,13 @@ async fn main() -> Result<()> {
             replication_interval_secs,
             lowzoom_refresh_interval_secs,
             disable_replication,
+            min_flatnodes_free_mb,
+            min_scratch_free_mb,
             metrics_addr,
         } => {
+            let scratch_dir = std::env::var_os("TMPDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| work_dir.clone());
             let metrics = Arc::new(Metrics::default());
             let metrics_server = Arc::clone(&metrics);
             tokio::spawn(async move {
@@ -211,6 +224,27 @@ async fn main() -> Result<()> {
                         break;
                     }
                     _ = repl_tick.tick() => {
+                        if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref()
+                            && let Err(err) = replication::ensure_disk_headroom(
+                                "flatnodes",
+                                flatnodes,
+                                min_flatnodes_free_mb,
+                            )
+                        {
+                            metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
+                            error!(%err, "skipping replication cycle due to insufficient flatnodes disk space");
+                            continue;
+                        }
+                        if let Err(err) = replication::ensure_disk_headroom(
+                            "scratch",
+                            &scratch_dir,
+                            min_scratch_free_mb,
+                        ) {
+                            metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
+                            error!(%err, "skipping replication cycle due to insufficient scratch disk space");
+                            continue;
+                        }
+
                         if let Ok(Some(state)) = db::replication_state(&client).await {
                             metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
                             if let Some(target_server) =
@@ -233,6 +267,15 @@ async fn main() -> Result<()> {
                                 let ms = start.elapsed().as_millis() as u64;
                                 metrics.last_diff_duration_ms.store(ms, Ordering::Relaxed);
                                 info!(elapsed_ms = ms, "replication cycle complete");
+                                if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref()
+                                    && let Ok((_, avail)) = replication::available_bytes(flatnodes)
+                                    && avail < 512 * 1024 * 1024
+                                {
+                                    error!(
+                                        avail_mb = avail / (1024 * 1024),
+                                        "flatnodes free space fell below 512 MiB during replication cycle; verify recent geometries for missing nodes"
+                                    );
+                                }
                                 if let Ok(Some(state)) = db::replication_state(&client).await {
                                     metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
                                     if let Some(target_server) = replication::desired_replication_server(
