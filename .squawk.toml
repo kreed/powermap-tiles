@@ -1,16 +1,6 @@
 pg_version = "18.0"
 
-# Excluded rules:
-# - require-lock-timeout / require-statement-timeout: single-writer bootstrap/worker setup
-#   where CREATE MATERIALIZED VIEW legitimately takes >5s.
-# - require-concurrent-index-creation: declarative bootstrap indexes in sql/ run in
-#   multi-statement scripts before traffic (CONCURRENTLY cannot run in transactions).
-# - ban-char-field / prefer-bigint-over-int: osm2pgsql Flex tables use char(1) osm_type
-#   and int4 max_voltage; sidecar tables match those column types directly.
 excluded_rules = [
-    "ban-char-field",
-    "prefer-bigint-over-int",
-    "require-concurrent-index-creation",
-    "require-lock-timeout",
-    "require-statement-timeout",
+    "require-lock-timeout",      # single-writer worker applies DDL before replication
+    "require-statement-timeout", # CREATE MATERIALIZED VIEW legitimately takes >5s
 ]
