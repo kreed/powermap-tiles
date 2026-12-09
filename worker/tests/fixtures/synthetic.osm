@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <osm version="0.6" generator="powermap-tiles-test-fixture">
   <!-- Nodes for transmission & distribution lines (all within ~20km of 49.61, 6.13) -->
-  <!-- 400 kV transmission line -->
-  <node id="101" version="1" lat="49.550" lon="6.050"/>
+  <!-- 400 kV transmission line (~50 km in EPSG:3857 so it survives z0 sub-pixel stub filter) -->
+  <node id="101" version="1" lat="49.450" lon="5.950"/>
   <node id="102" version="1" lat="49.625" lon="6.150"/>
-  <node id="103" version="1" lat="49.700" lon="6.250"/>
+  <node id="103" version="1" lat="49.800" lon="6.350"/>
 
-  <!-- 115 kV transmission line (guards z5 -> z6 continuity) -->
+  <!-- 115 kV sub-transmission line (appears at z5+) -->
   <node id="111" version="1" lat="49.560" lon="6.080"/>
   <node id="112" version="1" lat="49.620" lon="6.150"/>
   <node id="113" version="1" lat="49.680" lon="6.220"/>
 
-  <!-- 500 kV HVDC cable -->
-  <node id="121" version="1" lat="49.580" lon="6.050"/>
-  <node id="122" version="1" lat="49.650" lon="6.250"/>
+  <!-- 500 kV HVDC cable (~50 km in EPSG:3857) -->
+  <node id="121" version="1" lat="49.480" lon="5.950"/>
+  <node id="122" version="1" lat="49.750" lon="6.350"/>
 
-  <!-- 40 kV line (z8+) -->
+  <!-- 40 kV sub-transmission line (appears at z5+, full metadata at z8+) -->
   <node id="131" version="1" lat="49.600" lon="6.100"/>
   <node id="132" version="1" lat="49.640" lon="6.180"/>
 

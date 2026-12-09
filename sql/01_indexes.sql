@@ -33,6 +33,16 @@ CREATE INDEX IF NOT EXISTS power_line_40kv_idx
 CREATE INDEX IF NOT EXISTS power_line_geom_idx
     ON power_line USING gist (geom);
 
+CREATE INDEX IF NOT EXISTS power_point_z5_idx
+    ON power_point USING gist (geom)
+    WHERE (kind = 'substation' AND (max_voltage >= 200000 OR is_dc))
+       OR (kind = 'plant' AND capacity > 300000000);
+
+CREATE INDEX IF NOT EXISTS power_point_z8_idx
+    ON power_point USING gist (geom)
+    WHERE (kind = 'substation' AND (max_voltage >= 40000 OR is_dc))
+       OR (kind = 'plant' AND capacity > 30000000);
+
 CREATE INDEX IF NOT EXISTS power_point_major_idx
     ON power_point USING gist (geom)
     WHERE kind IN ('substation', 'plant');

@@ -1,9 +1,11 @@
--- Lock-free materialized view for z0-z5 generalized high-voltage lines.
+-- Lock-free materialized view for z0-z7 generalized transmission lines (>=40 kV + DC).
 -- Refreshed every 15 minutes via: REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom;
 --
 -- Spatially bucketed (~500 km Web Mercator grid) and dumped to individual
 -- LineStrings before simplification/subdivision so GEOS never processes an
 -- entire global voltage class as a single giant MultiLineString.
+-- Stores pre-subdivide line_length so sub-pixel stub filtering at low zooms
+-- never drops short ST_Subdivide tail segments of long corridors.
 --
 -- Initial matview indexes run on bootstrap in multi-statement scripts:
 -- squawk-ignore-file require-concurrent-index-creation
@@ -21,7 +23,7 @@ WITH merged AS (
     LEFT JOIN power_grid_membership g
         ON g.osm_type = 'W' AND g.osm_id = l.osm_id
     WHERE l.kind IN ('line', 'cable')
-      AND (l.max_voltage >= 100000 OR l.is_dc)
+      AND (l.max_voltage >= 40000 OR l.is_dc)
       AND NOT l.disused
     GROUP BY
         l.kind,
@@ -39,8 +41,9 @@ subdivided AS (
         is_dc,
         construction,
         grid_id,
+        ST_Length(geom) AS line_length,
         ST_Subdivide(
-            ST_SimplifyPreserveTopology(geom, 500),
+            ST_SimplifyPreserveTopology(geom, 250),
             256
         ) AS geom
     FROM merged
@@ -53,6 +56,7 @@ SELECT
     is_dc,
     construction,
     grid_id,
+    line_length,
     geom
 FROM subdivided
 WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom);
@@ -62,8 +66,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS power_line_lowzoom_uidx
 
 CREATE INDEX IF NOT EXISTS power_line_lowzoom_z0_idx
     ON power_line_lowzoom USING gist (geom)
-    WHERE max_voltage >= 300000 OR is_dc;
+    WHERE max_voltage >= 200000 OR is_dc;
 
-CREATE INDEX IF NOT EXISTS power_line_lowzoom_z3_idx
+CREATE INDEX IF NOT EXISTS power_line_lowzoom_z5_idx
     ON power_line_lowzoom USING gist (geom)
-    WHERE max_voltage >= 100000 OR is_dc;
+    WHERE max_voltage >= 40000 OR is_dc;
