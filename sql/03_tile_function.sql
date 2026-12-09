@@ -8,12 +8,13 @@ STABLE
 PARALLEL SAFE
 AS $$
 DECLARE
-    bounds      geometry;
-    mvt_line    bytea;
-    mvt_point   bytea;
-    mvt_polygon bytea;
-    mvt_unit    double precision;
-    simplify_tol double precision;
+    bounds              geometry;
+    mvt_line            bytea;
+    mvt_point           bytea;
+    mvt_polygon         bytea;
+    mvt_polygon_outline bytea;
+    mvt_unit            double precision;
+    simplify_tol        double precision;
 BEGIN
     IF z < 0 OR z > 14 THEN
         RETURN ''::bytea;
@@ -178,6 +179,14 @@ BEGIN
                 p.construction,
                 p.disused,
                 p.max_voltage,
+                CASE
+                    WHEN p.kind = 'substation' THEN
+                        CASE
+                            WHEN p.is_dc THEN -1
+                            WHEN p.max_voltage >= 20000 THEN p.max_voltage
+                            ELSE 0
+                        END
+                END AS substation_voltage,
                 p.voltage_pretty,
                 p.frequency,
                 p.is_dc,
@@ -216,6 +225,14 @@ BEGIN
                 p.construction,
                 p.disused,
                 p.max_voltage,
+                CASE
+                    WHEN p.kind = 'substation' THEN
+                        CASE
+                            WHEN p.is_dc THEN -1
+                            WHEN p.max_voltage >= 20000 THEN p.max_voltage
+                            ELSE 0
+                        END
+                END AS substation_voltage,
                 p.voltage_pretty,
                 p.frequency,
                 p.is_dc,
@@ -254,6 +271,14 @@ BEGIN
                 p.construction,
                 p.disused,
                 p.max_voltage,
+                CASE
+                    WHEN p.kind = 'substation' THEN
+                        CASE
+                            WHEN p.is_dc THEN -1
+                            WHEN p.max_voltage >= 20000 THEN p.max_voltage
+                            ELSE 0
+                        END
+                END AS substation_voltage,
                 p.voltage_pretty,
                 p.frequency,
                 p.is_dc,
@@ -309,10 +334,14 @@ BEGIN
         WHERE q.geom IS NOT NULL;
     END IF;
 
-    -- 3. power-polygon layer (substations, plants, and solar/generator areas)
+    -- 3. power-polygon (fills) and power-polygon-outline (open-linestring boundaries)
+    -- Substation and plant polygons use buffer=2 (enough to avoid MapLibre subpixel
+    -- anti-aliasing seams while shrinking unclipped JOSM fill overlap 16x), and their
+    -- outlines are emitted as open linestrings via ST_Boundary (clipped without
+    -- artificial tile-edge closing segments). Solar generator polygons keep buffer=32
+    -- for fill-outline-color.
     IF z >= 11 THEN
-        SELECT ST_AsMVT(q, 'power-polygon', 4096, 'geom') INTO mvt_polygon
-        FROM (
+        WITH polys AS (
             SELECT
                 poly.osm_type,
                 poly.osm_id,
@@ -322,6 +351,14 @@ BEGIN
                 poly.construction,
                 poly.disused,
                 p.max_voltage,
+                CASE
+                    WHEN poly.kind = 'substation' THEN
+                        CASE
+                            WHEN COALESCE(p.is_dc, false) THEN -1
+                            WHEN p.max_voltage >= 20000 THEN p.max_voltage
+                            ELSE 0
+                        END
+                END AS substation_voltage,
                 p.voltage_pretty,
                 p.frequency,
                 COALESCE(p.is_dc, false) AS is_dc,
@@ -336,7 +373,7 @@ BEGIN
                 p.wikipedia,
                 p.website,
                 g.grid_id,
-                ST_AsMVTGeom(poly.geom, bounds, 4096, 32, true) AS geom
+                poly.geom
             FROM power_polygon poly
             LEFT JOIN power_point p
                 ON p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id
@@ -347,13 +384,67 @@ BEGIN
                   poly.kind IN ('substation', 'plant')
                   OR (z >= 13 AND poly.kind = 'generator')
               )
-        ) q
-        WHERE q.geom IS NOT NULL;
+        )
+        SELECT
+            (
+                SELECT ST_AsMVT(q, 'power-polygon', 4096, 'geom')
+                FROM (
+                    SELECT
+                        osm_type,
+                        osm_id,
+                        kind,
+                        substation,
+                        fuel,
+                        construction,
+                        disused,
+                        max_voltage,
+                        substation_voltage,
+                        voltage_pretty,
+                        frequency,
+                        is_dc,
+                        capacity,
+                        capacity_pretty,
+                        name,
+                        ref,
+                        refs,
+                        operator,
+                        operator_wikidata,
+                        wikidata,
+                        wikipedia,
+                        website,
+                        grid_id,
+                        ST_AsMVTGeom(
+                            geom,
+                            bounds,
+                            4096,
+                            CASE WHEN kind = 'generator' THEN 32 ELSE 2 END,
+                            true
+                        ) AS geom
+                    FROM polys
+                ) q
+                WHERE q.geom IS NOT NULL
+            ),
+            (
+                SELECT ST_AsMVT(q, 'power-polygon-outline', 4096, 'geom')
+                FROM (
+                    SELECT
+                        kind AS outline_kind,
+                        max_voltage AS outline_max_voltage,
+                        is_dc AS outline_is_dc,
+                        substation_voltage AS outline_voltage,
+                        ST_AsMVTGeom(ST_Boundary(geom), bounds, 4096, 16, true) AS geom
+                    FROM polys
+                    WHERE kind IN ('substation', 'plant')
+                ) q
+                WHERE q.geom IS NOT NULL
+            )
+        INTO mvt_polygon, mvt_polygon_outline;
     END IF;
 
     RETURN COALESCE(mvt_line, ''::bytea)
         || COALESCE(mvt_point, ''::bytea)
-        || COALESCE(mvt_polygon, ''::bytea);
+        || COALESCE(mvt_polygon, ''::bytea)
+        || COALESCE(mvt_polygon_outline, ''::bytea);
 END;
 $$;
 
@@ -365,6 +456,7 @@ COMMENT ON FUNCTION power_tile(integer, integer, integer) IS $tj${
   "vector_layers": [
     {"id": "power-line", "minzoom": 0, "maxzoom": 14, "fields": {}},
     {"id": "power-point", "minzoom": 5, "maxzoom": 14, "fields": {}},
-    {"id": "power-polygon", "minzoom": 11, "maxzoom": 14, "fields": {}}
+    {"id": "power-polygon", "minzoom": 11, "maxzoom": 14, "fields": {}},
+    {"id": "power-polygon-outline", "minzoom": 11, "maxzoom": 14, "fields": {}}
   ]
 }$tj$;

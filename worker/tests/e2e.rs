@@ -269,12 +269,18 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let pts_z8 = layer_features(&mvt_z8, "power-point");
     assert!(has_str(&pts_z8, "name", "Horizon Solar Fixture"));
 
-    // z11: power-polygon layer appears with joined metadata from power_point
+    // z11: power-polygon and power-polygon-outline layers appear with joined metadata
     let (x11, y11) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 11);
     let mvt_z11 = fetch_tile(&pool, 11, x11, y11).await;
     let polys_z11 = layer_features(&mvt_z11, "power-polygon");
     assert!(has_str(&polys_z11, "name", "Horizon Solar Fixture"));
     assert!(has_str(&polys_z11, "name", "Test 230kV Substation"));
+    assert!(has_int(&polys_z11, "substation_voltage", 230_000));
+    let outlines_z11 = layer_features(&mvt_z11, "power-polygon-outline");
+    assert!(has_str(&outlines_z11, "outline_kind", "substation"));
+    assert!(has_int(&outlines_z11, "outline_voltage", 230_000));
+    assert!(has_int(&outlines_z11, "outline_max_voltage", 230_000));
+    assert!(has_str(&outlines_z11, "outline_kind", "plant"));
 
     // z12: minor_line appears
     let (x12, y12) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 12);
