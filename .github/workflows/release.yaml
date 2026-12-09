@@ -11,6 +11,8 @@ permissions:
 jobs:
   ci:
     uses: ./.github/workflows/ci.yaml
+    with:
+      write_cache: true
 
   publish-worker:
     needs: [ci]
@@ -41,7 +43,6 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
   publish-chart:
     needs: [ci]

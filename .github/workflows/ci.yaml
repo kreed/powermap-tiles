@@ -2,8 +2,12 @@ name: CI
 
 on:
   pull_request:
-    branches: [master, main]
+    branches: [main]
   workflow_call:
+    inputs:
+      write_cache:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,6 +20,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: worker
+          shared-key: rust
       - run: cargo fmt --manifest-path worker/Cargo.toml --check
       - run: cargo clippy --manifest-path worker/Cargo.toml --all-targets --all-features -- -D warnings
       - run: cargo test --manifest-path worker/Cargo.toml
@@ -54,8 +62,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: worker
+          shared-key: e2e
+      - uses: docker/setup-buildx-action@v4
       - name: Build powermap-worker image
-        run: docker build -t powermap-worker:ci -f worker/Dockerfile .
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: worker/Dockerfile
+          load: true
+          tags: powermap-worker:ci
+          cache-from: type=gha
+          cache-to: ${{ inputs.write_cache && 'type=gha,mode=max' || '' }}
       - name: Start PostGIS 18
         run: |
           docker network create powermap-ci
