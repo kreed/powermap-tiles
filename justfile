@@ -5,21 +5,25 @@ base_url := env("BASE_URL", "http://localhost:3000")
 default:
     @just --list
 
-# Check Rust worker compilation
+# Check Rust crates compilation
 check:
     cargo check --manifest-path worker/Cargo.toml
+    cargo check --manifest-path history/Cargo.toml
 
-# Run Rust worker unit tests
+# Run Rust unit tests
 test:
     cargo test --manifest-path worker/Cargo.toml
+    cargo test --manifest-path history/Cargo.toml
 
-# Format Rust worker code
+# Format Rust code
 fmt:
     cargo fmt --manifest-path worker/Cargo.toml
+    cargo fmt --manifest-path history/Cargo.toml
 
 # Run Clippy with warnings denied
 clippy:
     cargo clippy --manifest-path worker/Cargo.toml --all-targets --all-features -- -D warnings
+    cargo clippy --manifest-path history/Cargo.toml --all-targets -- -D warnings
 
 # Lint SQL and migrations with squawk (PostgreSQL parser + migration safety rules)
 sql-lint:

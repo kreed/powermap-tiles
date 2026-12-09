@@ -1,0 +1,13 @@
+[package]
+name = "powermap-history"
+version = "0.1.0"
+edition = "2024"
+description = "OSM full-history (.osh.pbf) to temporally deduplicated GeoJSONSeq ETL for powermap time-lapse"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+osmpbf = "0.3"
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

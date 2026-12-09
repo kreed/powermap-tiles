@@ -27,6 +27,9 @@ jobs:
       - run: cargo fmt --manifest-path worker/Cargo.toml --check
       - run: cargo clippy --manifest-path worker/Cargo.toml --all-targets --all-features -- -D warnings
       - run: cargo test --manifest-path worker/Cargo.toml
+      - run: cargo fmt --manifest-path history/Cargo.toml --check
+      - run: cargo clippy --manifest-path history/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path history/Cargo.toml
 
   lua-check:
     runs-on: ubuntu-latest

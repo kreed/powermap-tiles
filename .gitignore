@@ -1,5 +1,9 @@
 /worker/target
+/history/target
 *.osm.pbf
+*.osh.pbf
+*.pmtiles
+*.geojsonl
 *.o5m
 *.osc
 *.bin
