@@ -1063,6 +1063,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "libc",
  "mvt-reader",
  "sqlx",
  "tokio",

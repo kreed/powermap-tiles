@@ -1,8 +1,61 @@
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 use tracing::{info, warn};
+
+const MIB: u64 = 1024 * 1024;
+
+/// Return available unprivileged bytes on the filesystem backing `path`
+/// (walking up to the nearest existing ancestor if `path` does not exist yet).
+/// On ZFS/CSI PVCs this reflects `min(dataset quota free, pool free)`.
+pub fn available_bytes(path: &Path) -> Result<(PathBuf, u64)> {
+    let mut cur = path;
+    while !cur.exists() {
+        cur = cur.parent().with_context(|| {
+            format!(
+                "no existing ancestor directory found for {}",
+                path.display()
+            )
+        })?;
+    }
+
+    let c_path = CString::new(cur.as_os_str().as_bytes())
+        .with_context(|| format!("path contains interior NUL byte: {}", cur.display()))?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        bail!("statvfs({}) failed: {err}", cur.display());
+    }
+
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    let avail = (stat.f_bavail as u64).saturating_mul(block_size);
+    Ok((cur.to_path_buf(), avail))
+}
+
+/// Fail-closed pre-flight check ensuring `path`'s filesystem has at least
+/// `min_free_mb` MiB available before invoking `osm2pgsql`.
+pub fn ensure_disk_headroom(label: &str, path: &Path, min_free_mb: u64) -> Result<u64> {
+    let (resolved, avail) = available_bytes(path)?;
+    let min_bytes = min_free_mb.saturating_mul(MIB);
+    if min_free_mb > 0 && avail < min_bytes {
+        let avail_mb = avail / MIB;
+        bail!(
+            "{label} filesystem ({}) has only {avail_mb} MiB available, below required \
+             {min_free_mb} MiB headroom; refusing to run osm2pgsql to prevent silent \
+             flatnodes/diff corruption",
+            resolved.display()
+        );
+    }
+    Ok(avail)
+}
 
 #[derive(Debug, Clone)]
 pub struct Osm2pgsqlConfig {
@@ -251,6 +304,25 @@ mod tests {
                 10 * 3600
             ),
             None
+        );
+    }
+
+    #[test]
+    fn disk_headroom_walks_ancestors_and_fails_closed() {
+        let missing_child = Path::new("/tmp/powermap-nonexistent-dir/nodes.bin");
+        let (resolved, avail) = available_bytes(missing_child).expect("statvfs on /tmp ancestor");
+        assert!(resolved.exists());
+        assert!(avail > 0);
+
+        ensure_disk_headroom("test-zero", missing_child, 0).expect("0 MiB threshold passes");
+        ensure_disk_headroom("test-small", missing_child, 1).expect("1 MiB threshold passes");
+
+        let err = ensure_disk_headroom("flatnodes", missing_child, u64::MAX / MIB)
+            .expect_err("impossible threshold must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("refusing to run osm2pgsql"),
+            "unexpected error: {msg}"
         );
     }
 }
