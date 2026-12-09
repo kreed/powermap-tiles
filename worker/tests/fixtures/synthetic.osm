@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="powermap-tiles-test-fixture">
+  <!-- Nodes for transmission & distribution lines (all within ~20km of 49.61, 6.13) -->
+  <!-- 400 kV transmission line -->
+  <node id="101" version="1" lat="49.550" lon="6.050"/>
+  <node id="102" version="1" lat="49.625" lon="6.150"/>
+  <node id="103" version="1" lat="49.700" lon="6.250"/>
+
+  <!-- 115 kV transmission line (guards z5 -> z6 continuity) -->
+  <node id="111" version="1" lat="49.560" lon="6.080"/>
+  <node id="112" version="1" lat="49.620" lon="6.150"/>
+  <node id="113" version="1" lat="49.680" lon="6.220"/>
+
+  <!-- 500 kV HVDC cable -->
+  <node id="121" version="1" lat="49.580" lon="6.050"/>
+  <node id="122" version="1" lat="49.650" lon="6.250"/>
+
+  <!-- 40 kV line (z8+) -->
+  <node id="131" version="1" lat="49.600" lon="6.100"/>
+  <node id="132" version="1" lat="49.640" lon="6.180"/>
+
+  <!-- 20 kV minor_line (z12+) -->
+  <node id="141" version="1" lat="49.610" lon="6.120"/>
+  <node id="142" version="1" lat="49.620" lon="6.150"/>
+
+  <!-- 3 outer parcels for MultiPolygon solar plant (relation 1001) -->
+  <!-- Parcel 1 -->
+  <node id="201" version="1" lat="49.606" lon="6.124"/>
+  <node id="202" version="1" lat="49.606" lon="6.128"/>
+  <node id="203" version="1" lat="49.609" lon="6.128"/>
+  <node id="204" version="1" lat="49.609" lon="6.124"/>
+  <!-- Parcel 2 -->
+  <node id="211" version="1" lat="49.606" lon="6.130"/>
+  <node id="212" version="1" lat="49.606" lon="6.134"/>
+  <node id="213" version="1" lat="49.609" lon="6.134"/>
+  <node id="214" version="1" lat="49.609" lon="6.130"/>
+  <!-- Parcel 3 -->
+  <node id="221" version="1" lat="49.611" lon="6.127"/>
+  <node id="222" version="1" lat="49.611" lon="6.131"/>
+  <node id="223" version="1" lat="49.614" lon="6.131"/>
+  <node id="224" version="1" lat="49.614" lon="6.127"/>
+
+  <!-- Closed-way substation (way 2009) -->
+  <node id="301" version="1" lat="49.615" lon="6.135"/>
+  <node id="302" version="1" lat="49.615" lon="6.138"/>
+  <node id="303" version="1" lat="49.617" lon="6.138"/>
+  <node id="304" version="1" lat="49.617" lon="6.135"/>
+
+  <!-- Member node for type=site plant (relation 1002) -->
+  <node id="401" version="1" lat="49.620" lon="6.140">
+    <tag k="power" v="generator"/>
+    <tag k="generator:source" v="wind"/>
+    <tag k="generator:output:electricity" v="5 MW"/>
+  </node>
+
+  <!-- Equipment nodes (z13 tower, z14 pole) -->
+  <node id="501" version="1" lat="49.612" lon="6.132">
+    <tag k="power" v="tower"/>
+  </node>
+  <node id="502" version="1" lat="49.613" lon="6.133">
+    <tag k="power" v="pole"/>
+  </node>
+
+  <!-- Ways -->
+  <way id="2001" version="1">
+    <nd ref="101"/><nd ref="102"/><nd ref="103"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="400000"/>
+    <tag k="name" v="Test 400kV Line"/>
+    <tag k="ref:US:EIA" v="123"/>
+  </way>
+
+  <way id="2002" version="1">
+    <nd ref="111"/><nd ref="112"/><nd ref="113"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="name" v="Test 115kV Line"/>
+  </way>
+
+  <way id="2003" version="1">
+    <nd ref="121"/><nd ref="122"/>
+    <tag k="power" v="cable"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="frequency" v="0"/>
+    <tag k="name" v="Test HVDC Cable"/>
+  </way>
+
+  <way id="2004" version="1">
+    <nd ref="131"/><nd ref="132"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="40000"/>
+    <tag k="name" v="Test 40kV Line"/>
+  </way>
+
+  <way id="2005" version="1">
+    <nd ref="141"/><nd ref="142"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="20000"/>
+    <tag k="name" v="Test 20kV Minor Line"/>
+  </way>
+
+  <!-- MultiPolygon outer rings -->
+  <way id="2006" version="1">
+    <nd ref="201"/><nd ref="202"/><nd ref="203"/><nd ref="204"/><nd ref="201"/>
+  </way>
+  <way id="2007" version="1">
+    <nd ref="211"/><nd ref="212"/><nd ref="213"/><nd ref="214"/><nd ref="211"/>
+  </way>
+  <way id="2008" version="1">
+    <nd ref="221"/><nd ref="222"/><nd ref="223"/><nd ref="224"/><nd ref="221"/>
+  </way>
+
+  <!-- Closed-way substation -->
+  <way id="2009" version="1">
+    <nd ref="301"/><nd ref="302"/><nd ref="303"/><nd ref="304"/><nd ref="301"/>
+    <tag k="power" v="substation"/>
+    <tag k="voltage" v="230000"/>
+    <tag k="name" v="Test 230kV Substation"/>
+  </way>
+
+  <!-- Relations -->
+  <relation id="1001" version="1">
+    <member type="way" ref="2006" role="outer"/>
+    <member type="way" ref="2007" role="outer"/>
+    <member type="way" ref="2008" role="outer"/>
+    <tag k="type" v="multipolygon"/>
+    <tag k="power" v="plant"/>
+    <tag k="plant:source" v="solar"/>
+    <tag k="plant:output:electricity" v="200 MW"/>
+    <tag k="name" v="Horizon Solar Fixture"/>
+    <tag k="operator" v="Test Power LLC"/>
+    <tag k="ref:US:EIA" v="65308"/>
+  </relation>
+
+  <relation id="1002" version="1">
+    <member type="node" ref="401" role=""/>
+    <tag k="type" v="site"/>
+    <tag k="power" v="plant"/>
+    <tag k="plant:source" v="wind"/>
+    <tag k="plant:output:electricity" v="500 MW"/>
+    <tag k="name" v="Test Site Plant"/>
+  </relation>
+</osm>

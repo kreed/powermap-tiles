@@ -4,6 +4,9 @@
 -- Spatially bucketed (~500 km Web Mercator grid) and dumped to individual
 -- LineStrings before simplification/subdivision so GEOS never processes an
 -- entire global voltage class as a single giant MultiLineString.
+--
+-- Initial matview indexes run on bootstrap in multi-statement scripts:
+-- squawk-ignore-file require-concurrent-index-creation
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS power_line_lowzoom AS
 WITH merged AS (

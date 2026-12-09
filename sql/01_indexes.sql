@@ -1,8 +1,12 @@
 -- Sidecar tables & partial spatial indexes for powermap.
 -- Idempotent: safe to re-run on worker startup after osm2pgsql Flex import.
+-- Declarative bootstrap indexes run in multi-statement scripts before traffic:
+-- squawk-ignore-file require-concurrent-index-creation
 
 -- P1a synchronous grid membership sidecar (empty in P0; swapped atomically by powermap-worker grid pass)
 CREATE TABLE IF NOT EXISTS power_grid_membership (
+    -- osm_type char(1) matches osm2pgsql Flex's id type column
+    -- squawk-ignore ban-char-field
     osm_type char(1) NOT NULL,
     osm_id   bigint NOT NULL,
     grid_id  text NOT NULL,
@@ -12,8 +16,11 @@ CREATE TABLE IF NOT EXISTS power_grid_membership (
 CREATE TABLE IF NOT EXISTS power_grid_stats (
     grid_id     text PRIMARY KEY,
     name        text,
+    -- matches osm2pgsql int4 columns
+    -- squawk-ignore prefer-bigint-over-int
     way_count   integer NOT NULL,
     approx_km   double precision NOT NULL,
+    -- squawk-ignore prefer-bigint-over-int
     max_voltage integer,
     updated_at  timestamptz NOT NULL DEFAULT now()
 );

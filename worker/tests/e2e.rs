@@ -1,0 +1,276 @@
+use std::collections::HashMap;
+use std::f64::consts::PI;
+
+use mvt_reader::Reader;
+use mvt_reader::feature::Value;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
+
+// Center of worker/tests/fixtures/synthetic.osm
+const FIXTURE_LAT: f64 = 49.612;
+const FIXTURE_LON: f64 = 6.132;
+
+async fn connect() -> PgPool {
+    let url = std::env::var("E2E_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .expect("E2E_DATABASE_URL or DATABASE_URL must be set for E2E tests");
+    PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("failed to connect to E2E PostGIS database")
+}
+
+fn tile_coords(lat: f64, lon: f64, z: i32) -> (i32, i32) {
+    let n = (1_u64 << z) as f64;
+    let x = ((lon + 180.0) / 360.0 * n).floor() as i32;
+    let lat_rad = lat.to_radians();
+    let y = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / PI) / 2.0 * n).floor() as i32;
+    (x, y)
+}
+
+async fn fetch_tile(pool: &PgPool, z: i32, x: i32, y: i32) -> Vec<u8> {
+    sqlx::query_scalar("SELECT power_tile($1, $2, $3)")
+        .bind(z)
+        .bind(x)
+        .bind(y)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| panic!("power_tile({z}, {x}, {y}) failed: {e}"))
+}
+
+fn layer_features(mvt: &[u8], layer_name: &str) -> Vec<HashMap<String, Value>> {
+    if mvt.is_empty() {
+        return Vec::new();
+    }
+    let reader = Reader::new(mvt.to_vec()).expect("invalid MVT protobuf");
+    let names = reader.get_layer_names().expect("failed to read MVT layers");
+    let Some(idx) = names.iter().position(|n| n == layer_name) else {
+        return Vec::new();
+    };
+    reader
+        .get_features(idx)
+        .expect("failed to decode MVT features")
+        .into_iter()
+        .filter_map(|f| f.properties)
+        .collect()
+}
+
+fn has_int(features: &[HashMap<String, Value>], key: &str, expected: i64) -> bool {
+    features.iter().any(|props| match props.get(key) {
+        Some(Value::Int(v)) => *v == expected,
+        Some(Value::SInt(v)) => *v == expected,
+        Some(Value::UInt(v)) => i64::try_from(*v).ok() == Some(expected),
+        _ => false,
+    })
+}
+
+fn has_str(features: &[HashMap<String, Value>], key: &str, expected: &str) -> bool {
+    features
+        .iter()
+        .any(|props| matches!(props.get(key), Some(Value::String(v)) if v == expected))
+}
+
+fn has_bool(features: &[HashMap<String, Value>], key: &str, expected: bool) -> bool {
+    features
+        .iter()
+        .any(|props| matches!(props.get(key), Some(Value::Bool(v)) if *v == expected))
+}
+
+#[tokio::test]
+async fn sqlx_migrations_succeeded() {
+    let pool = connect().await;
+    let row = sqlx::query(
+        "SELECT count(*) AS total, count(*) FILTER (WHERE NOT success) AS failed \
+         FROM _sqlx_migrations",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query _sqlx_migrations");
+
+    let total: i64 = row.get("total");
+    let failed: i64 = row.get("failed");
+    assert!(total >= 2, "expected >= 2 migrations, got {total}");
+    assert_eq!(failed, 0, "expected 0 failed migrations, got {failed}");
+}
+
+#[tokio::test]
+async fn lowzoom_materialized_view_populated_and_refreshable() {
+    let pool = connect().await;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM power_line_lowzoom")
+        .fetch_one(&pool)
+        .await
+        .expect("count power_line_lowzoom");
+    assert!(
+        count >= 3,
+        "expected >= 3 lowzoom rows (400kV, 115kV, 500kV DC), got {count}"
+    );
+
+    sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom;")
+        .execute(&pool)
+        .await
+        .expect("concurrent lowzoom refresh should succeed");
+}
+
+#[tokio::test]
+async fn every_polygon_has_matching_label_point() {
+    let pool = connect().await;
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM power_polygon")
+        .fetch_one(&pool)
+        .await
+        .expect("count power_polygon");
+    assert_eq!(
+        total, 2,
+        "expected 2 fixture polygons (MultiPolygon plant + closed-way substation)"
+    );
+
+    let orphans: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM power_polygon poly \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM power_point p \
+             WHERE p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id \
+         )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count orphan polygons");
+    assert_eq!(
+        orphans, 0,
+        "every power_polygon must have a matching power_point row"
+    );
+}
+
+#[tokio::test]
+async fn multipolygon_plant_has_centroid_and_metadata() {
+    let pool = connect().await;
+    let row = sqlx::query(
+        "SELECT kind, name, capacity, capacity_pretty, fuel, operator, \
+                refs->>'US:EIA' AS eia_ref, \
+                ST_X(ST_Transform(geom, 4326)) AS lon, \
+                ST_Y(ST_Transform(geom, 4326)) AS lat \
+         FROM power_point \
+         WHERE osm_type = 'R' AND osm_id = 1001",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("MultiPolygon plant R1001 must exist in power_point");
+
+    assert_eq!(row.get::<String, _>("kind"), "plant");
+    assert_eq!(row.get::<String, _>("name"), "Horizon Solar Fixture");
+    assert_eq!(row.get::<i64, _>("capacity"), 200_000_000);
+    assert_eq!(row.get::<String, _>("capacity_pretty"), "200 MW");
+    assert_eq!(row.get::<String, _>("fuel"), "solar");
+    assert_eq!(row.get::<String, _>("operator"), "Test Power LLC");
+    assert_eq!(row.get::<String, _>("eia_ref"), "65308");
+
+    let lon: f64 = row.get("lon");
+    let lat: f64 = row.get("lat");
+    assert!(
+        (6.127..=6.131).contains(&lon) && (49.607..=49.612).contains(&lat),
+        "expected centroid centered among the 3 parcels, got ({lat}, {lon})"
+    );
+}
+
+#[tokio::test]
+async fn site_relation_and_closed_way_substation_imported() {
+    let pool = connect().await;
+
+    let site = sqlx::query(
+        "SELECT kind, name, capacity, fuel FROM power_point WHERE osm_type = 'R' AND osm_id = 1002",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("type=site plant R1002 must exist in power_point");
+    assert_eq!(site.get::<String, _>("kind"), "plant");
+    assert_eq!(site.get::<String, _>("name"), "Test Site Plant");
+    assert_eq!(site.get::<i64, _>("capacity"), 500_000_000);
+    assert_eq!(site.get::<String, _>("fuel"), "wind");
+
+    let sub = sqlx::query(
+        "SELECT kind, name, max_voltage FROM power_point WHERE osm_type = 'W' AND osm_id = 2009",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("closed-way substation W2009 must exist in power_point");
+    assert_eq!(sub.get::<String, _>("kind"), "substation");
+    assert_eq!(sub.get::<String, _>("name"), "Test 230kV Substation");
+    assert_eq!(sub.get::<i32, _>("max_voltage"), 230_000);
+}
+
+#[tokio::test]
+async fn out_of_range_zooms_return_empty() {
+    let pool = connect().await;
+    assert!(fetch_tile(&pool, -1, 0, 0).await.is_empty());
+    assert!(fetch_tile(&pool, 15, 0, 0).await.is_empty());
+}
+
+#[tokio::test]
+async fn power_tile_zoom_tiers_and_z5_to_z6_continuity() {
+    let pool = connect().await;
+
+    // z0: >= 300kV and DC only (no 115kV yet)
+    let mvt_z0 = fetch_tile(&pool, 0, 0, 0).await;
+    let lines_z0 = layer_features(&mvt_z0, "power-line");
+    assert!(has_int(&lines_z0, "max_voltage", 400_000));
+    assert!(has_bool(&lines_z0, "is_dc", true));
+    assert!(!has_int(&lines_z0, "max_voltage", 115_000));
+
+    // z3 & z5: >= 100kV + DC appear in lowzoom; z5 adds major substations/plants (>300 MW)
+    let (x5, y5) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 5);
+    let mvt_z5 = fetch_tile(&pool, 5, x5, y5).await;
+    let lines_z5 = layer_features(&mvt_z5, "power-line");
+    assert!(has_int(&lines_z5, "max_voltage", 400_000));
+    assert!(has_int(&lines_z5, "max_voltage", 115_000));
+    assert!(has_bool(&lines_z5, "is_dc", true));
+    let pts_z5 = layer_features(&mvt_z5, "power-point");
+    assert!(has_str(&pts_z5, "name", "Test 230kV Substation"));
+    assert!(has_str(&pts_z5, "name", "Test Site Plant"));
+    assert!(!has_str(&pts_z5, "name", "Horizon Solar Fixture"));
+
+    // z6: 115kV line MUST remain visible across the z5 -> z6 transition; 40kV still hidden
+    let (x6, y6) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 6);
+    let mvt_z6 = fetch_tile(&pool, 6, x6, y6).await;
+    let lines_z6 = layer_features(&mvt_z6, "power-line");
+    assert!(has_str(&lines_z6, "name", "Test 400kV Line"));
+    assert!(
+        has_str(&lines_z6, "name", "Test 115kV Line"),
+        "115kV line disappeared at z6"
+    );
+    assert!(has_str(&lines_z6, "name", "Test HVDC Cable"));
+    assert!(!has_str(&lines_z6, "name", "Test 40kV Line"));
+
+    // z8: >= 40kV lines and > 30 MW plants (Horizon Solar 200 MW) appear
+    let (x8, y8) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 8);
+    let mvt_z8 = fetch_tile(&pool, 8, x8, y8).await;
+    let lines_z8 = layer_features(&mvt_z8, "power-line");
+    assert!(has_str(&lines_z8, "name", "Test 40kV Line"));
+    assert!(!has_str(&lines_z8, "name", "Test 20kV Minor Line"));
+    let pts_z8 = layer_features(&mvt_z8, "power-point");
+    assert!(has_str(&pts_z8, "name", "Horizon Solar Fixture"));
+
+    // z11: power-polygon layer appears with joined metadata from power_point
+    let (x11, y11) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 11);
+    let mvt_z11 = fetch_tile(&pool, 11, x11, y11).await;
+    let polys_z11 = layer_features(&mvt_z11, "power-polygon");
+    assert!(has_str(&polys_z11, "name", "Horizon Solar Fixture"));
+    assert!(has_str(&polys_z11, "name", "Test 230kV Substation"));
+
+    // z12: minor_line appears
+    let (x12, y12) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 12);
+    let mvt_z12 = fetch_tile(&pool, 12, x12, y12).await;
+    let lines_z12 = layer_features(&mvt_z12, "power-line");
+    assert!(has_str(&lines_z12, "name", "Test 20kV Minor Line"));
+
+    // z13: tower appears, pole still hidden
+    let (x13, y13) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 13);
+    let mvt_z13 = fetch_tile(&pool, 13, x13, y13).await;
+    let pts_z13 = layer_features(&mvt_z13, "power-point");
+    assert!(has_str(&pts_z13, "kind", "tower"));
+    assert!(!has_str(&pts_z13, "kind", "pole"));
+
+    // z14: pole appears
+    let (x14, y14) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 14);
+    let mvt_z14 = fetch_tile(&pool, 14, x14, y14).await;
+    let pts_z14 = layer_features(&mvt_z14, "power-point");
+    assert!(has_str(&pts_z14, "kind", "pole"));
+}

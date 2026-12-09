@@ -1,0 +1,6 @@
+pg_version = "18.0"
+
+excluded_rules = [
+    "require-lock-timeout",      # single-writer worker applies DDL before replication
+    "require-statement-timeout", # CREATE MATERIALIZED VIEW legitimately takes >5s
+]

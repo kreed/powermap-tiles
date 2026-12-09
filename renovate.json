@@ -15,6 +15,14 @@
       "matchStrings": ["ARG OSM2PGSQL_VERSION=(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"],
       "depNameTemplate": "osm2pgsql-dev/osm2pgsql",
       "datasourceTemplate": "github-releases"
+    },
+    {
+      "description": "Track squawk CLI version in CI workflow",
+      "customType": "regex",
+      "managerFilePatterns": [".github/workflows/ci.yaml"],
+      "matchStrings": ["SQUAWK_VERSION:\\s*['\"]?(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)['\"]?"],
+      "depNameTemplate": "sbdchd/squawk",
+      "datasourceTemplate": "github-releases"
     }
   ],
   "packageRules": [
