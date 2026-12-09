@@ -7,10 +7,6 @@ description = "Bootstrap, minutely OSM replication, and low-zoom refresh daemon 
 [features]
 e2e = ["dep:mvt-reader"]
 
-[[test]]
-name = "e2e"
-required-features = ["e2e"]
-
 [dependencies]
 anyhow = "1"
 axum = "0.8"
