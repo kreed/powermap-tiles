@@ -11,7 +11,7 @@ e2e = ["dep:mvt-reader"]
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
-libc = "0.2"
+fs4 = "1"
 mvt-reader = { version = "2.5", optional = true }
 tokio = { version = "1", features = ["full"] }
 sqlx = { version = "0.9", default-features = false, features = [

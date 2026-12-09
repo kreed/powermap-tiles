@@ -1,5 +1,3 @@
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -22,21 +20,8 @@ pub fn available_bytes(path: &Path) -> Result<(PathBuf, u64)> {
         })?;
     }
 
-    let c_path = CString::new(cur.as_os_str().as_bytes())
-        .with_context(|| format!("path contains interior NUL byte: {}", cur.display()))?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        bail!("statvfs({}) failed: {err}", cur.display());
-    }
-
-    let block_size = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    let avail = (stat.f_bavail as u64).saturating_mul(block_size);
+    let avail = fs4::available_space(cur)
+        .with_context(|| format!("failed to query available disk space for {}", cur.display()))?;
     Ok((cur.to_path_buf(), avail))
 }
 
