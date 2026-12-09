@@ -104,8 +104,8 @@ async fn lowzoom_materialized_view_populated_and_refreshable() {
         .await
         .expect("count power_line_lowzoom");
     assert!(
-        count >= 3,
-        "expected >= 3 lowzoom rows (400kV, 115kV, 500kV DC), got {count}"
+        count >= 4,
+        "expected >= 4 lowzoom rows (400kV, 115kV, 500kV DC, 40kV), got {count}"
     );
 
     sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom;")
@@ -207,44 +207,63 @@ async fn out_of_range_zooms_return_empty() {
 }
 
 #[tokio::test]
-async fn power_tile_zoom_tiers_and_z5_to_z6_continuity() {
+async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let pool = connect().await;
 
-    // z0: >= 300kV and DC only (no 115kV yet)
-    let mvt_z0 = fetch_tile(&pool, 0, 0, 0).await;
-    let lines_z0 = layer_features(&mvt_z0, "power-line");
-    assert!(has_int(&lines_z0, "max_voltage", 400_000));
-    assert!(has_bool(&lines_z0, "is_dc", true));
-    assert!(!has_int(&lines_z0, "max_voltage", 115_000));
+    // z0 & z4: bulk transmission (>= 200kV + HVDC) only (no 115kV or 40kV yet)
+    for (z, x, y) in [
+        (0, 0, 0),
+        (
+            4,
+            tile_coords(FIXTURE_LAT, FIXTURE_LON, 4).0,
+            tile_coords(FIXTURE_LAT, FIXTURE_LON, 4).1,
+        ),
+    ] {
+        let mvt = fetch_tile(&pool, z, x, y).await;
+        let lines = layer_features(&mvt, "power-line");
+        assert!(
+            has_int(&lines, "max_voltage", 400_000),
+            "z{z} missing 400kV"
+        );
+        assert!(has_bool(&lines, "is_dc", true), "z{z} missing DC");
+        assert!(
+            !has_int(&lines, "max_voltage", 115_000),
+            "z{z} should not include 115kV"
+        );
+        assert!(
+            !has_int(&lines, "max_voltage", 40_000),
+            "z{z} should not include 40kV"
+        );
+    }
 
-    // z3 & z5: >= 100kV + DC appear in lowzoom; z5 adds major substations/plants (>300 MW)
+    // z5 & z7: sub-transmission (>= 40kV + HVDC) via power_line_lowzoom; z5 adds major substations/plants (>300 MW)
     let (x5, y5) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 5);
     let mvt_z5 = fetch_tile(&pool, 5, x5, y5).await;
     let lines_z5 = layer_features(&mvt_z5, "power-line");
     assert!(has_int(&lines_z5, "max_voltage", 400_000));
     assert!(has_int(&lines_z5, "max_voltage", 115_000));
+    assert!(has_int(&lines_z5, "max_voltage", 40_000));
     assert!(has_bool(&lines_z5, "is_dc", true));
     let pts_z5 = layer_features(&mvt_z5, "power-point");
     assert!(has_str(&pts_z5, "name", "Test 230kV Substation"));
     assert!(has_str(&pts_z5, "name", "Test Site Plant"));
     assert!(!has_str(&pts_z5, "name", "Horizon Solar Fixture"));
 
-    // z6: 115kV line MUST remain visible across the z5 -> z6 transition; 40kV still hidden
-    let (x6, y6) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 6);
-    let mvt_z6 = fetch_tile(&pool, 6, x6, y6).await;
-    let lines_z6 = layer_features(&mvt_z6, "power-line");
-    assert!(has_str(&lines_z6, "name", "Test 400kV Line"));
-    assert!(
-        has_str(&lines_z6, "name", "Test 115kV Line"),
-        "115kV line disappeared at z6"
-    );
-    assert!(has_str(&lines_z6, "name", "Test HVDC Cable"));
-    assert!(!has_str(&lines_z6, "name", "Test 40kV Line"));
+    let (x7, y7) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 7);
+    let mvt_z7 = fetch_tile(&pool, 7, x7, y7).await;
+    let lines_z7 = layer_features(&mvt_z7, "power-line");
+    assert!(has_int(&lines_z7, "max_voltage", 400_000));
+    assert!(has_int(&lines_z7, "max_voltage", 115_000));
+    assert!(has_int(&lines_z7, "max_voltage", 40_000));
+    assert!(has_bool(&lines_z7, "is_dc", true));
 
-    // z8: >= 40kV lines and > 30 MW plants (Horizon Solar 200 MW) appear
+    // z8: full-metadata power_line (>= 40kV + DC) seamlessly continues from z7, plus >30 MW plants
     let (x8, y8) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 8);
     let mvt_z8 = fetch_tile(&pool, 8, x8, y8).await;
     let lines_z8 = layer_features(&mvt_z8, "power-line");
+    assert!(has_str(&lines_z8, "name", "Test 400kV Line"));
+    assert!(has_str(&lines_z8, "name", "Test 115kV Line"));
+    assert!(has_str(&lines_z8, "name", "Test HVDC Cable"));
     assert!(has_str(&lines_z8, "name", "Test 40kV Line"));
     assert!(!has_str(&lines_z8, "name", "Test 20kV Minor Line"));
     let pts_z8 = layer_features(&mvt_z8, "power-point");

@@ -58,7 +58,9 @@ export default function () {
 
   if (latencyByBucket[tile.bucket]) {
     latencyByBucket[tile.bucket].add(res.timings.duration);
-    const bodyBytes = res.body ? res.body.byteLength : 0;
-    bytesByBucket[tile.bucket].add(bodyBytes);
+    // k6 transparently decompresses gzip into res.body; prefer Content-Length for actual wire bytes.
+    const cl = Number(res.headers["Content-Length"]);
+    const wireBytes = Number.isFinite(cl) && cl > 0 ? cl : (res.body ? res.body.byteLength : 0);
+    bytesByBucket[tile.bucket].add(wireBytes);
   }
 }

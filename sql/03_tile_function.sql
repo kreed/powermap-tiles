@@ -12,6 +12,7 @@ DECLARE
     mvt_line    bytea;
     mvt_point   bytea;
     mvt_polygon bytea;
+    mvt_unit    double precision;
     simplify_tol double precision;
 BEGIN
     IF z < 0 OR z > 14 THEN
@@ -19,9 +20,15 @@ BEGIN
     END IF;
 
     bounds := ST_TileEnvelope(z, x, y);
+    mvt_unit := 40075016.68557849 / (4096.0 * (1 << z));
 
     -- 1. power-line layer
-    IF z <= 5 THEN
+    -- Clean 3-tier voltage hierarchy with literal partial-index predicates per branch:
+    --   z0-z4:   bulk transmission (>=200 kV + HVDC) from power_line_lowzoom
+    --   z5-z7:   sub-transmission + bulk transmission (>=40 kV + HVDC) from power_line_lowzoom
+    --   z8-z11:  sub-transmission + bulk transmission (>=40 kV + HVDC) with full inspector metadata
+    --   z12-z14: all lines including distribution (<40 kV, minor_line, minor_cable)
+    IF z <= 4 THEN
         SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt_line
         FROM (
             SELECT
@@ -30,20 +37,47 @@ BEGIN
                 is_dc,
                 construction,
                 grid_id,
-                ST_AsMVTGeom(geom, bounds, 4096, 16, true) AS geom
+                ST_AsMVTGeom(
+                    ST_Simplify(geom, 2.0 * mvt_unit),
+                    bounds,
+                    4096,
+                    16,
+                    true
+                ) AS geom
             FROM power_line_lowzoom
             WHERE geom && bounds
-              AND (
-                  is_dc
-                  OR max_voltage >= CASE WHEN z < 3 THEN 300000 ELSE 100000 END
-              )
+              AND (max_voltage >= 200000 OR is_dc)
+              AND line_length >= 4.0 * mvt_unit
             ORDER BY max_voltage NULLS FIRST
         ) q
         WHERE q.geom IS NOT NULL;
-    ELSE
-        -- Half-MVT-unit simplification tolerance for z6-z10; full precision for z11+
+    ELSIF z <= 7 THEN
+        SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt_line
+        FROM (
+            SELECT
+                kind,
+                max_voltage,
+                is_dc,
+                construction,
+                grid_id,
+                ST_AsMVTGeom(
+                    ST_Simplify(geom, 1.5 * mvt_unit),
+                    bounds,
+                    4096,
+                    16,
+                    true
+                ) AS geom
+            FROM power_line_lowzoom
+            WHERE geom && bounds
+              AND (max_voltage >= 40000 OR is_dc)
+              AND line_length >= 2.0 * mvt_unit
+            ORDER BY max_voltage NULLS FIRST
+        ) q
+        WHERE q.geom IS NOT NULL;
+    ELSIF z <= 11 THEN
+        -- Single-MVT-unit simplification for z8-z10; full precision for z11
         simplify_tol := CASE
-            WHEN z <= 10 THEN 40075016.68557849 / (4096.0 * (1 << z))
+            WHEN z <= 10 THEN mvt_unit
             ELSE 0.0
         END;
 
@@ -79,30 +113,137 @@ BEGIN
                     CASE WHEN simplify_tol > 0 THEN ST_Simplify(l.geom, simplify_tol) ELSE l.geom END,
                     bounds,
                     4096,
-                    CASE WHEN z >= 12 THEN 64 ELSE 32 END,
+                    32,
                     true
                 ) AS geom
             FROM power_line l
             LEFT JOIN power_grid_membership g
                 ON g.osm_type = 'W' AND g.osm_id = l.osm_id
             WHERE l.geom && bounds
-              AND (
-                  z >= 12
-                  OR (l.kind IN ('line', 'cable') AND (
-                      l.is_dc
-                      OR l.max_voltage >= CASE
-                          WHEN z < 8 THEN 100000
-                          ELSE 40000
-                      END
-                  ))
-              )
+              AND l.kind IN ('line', 'cable')
+              AND (l.max_voltage >= 40000 OR l.is_dc)
+            ORDER BY l.max_voltage NULLS FIRST
+        ) q
+        WHERE q.geom IS NOT NULL;
+    ELSE
+        SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt_line
+        FROM (
+            SELECT
+                l.osm_id,
+                l.kind,
+                l.line_subtype,
+                l.location,
+                l.construction,
+                l.disused,
+                l.max_voltage,
+                l.voltages[1] AS voltage1,
+                l.voltages[2] AS voltage2,
+                l.voltages[3] AS voltage3,
+                cardinality(l.voltages) AS voltage_count,
+                l.voltage_pretty,
+                l.frequency,
+                l.is_dc,
+                l.cables,
+                l.circuits,
+                l.name,
+                l.ref,
+                l.refs::text AS refs,
+                l.operator,
+                l.operator_wikidata,
+                l.wikidata,
+                l.wikipedia,
+                l.website,
+                g.grid_id,
+                ST_AsMVTGeom(l.geom, bounds, 4096, 64, true) AS geom
+            FROM power_line l
+            LEFT JOIN power_grid_membership g
+                ON g.osm_type = 'W' AND g.osm_id = l.osm_id
+            WHERE l.geom && bounds
             ORDER BY l.max_voltage NULLS FIRST
         ) q
         WHERE q.geom IS NOT NULL;
     END IF;
 
     -- 2. power-point layer (unified nodes, polygon polylabels, and site relation centroids)
-    IF z >= 5 THEN
+    -- Literal partial-index predicates at z5-z7 (power_point_z5_idx) and z8-z9 (power_point_z8_idx)
+    -- prevent over-scanning ~1M minor distribution substations on wide low-zoom tiles.
+    IF z >= 5 AND z <= 7 THEN
+        SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt_point
+        FROM (
+            SELECT
+                p.osm_type,
+                p.osm_id,
+                p.kind,
+                p.substation,
+                p.construction,
+                p.disused,
+                p.max_voltage,
+                p.voltage_pretty,
+                p.frequency,
+                p.is_dc,
+                p.fuel,
+                p.capacity,
+                p.capacity_pretty,
+                p.name,
+                p.ref,
+                p.refs::text AS refs,
+                p.operator,
+                p.operator_wikidata,
+                p.wikidata,
+                p.wikipedia,
+                p.website,
+                g.grid_id,
+                ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
+            FROM power_point p
+            LEFT JOIN power_grid_membership g
+                ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
+            WHERE p.geom && bounds
+              AND (
+                  (p.kind = 'substation' AND (p.max_voltage >= 200000 OR p.is_dc))
+                  OR (p.kind = 'plant' AND p.capacity > 300000000)
+              )
+            ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
+        ) q
+        WHERE q.geom IS NOT NULL;
+    ELSIF z >= 8 AND z <= 9 THEN
+        SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt_point
+        FROM (
+            SELECT
+                p.osm_type,
+                p.osm_id,
+                p.kind,
+                p.substation,
+                p.construction,
+                p.disused,
+                p.max_voltage,
+                p.voltage_pretty,
+                p.frequency,
+                p.is_dc,
+                p.fuel,
+                p.capacity,
+                p.capacity_pretty,
+                p.name,
+                p.ref,
+                p.refs::text AS refs,
+                p.operator,
+                p.operator_wikidata,
+                p.wikidata,
+                p.wikipedia,
+                p.website,
+                g.grid_id,
+                ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
+            FROM power_point p
+            LEFT JOIN power_grid_membership g
+                ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
+            WHERE p.geom && bounds
+              AND (
+                  (p.kind = 'substation' AND (p.max_voltage >= 40000 OR p.is_dc))
+                  OR (p.kind = 'plant' AND p.capacity > 30000000)
+              )
+            ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
+        ) q
+        WHERE q.geom IS NOT NULL;
+    ELSIF z >= 10 THEN
         SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt_point
         FROM (
             SELECT
@@ -135,19 +276,15 @@ BEGIN
             WHERE p.geom && bounds
               AND (
                   (p.kind = 'substation' AND CASE
-                      WHEN z < 8  THEN p.max_voltage >= 200000 OR p.is_dc
-                      WHEN z < 10 THEN p.max_voltage >= 40000 OR p.is_dc
                       WHEN z < 12 THEN COALESCE(p.substation, '') <> 'minor_distribution'
                       ELSE true
                   END)
                   OR (p.kind = 'plant' AND CASE
-                      WHEN z < 8  THEN p.capacity > 300000000
                       WHEN z < 11 THEN p.capacity > 30000000
                       WHEN z < 12 THEN p.capacity IS NOT NULL
                       ELSE true
                   END)
                   OR (p.kind = 'generator' AND CASE
-                      WHEN z < 10 THEN false
                       WHEN z < 14 THEN COALESCE(p.capacity, CASE p.fuel
                           WHEN 'nuclear'    THEN 500000000
                           WHEN 'coal'       THEN 100000000
