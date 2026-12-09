@@ -1,3 +1,5 @@
+#![cfg(feature = "e2e")]
+
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
