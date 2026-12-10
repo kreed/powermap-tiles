@@ -7,3 +7,5 @@ metadata:
 data:
   config.yaml: |
     {{- .Files.Get "files/martin.yaml" | nindent 4 }}
+  power.json: |
+    {{- .Files.Get "files/styles/power.json" | nindent 4 }}

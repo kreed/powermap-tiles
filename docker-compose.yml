@@ -42,7 +42,7 @@ services:
       - "9101:9101"
 
   martin:
-    image: ghcr.io/maplibre/martin:2.1.0
+    image: ghcr.io/maplibre/martin:2.1.0-full
     depends_on:
       postgres:
         condition: service_healthy
@@ -51,6 +51,7 @@ services:
     command: ["--config", "/config/config.yaml"]
     volumes:
       - ./charts/powermap/files/martin.yaml:/config/config.yaml:ro
+      - ./charts/powermap/files/styles:/config/styles:ro
     ports:
       - "3000:3000"
 

@@ -118,11 +118,15 @@ jobs:
           docker run -d --name martin --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power \
             -v "$PWD/charts/powermap/files/martin.yaml:/config/config.yaml:ro" \
-            ghcr.io/maplibre/martin:2.0.0 --config /config/config.yaml
+            -v "$PWD/charts/powermap/files/styles:/config/styles:ro" \
+            ghcr.io/maplibre/martin:2.1.0-full --config /config/config.yaml
           for i in $(seq 1 20); do
             docker run --rm --network powermap-ci curlimages/curl:latest -fsS http://martin:3000/health && break
             sleep 2
           done
+          docker run --rm --network powermap-ci curlimages/curl:latest -fsS -o /dev/null \
+            -w "Raster tile status=%{http_code} size=%{size_download}B time=%{time_total}s\n" \
+            http://martin:3000/style/power/10/529/348@2x.png
           docker run --rm --network powermap-ci \
             -v "$PWD/bench:/bench:ro" \
             -e BASE_URL=http://martin:3000 \

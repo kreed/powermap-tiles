@@ -1,0 +1,2238 @@
+{
+  "version": 8,
+  "name": "ΩSM Power Overlay",
+  "glyphs": "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
+  "sprite": [
+    {
+      "id": "power",
+      "url": "https://ohmsm.org/sprites/power"
+    }
+  ],
+  "sources": {
+    "power": {
+      "type": "vector",
+      "tiles": [
+        "/power/{z}/{x}/{y}"
+      ],
+      "minzoom": 0,
+      "maxzoom": 14,
+      "attribution": "© OpenStreetMap contributors"
+    }
+  },
+  "layers": [
+    {
+      "id": "plant_fill",
+      "type": "fill",
+      "source": "power",
+      "source-layer": "power-polygon",
+      "minzoom": 11,
+      "filter": [
+        "==",
+        [
+          "get",
+          "kind"
+        ],
+        "plant"
+      ],
+      "layout": {
+        "visibility": "visible"
+      },
+      "paint": {
+        "fill-color": "#000000",
+        "fill-opacity": 0
+      }
+    },
+    {
+      "id": "substation_fill",
+      "type": "fill",
+      "source": "power",
+      "source-layer": "power-polygon",
+      "minzoom": 11,
+      "filter": [
+        "==",
+        [
+          "get",
+          "kind"
+        ],
+        "substation"
+      ],
+      "layout": {
+        "visibility": "visible"
+      },
+      "paint": {
+        "fill-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "fill-opacity": 0.22
+      }
+    },
+    {
+      "id": "generator_polygon",
+      "type": "fill",
+      "source": "power",
+      "source-layer": "power-polygon",
+      "minzoom": 13,
+      "filter": [
+        "==",
+        [
+          "get",
+          "kind"
+        ],
+        "generator"
+      ],
+      "layout": {
+        "visibility": "visible"
+      },
+      "paint": {
+        "fill-color": "#818cf8",
+        "fill-opacity": 0.25,
+        "fill-outline-color": "#6366f1"
+      }
+    },
+    {
+      "id": "substation_outline",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-polygon-outline",
+      "minzoom": 11,
+      "filter": [
+        "==",
+        [
+          "get",
+          "outline_kind"
+        ],
+        "substation"
+      ],
+      "layout": {
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "outline_is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "outline_max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          11,
+          1.2,
+          15,
+          2.2
+        ],
+        "line-opacity": 0.85
+      }
+    },
+    {
+      "id": "plant_outline",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-polygon-outline",
+      "minzoom": 11,
+      "filter": [
+        "==",
+        [
+          "get",
+          "outline_kind"
+        ],
+        "plant"
+      ],
+      "layout": {
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": "#a3a3a3",
+        "line-width": 1.2
+      }
+    },
+    {
+      "id": "line_minor",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 12,
+      "filter": [
+        "==",
+        [
+          "get",
+          "kind"
+        ],
+        "minor_line"
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": 1.5,
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ]
+      }
+    },
+    {
+      "id": "line_minor_cable",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 12,
+      "filter": [
+        "==",
+        [
+          "get",
+          "kind"
+        ],
+        "minor_cable"
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": 1.5,
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ],
+        "line-dasharray": [
+          2,
+          2
+        ]
+      }
+    },
+    {
+      "id": "line_cable",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 0,
+      "filter": [
+        "==",
+        [
+          "get",
+          "kind"
+        ],
+        "cable"
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            1.5
+          ],
+          [
+            "zoom"
+          ],
+          2,
+          1.2,
+          8,
+          1.8,
+          14,
+          3.5
+        ],
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ],
+        "line-dasharray": [
+          2,
+          2
+        ]
+      }
+    },
+    {
+      "id": "line_0v",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 0,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "line"
+        ],
+        [
+          "==",
+          [
+            "coalesce",
+            [
+              "get",
+              "voltage_count"
+            ],
+            0
+          ],
+          0
+        ],
+        [
+          "<=",
+          [
+            "to-number",
+            [
+              "get",
+              "circuits"
+            ],
+            1
+          ],
+          1
+        ]
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": "#9ca3af",
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            1.5
+          ],
+          [
+            "zoom"
+          ],
+          2,
+          1.2,
+          8,
+          1.8,
+          14,
+          3.5
+        ],
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ]
+      }
+    },
+    {
+      "id": "line_1v",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 0,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "line"
+        ],
+        [
+          "==",
+          [
+            "coalesce",
+            [
+              "get",
+              "voltage_count"
+            ],
+            1
+          ],
+          1
+        ],
+        [
+          "<=",
+          [
+            "to-number",
+            [
+              "get",
+              "circuits"
+            ],
+            1
+          ],
+          1
+        ]
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "exponential",
+            1.5
+          ],
+          [
+            "zoom"
+          ],
+          2,
+          1.2,
+          8,
+          1.8,
+          14,
+          3.5
+        ],
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ]
+      }
+    },
+    {
+      "id": "line_2c_1",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 0,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "line"
+        ],
+        [
+          "any",
+          [
+            "==",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage_count"
+              ],
+              0
+            ],
+            2
+          ],
+          [
+            "all",
+            [
+              "<=",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "voltage_count"
+                ],
+                0
+              ],
+              1
+            ],
+            [
+              "==",
+              [
+                "to-number",
+                [
+                  "get",
+                  "circuits"
+                ],
+                1
+              ],
+              2
+            ]
+          ]
+        ]
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage1"
+              ],
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          2,
+          1,
+          8,
+          1.3,
+          12,
+          1.9,
+          15,
+          2.6
+        ],
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ],
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          6,
+          0,
+          8,
+          -0.9,
+          11,
+          -1.5,
+          14,
+          -2.2,
+          16,
+          -2.8
+        ]
+      }
+    },
+    {
+      "id": "line_2c_2",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 0,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "line"
+        ],
+        [
+          "any",
+          [
+            "==",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage_count"
+              ],
+              0
+            ],
+            2
+          ],
+          [
+            "all",
+            [
+              "<=",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "voltage_count"
+                ],
+                0
+              ],
+              1
+            ],
+            [
+              "==",
+              [
+                "to-number",
+                [
+                  "get",
+                  "circuits"
+                ],
+                1
+              ],
+              2
+            ]
+          ]
+        ]
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage2"
+              ],
+              [
+                "get",
+                "voltage1"
+              ],
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          2,
+          1,
+          8,
+          1.3,
+          12,
+          1.9,
+          15,
+          2.6
+        ],
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ],
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          6,
+          0,
+          8,
+          0.9,
+          11,
+          1.5,
+          14,
+          2.2,
+          16,
+          2.8
+        ]
+      }
+    },
+    {
+      "id": "line_3c_1",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 0,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "line"
+        ],
+        [
+          "any",
+          [
+            ">=",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage_count"
+              ],
+              0
+            ],
+            3
+          ],
+          [
+            "all",
+            [
+              "<=",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "voltage_count"
+                ],
+                0
+              ],
+              1
+            ],
+            [
+              ">=",
+              [
+                "to-number",
+                [
+                  "get",
+                  "circuits"
+                ],
+                1
+              ],
+              3
+            ]
+          ]
+        ]
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage1"
+              ],
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          2,
+          1,
+          8,
+          1.3,
+          12,
+          1.9,
+          15,
+          2.6
+        ],
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ],
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          6,
+          0,
+          8,
+          -1.8,
+          11,
+          -3,
+          14,
+          -4.4,
+          16,
+          -5.6
+        ]
+      }
+    },
+    {
+      "id": "line_3c_2",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 0,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "line"
+        ],
+        [
+          "any",
+          [
+            ">=",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage_count"
+              ],
+              0
+            ],
+            3
+          ],
+          [
+            "all",
+            [
+              "<=",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "voltage_count"
+                ],
+                0
+              ],
+              1
+            ],
+            [
+              ">=",
+              [
+                "to-number",
+                [
+                  "get",
+                  "circuits"
+                ],
+                1
+              ],
+              3
+            ]
+          ]
+        ]
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage2"
+              ],
+              [
+                "get",
+                "voltage1"
+              ],
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          2,
+          1,
+          8,
+          1.3,
+          12,
+          1.9,
+          15,
+          2.6
+        ],
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ],
+        "line-offset": 0
+      }
+    },
+    {
+      "id": "line_3c_3",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 0,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "line"
+        ],
+        [
+          "any",
+          [
+            ">=",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage_count"
+              ],
+              0
+            ],
+            3
+          ],
+          [
+            "all",
+            [
+              "<=",
+              [
+                "coalesce",
+                [
+                  "get",
+                  "voltage_count"
+                ],
+                0
+              ],
+              1
+            ],
+            [
+              ">=",
+              [
+                "to-number",
+                [
+                  "get",
+                  "circuits"
+                ],
+                1
+              ],
+              3
+            ]
+          ]
+        ]
+      ],
+      "layout": {
+        "line-join": "round",
+        "line-cap": "round",
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "voltage3"
+              ],
+              [
+                "get",
+                "voltage1"
+              ],
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "line-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          2,
+          1,
+          8,
+          1.3,
+          12,
+          1.9,
+          15,
+          2.6
+        ],
+        "line-opacity": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "disused"
+            ],
+            true
+          ],
+          0.45,
+          0.95
+        ],
+        "line-offset": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          6,
+          0,
+          8,
+          1.8,
+          11,
+          3,
+          14,
+          4.4,
+          16,
+          5.6
+        ]
+      }
+    },
+    {
+      "id": "line_construction",
+      "type": "line",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 6,
+      "filter": [
+        "==",
+        [
+          "get",
+          "construction"
+        ],
+        true
+      ],
+      "layout": {
+        "visibility": "visible"
+      },
+      "paint": {
+        "line-color": "#ffffff",
+        "line-width": 2.5,
+        "line-opacity": 0.8,
+        "line-dasharray": [
+          4,
+          4
+        ]
+      }
+    },
+    {
+      "id": "substation_point",
+      "type": "circle",
+      "source": "power",
+      "source-layer": "power-point",
+      "minzoom": 5,
+      "maxzoom": 14,
+      "filter": [
+        "==",
+        [
+          "get",
+          "kind"
+        ],
+        "substation"
+      ],
+      "layout": {
+        "visibility": "visible"
+      },
+      "paint": {
+        "circle-color": [
+          "case",
+          [
+            "==",
+            [
+              "get",
+              "is_dc"
+            ],
+            true
+          ],
+          "#f8fafc",
+          [
+            "step",
+            [
+              "coalesce",
+              [
+                "get",
+                "max_voltage"
+              ],
+              0
+            ],
+            "#9ca3af",
+            20000,
+            "#7e492d",
+            40000,
+            "#818e38",
+            63000,
+            "#4eb265",
+            77000,
+            "#7bafde",
+            130000,
+            "#1965b0",
+            150000,
+            "#0f8b8d",
+            200000,
+            "#f1932d",
+            275000,
+            "#c23e61",
+            360000,
+            "#931f6d",
+            450000,
+            "#563389",
+            660000,
+            "#f040d0",
+            1000000,
+            "#fb7185"
+          ]
+        ],
+        "circle-stroke-color": "#09090b",
+        "circle-stroke-width": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          5,
+          0.5,
+          12,
+          2
+        ],
+        "circle-radius": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          5,
+          2,
+          12,
+          6
+        ]
+      }
+    },
+    {
+      "id": "equipment_symbols",
+      "type": "symbol",
+      "source": "power",
+      "source-layer": "power-point",
+      "minzoom": 13,
+      "filter": [
+        "in",
+        [
+          "get",
+          "kind"
+        ],
+        [
+          "literal",
+          [
+            "tower",
+            "converter",
+            "pole",
+            "portal",
+            "switch",
+            "transformer",
+            "compensator"
+          ]
+        ]
+      ],
+      "layout": {
+        "visibility": "visible",
+        "icon-image": [
+          "concat",
+          "power:",
+          [
+            "get",
+            "kind"
+          ]
+        ],
+        "icon-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          13,
+          0.5,
+          16,
+          1
+        ],
+        "icon-allow-overlap": false,
+        "icon-padding": 2
+      }
+    },
+    {
+      "id": "line_label",
+      "type": "symbol",
+      "source": "power",
+      "source-layer": "power-line",
+      "minzoom": 10,
+      "layout": {
+        "visibility": "visible",
+        "symbol-placement": "line",
+        "symbol-spacing": 160,
+        "text-max-angle": 30,
+        "text-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          10,
+          10,
+          16,
+          14
+        ],
+        "text-field": [
+          "case",
+          [
+            "all",
+            [
+              "has",
+              "voltage_pretty"
+            ],
+            [
+              "has",
+              "cables"
+            ]
+          ],
+          [
+            "concat",
+            [
+              "get",
+              "voltage_pretty"
+            ],
+            " (",
+            [
+              "get",
+              "cables"
+            ],
+            ")"
+          ],
+          [
+            "coalesce",
+            [
+              "get",
+              "voltage_pretty"
+            ],
+            ""
+          ]
+        ],
+        "text-font": [
+          "Noto Sans Regular"
+        ]
+      },
+      "paint": {
+        "text-color": "#f3f4f6",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.5
+      }
+    },
+    {
+      "id": "substation_label",
+      "type": "symbol",
+      "source": "power",
+      "source-layer": "power-point",
+      "minzoom": 10,
+      "filter": [
+        "==",
+        [
+          "get",
+          "kind"
+        ],
+        "substation"
+      ],
+      "layout": {
+        "visibility": "visible",
+        "text-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          10,
+          10,
+          16,
+          14
+        ],
+        "text-offset": [
+          0,
+          1.4
+        ],
+        "text-anchor": "top",
+        "text-max-width": 8,
+        "text-field": [
+          "case",
+          [
+            "all",
+            [
+              "has",
+              "name"
+            ],
+            [
+              "has",
+              "voltage_pretty"
+            ]
+          ],
+          [
+            "concat",
+            [
+              "get",
+              "name"
+            ],
+            "\n",
+            [
+              "get",
+              "voltage_pretty"
+            ]
+          ],
+          [
+            "coalesce",
+            [
+              "get",
+              "name"
+            ],
+            [
+              "get",
+              "voltage_pretty"
+            ],
+            ""
+          ]
+        ],
+        "text-font": [
+          "Noto Sans Regular"
+        ]
+      },
+      "paint": {
+        "text-color": "#f3f4f6",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.5
+      }
+    },
+    {
+      "id": "plant_label",
+      "type": "symbol",
+      "source": "power",
+      "source-layer": "power-point",
+      "minzoom": 6,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "plant"
+        ],
+        [
+          "has",
+          "capacity"
+        ]
+      ],
+      "layout": {
+        "visibility": "visible",
+        "icon-image": [
+          "match",
+          [
+            "coalesce",
+            [
+              "get",
+              "fuel"
+            ],
+            ""
+          ],
+          "battery",
+          "power:battery",
+          "coal",
+          "power:coal",
+          "diesel",
+          "power:diesel",
+          "gas",
+          "power:gas",
+          "hydro",
+          "power:hydro",
+          "nuclear",
+          "power:nuclear",
+          "solar",
+          "power:solar",
+          "wind",
+          "power:wind",
+          "oil",
+          "power:diesel",
+          "power:unknown_fuel"
+        ],
+        "icon-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          6,
+          0.55,
+          14,
+          1
+        ],
+        "icon-allow-overlap": true,
+        "text-anchor": "left",
+        "text-offset": [
+          1.1,
+          0
+        ],
+        "text-justify": "left",
+        "text-max-width": 8,
+        "text-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          8,
+          10,
+          14,
+          13
+        ],
+        "text-field": [
+          "step",
+          [
+            "zoom"
+          ],
+          "",
+          9,
+          [
+            "case",
+            [
+              "all",
+              [
+                "has",
+                "name"
+              ],
+              [
+                "has",
+                "capacity_pretty"
+              ]
+            ],
+            [
+              "concat",
+              [
+                "get",
+                "name"
+              ],
+              " ",
+              [
+                "get",
+                "capacity_pretty"
+              ]
+            ],
+            [
+              "coalesce",
+              [
+                "get",
+                "name"
+              ],
+              ""
+            ]
+          ]
+        ],
+        "text-font": [
+          "Noto Sans Regular"
+        ]
+      },
+      "paint": {
+        "text-color": "#f3f4f6",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.5
+      }
+    },
+    {
+      "id": "plant_label_minor",
+      "type": "symbol",
+      "source": "power",
+      "source-layer": "power-point",
+      "minzoom": 12,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "plant"
+        ],
+        [
+          "!",
+          [
+            "has",
+            "capacity"
+          ]
+        ]
+      ],
+      "layout": {
+        "visibility": "visible",
+        "icon-image": [
+          "match",
+          [
+            "coalesce",
+            [
+              "get",
+              "fuel"
+            ],
+            ""
+          ],
+          "battery",
+          "power:battery",
+          "coal",
+          "power:coal",
+          "diesel",
+          "power:diesel",
+          "gas",
+          "power:gas",
+          "hydro",
+          "power:hydro",
+          "nuclear",
+          "power:nuclear",
+          "solar",
+          "power:solar",
+          "wind",
+          "power:wind",
+          "oil",
+          "power:diesel",
+          "power:unknown_fuel"
+        ],
+        "icon-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          12,
+          0.85,
+          14,
+          1
+        ],
+        "icon-allow-overlap": false,
+        "icon-padding": 2,
+        "text-anchor": "left",
+        "text-offset": [
+          1.1,
+          0
+        ],
+        "text-justify": "left",
+        "text-max-width": 8,
+        "text-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          12,
+          11,
+          14,
+          13
+        ],
+        "text-field": [
+          "coalesce",
+          [
+            "get",
+            "name"
+          ],
+          ""
+        ],
+        "text-font": [
+          "Noto Sans Regular"
+        ]
+      },
+      "paint": {
+        "text-color": "#f3f4f6",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.5
+      }
+    },
+    {
+      "id": "generator_label",
+      "type": "symbol",
+      "source": "power",
+      "source-layer": "power-point",
+      "minzoom": 10,
+      "filter": [
+        "all",
+        [
+          "==",
+          [
+            "get",
+            "kind"
+          ],
+          "generator"
+        ],
+        [
+          "!=",
+          [
+            "coalesce",
+            [
+              "get",
+              "fuel"
+            ],
+            ""
+          ],
+          "solar"
+        ]
+      ],
+      "layout": {
+        "visibility": "visible",
+        "icon-image": [
+          "match",
+          [
+            "coalesce",
+            [
+              "get",
+              "fuel"
+            ],
+            ""
+          ],
+          "battery",
+          "power:battery_gen",
+          "coal",
+          "power:coal_gen",
+          "diesel",
+          "power:diesel_gen",
+          "gas",
+          "power:gas_gen",
+          "hydro",
+          "power:hydro_gen",
+          "nuclear",
+          "power:nuclear_gen",
+          "solar",
+          "power:solar_gen",
+          "wind",
+          "power:wind_gen",
+          "oil",
+          "power:diesel_gen",
+          "power:unknown_fuel_gen"
+        ],
+        "icon-size": [
+          "interpolate",
+          [
+            "linear"
+          ],
+          [
+            "zoom"
+          ],
+          10,
+          0.3,
+          15,
+          0.9
+        ],
+        "icon-allow-overlap": false,
+        "icon-padding": 4,
+        "text-offset": [
+          0,
+          1.8
+        ],
+        "text-size": 11,
+        "text-field": [
+          "step",
+          [
+            "zoom"
+          ],
+          "",
+          15,
+          [
+            "coalesce",
+            [
+              "get",
+              "name"
+            ],
+            ""
+          ]
+        ],
+        "text-font": [
+          "Noto Sans Regular"
+        ]
+      },
+      "paint": {
+        "text-color": "#f3f4f6",
+        "text-halo-color": "#09090b",
+        "text-halo-width": 1.5
+      }
+    }
+  ]
+}
