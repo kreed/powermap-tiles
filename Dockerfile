@@ -3,11 +3,15 @@
 ARG OSM2PGSQL_VERSION=2.3.1
 
 FROM rust:1-trixie AS rust-builder
-WORKDIR /src/worker
-COPY migrations /src/migrations
-COPY worker/Cargo.toml worker/Cargo.lock worker/build.rs ./
-COPY worker/src ./src
-RUN cargo build --release
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY migrations ./migrations
+COPY src ./src
+COPY worker/Cargo.toml worker/build.rs ./worker/
+COPY worker/src ./worker/src
+COPY history/Cargo.toml ./history/
+COPY history/src ./history/src
+RUN cargo build --release --bin powermap
 
 FROM debian:trixie-slim AS osm2pgsql-builder
 ARG OSM2PGSQL_VERSION
@@ -49,6 +53,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         liblua5.3-0 \
         libpq5 \
         libproj25 \
+        osmium-tool \
         python3-psycopg2 \
         python3-pyosmium \
         python3-requests \
@@ -58,7 +63,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=osm2pgsql-builder /usr/local/bin/osm2pgsql /usr/local/bin/osm2pgsql
 COPY --from=osm2pgsql-builder /usr/local/bin/osm2pgsql-replication /usr/local/bin/osm2pgsql-replication
-COPY --from=rust-builder /src/worker/target/release/powermap-worker /usr/local/bin/powermap-worker
+COPY --from=rust-builder /src/target/release/powermap /usr/local/bin/powermap
+RUN ln -s powermap /usr/local/bin/powermap-worker \
+    && ln -s powermap /usr/local/bin/powermap-history
 COPY flex/ /app/flex/
 COPY sql/ /app/sql/
 

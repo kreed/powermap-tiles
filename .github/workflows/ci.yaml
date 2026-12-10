@@ -22,11 +22,10 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: worker
           shared-key: rust
-      - run: cargo fmt --manifest-path worker/Cargo.toml --check
-      - run: cargo clippy --manifest-path worker/Cargo.toml --all-targets --all-features -- -D warnings
-      - run: cargo test --manifest-path worker/Cargo.toml
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace
 
   lua-check:
     runs-on: ubuntu-latest
@@ -46,7 +45,7 @@ jobs:
           curl -fsSL "https://github.com/sbdchd/squawk/releases/download/${SQUAWK_VERSION}/squawk-linux-x64" -o /tmp/squawk
           chmod +x /tmp/squawk
       - name: Lint SQL and migrations
-        run: /tmp/squawk migrations/*.sql sql/*.sql
+        run: /tmp/squawk migrations/*.sql sql/*.sql sql/history/*.sql
 
   helm-lint:
     runs-on: ubuntu-latest
@@ -55,6 +54,7 @@ jobs:
       - uses: azure/setup-helm@v5
       - run: helm lint charts/powermap --set database.existingSecret=dummy-db
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db > /dev/null
+      - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set history.enabled=true --set history.r2.existingSecret=dummy-r2 --set history.scratch.storageClass=standard > /dev/null
 
   integration-bench:
     runs-on: ubuntu-latest
@@ -64,14 +64,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: worker
           shared-key: e2e
       - uses: docker/setup-buildx-action@v4
       - name: Build powermap-worker image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: worker/Dockerfile
+          file: Dockerfile
           load: true
           tags: powermap-worker:ci
           cache-from: type=gha
@@ -104,7 +103,7 @@ jobs:
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             powermap-worker:ci refresh-lowzoom
           E2E_DATABASE_URL=postgres://power:power@127.0.0.1:5432/power_e2e \
-            cargo test --manifest-path worker/Cargo.toml --features e2e --test e2e -- --nocapture
+            cargo test -p powermap-worker --features e2e --test e2e -- --nocapture
       - name: Run Luxembourg bootstrap
         run: |
           docker run --rm --network powermap-ci \

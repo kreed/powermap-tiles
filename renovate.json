@@ -9,9 +9,9 @@
   "automerge": false,
   "customManagers": [
     {
-      "description": "Track osm2pgsql source version in worker/Dockerfile",
+      "description": "Track osm2pgsql source version in Dockerfile",
       "customType": "regex",
-      "managerFilePatterns": ["worker/Dockerfile"],
+      "managerFilePatterns": ["Dockerfile"],
       "matchStrings": ["ARG OSM2PGSQL_VERSION=(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"],
       "depNameTemplate": "osm2pgsql-dev/osm2pgsql",
       "datasourceTemplate": "github-releases"
