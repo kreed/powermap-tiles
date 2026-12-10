@@ -61,3 +61,40 @@ worker:
       memory: 2Gi
     limits:
       memory: 6Gi
+
+history:
+  # Monthly CronJob that downloads OSM full history, extracts [vf, vt) intervals into
+  # ephemeral UNLOGGED tables on the shared Postgres cluster, exports z0-z10 PMTiles via
+  # `martin cp` + `pmtiles convert`, drops the ephemeral tables, and uploads to R2.
+  enabled: false
+  schedule: "0 3 1 * *"
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  backoffLimit: 1
+  activeDeadlineSeconds: 21600
+  pbfUrl: "https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf"
+  maxZoom: 10
+  concurrency: 16
+  r2:
+    # Secret containing R2 S3 API credentials for uploading power-history.pmtiles.
+    existingSecret: ""
+    endpointKey: "endpoint"
+    bucketKey: "bucket"
+    # Optional literal bucket name override (takes precedence over secret bucketKey).
+    bucket: ""
+    objectKey: "power-history.pmtiles"
+    accessKeyIdKey: "access-key-id"
+    secretAccessKeyKey: "secret-access-key"
+  scratch:
+    # Scratch volume for history-latest.osm.pbf (~155 GB) + filtered .osh.pbf + TSVs (~4 GB).
+    # Set storageClass (or existingClaim) to back /scratch with a PVC instead of emptyDir.
+    existingClaim: ""
+    storageClass: ""
+    size: 200Gi
+    sizeLimit: 200Gi
+  resources:
+    requests:
+      cpu: "2"
+      memory: 6Gi
+    limits:
+      memory: 16Gi

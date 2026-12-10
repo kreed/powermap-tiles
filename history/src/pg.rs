@@ -14,6 +14,15 @@ use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 
+async fn connect(database_url: &str) -> Result<PgPool> {
+    PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(15))
+        .connect(database_url)
+        .await
+        .context("connecting to PostGIS")
+}
+
 async fn exec_sql_file(pool: &PgPool, path: &Path) -> Result<()> {
     let t0 = Instant::now();
     info!(file = %path.display(), "Applying SQL file");
@@ -83,12 +92,7 @@ pub async fn load_into_postgis(
     sql_dir: &Path,
     tsv_dir: &Path,
 ) -> Result<LoadStats> {
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .acquire_timeout(Duration::from_secs(15))
-        .connect(database_url)
-        .await
-        .context("connecting to PostGIS")?;
+    let pool = connect(database_url).await?;
 
     let history_sql_dir = sql_dir.join("history");
     exec_sql_file(&pool, &sql_dir.join("00_helpers.sql")).await?;
@@ -116,4 +120,12 @@ pub async fn load_into_postgis(
         lines_loaded,
         points_loaded,
     })
+}
+
+/// Drop ephemeral historical tables and low-zoom materialized view after export completes.
+pub async fn cleanup_history_tables(database_url: &str, sql_dir: &Path) -> Result<()> {
+    let pool = connect(database_url).await?;
+    exec_sql_file(&pool, &sql_dir.join("history").join("04_cleanup.sql")).await?;
+    pool.close().await;
+    Ok(())
 }

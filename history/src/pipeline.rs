@@ -4,10 +4,15 @@ use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::extract::{ExtractOpts, run_extract};
-use crate::pg::load_into_postgis;
+use crate::pg::{cleanup_history_tables, load_into_postgis};
+use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME};
+use crate::r2::{R2Config, upload_pmtiles};
+
+pub const DEFAULT_HISTORY_PBF_URL: &str =
+    "https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf";
 
 /// Canonical `osmium tags-filter` expressions matching the power infrastructure
 /// history layers (keeps deletion tombstones and tag-removal versions intact).
@@ -31,15 +36,18 @@ pub struct ExportOpts {
 
 #[derive(Debug, Clone)]
 pub struct BuildOpts {
-    pub input: PathBuf,
+    pub input: Option<PathBuf>,
+    pub input_url: String,
     pub output: PathBuf,
     pub work_dir: PathBuf,
     pub sql_dir: PathBuf,
     pub database_url: String,
     pub filter: bool,
+    pub keep_tables: bool,
     pub max_zoom: u8,
     pub concurrency: u16,
     pub extract: ExtractOpts,
+    pub r2: Option<R2Config>,
 }
 
 fn run_command(mut cmd: Command, label: &str) -> Result<()> {
@@ -49,6 +57,34 @@ fn run_command(mut cmd: Command, label: &str) -> Result<()> {
     if !status.success() {
         bail!("`{label}` exited with {status}");
     }
+    Ok(())
+}
+
+/// Stage 0 (optional): download the full planet history `.osm.pbf` via `curl`.
+pub fn run_download(url: &str, dest: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    info!(%url, dest = %dest.display(), "Stage 0: downloading OSM full-history PBF");
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--retry",
+        "5",
+        "--retry-delay",
+        "10",
+        "--retry-all-errors",
+        "-o",
+    ])
+    .arg(dest)
+    .arg(url);
+    run_command(cmd, "curl")?;
+    let size_gb =
+        fs::metadata(dest).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
+    info!(
+        dest = %dest.display(),
+        size_gb = format!("{size_gb:.2}"),
+        elapsed_s = t0.elapsed().as_secs(),
+        "Completed OSM history download"
+    );
     Ok(())
 }
 
@@ -157,20 +193,34 @@ pub fn run_export(opts: &ExportOpts) -> Result<()> {
     Ok(())
 }
 
-/// Run the full history archive pipeline: optional `osmium tags-filter` ->
+/// Run the full history archive pipeline: optional download -> optional `osmium tags-filter` ->
 /// Rust temporal deduplication -> PostGIS `COPY` + unified tile SQL ->
-/// `martin cp` + `pmtiles convert`.
+/// `martin cp` + `pmtiles convert` -> Postgres cleanup -> optional R2 upload.
 pub async fn run_build(opts: &BuildOpts) -> Result<()> {
     let t0 = Instant::now();
     fs::create_dir_all(&opts.work_dir)
         .with_context(|| format!("creating {}", opts.work_dir.display()))?;
 
-    let osh_input = if opts.filter {
+    let (raw_input, downloaded_raw) = match &opts.input {
+        Some(path) => (path.clone(), false),
+        None => {
+            let dest = opts.work_dir.join("history-latest.osm.pbf");
+            run_download(&opts.input_url, &dest)?;
+            (dest, true)
+        }
+    };
+
+    let should_filter = opts.filter || downloaded_raw;
+    let osh_input = if should_filter {
         let filtered = opts.work_dir.join("power-history.osh.pbf");
-        run_osmium_filter(&opts.input, &filtered)?;
+        let res = run_osmium_filter(&raw_input, &filtered);
+        if downloaded_raw && let Err(err) = fs::remove_file(&raw_input) {
+            warn!(%err, file = %raw_input.display(), "failed to delete downloaded raw history PBF");
+        }
+        res?;
         filtered
     } else {
-        opts.input.clone()
+        raw_input
     };
 
     info!(
@@ -186,13 +236,31 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
     );
     let loaded = load_into_postgis(&opts.database_url, &opts.sql_dir, &opts.work_dir).await?;
 
-    run_export(&ExportOpts {
+    // Remove intermediate TSVs once loaded into PostGIS to keep scratch footprint low.
+    for name in [LINES_TSV_NAME, POINTS_TSV_NAME] {
+        let p = opts.work_dir.join(name);
+        let _ = fs::remove_file(p);
+    }
+
+    let export_res = run_export(&ExportOpts {
         database_url: opts.database_url.clone(),
         work_dir: opts.work_dir.clone(),
         output: opts.output.clone(),
         max_zoom: opts.max_zoom,
         concurrency: opts.concurrency,
-    })?;
+    });
+
+    if !opts.keep_tables
+        && let Err(err) = cleanup_history_tables(&opts.database_url, &opts.sql_dir).await
+    {
+        warn!(%err, "failed to drop ephemeral history tables after export");
+    }
+
+    export_res?;
+
+    if let Some(r2_cfg) = &opts.r2 {
+        upload_pmtiles(&opts.output, r2_cfg).await?;
+    }
 
     info!(
         output = %opts.output.display(),
@@ -200,6 +268,7 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
         points = loaded.points_loaded,
         extracted_lines = stats.emitted.lines,
         extracted_points = stats.emitted.points,
+        uploaded_to_r2 = opts.r2.is_some(),
         total_elapsed_s = t0.elapsed().as_secs(),
         "History PMTiles pipeline complete"
     );

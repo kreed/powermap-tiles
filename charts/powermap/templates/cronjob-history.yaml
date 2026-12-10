@@ -1,0 +1,97 @@
+{{- if .Values.history.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "powermap.fullname" . }}-history
+  labels:
+    {{- include "powermap.labels" . | nindent 4 }}
+    app.kubernetes.io/component: history
+spec:
+  schedule: {{ .Values.history.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.history.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.history.failedJobsHistoryLimit }}
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "powermap.labels" . | nindent 8 }}
+        app.kubernetes.io/component: history
+    spec:
+      backoffLimit: {{ .Values.history.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.history.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "powermap.labels" . | nindent 12 }}
+            app.kubernetes.io/component: history
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          containers:
+            - name: history
+              image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
+              imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+              command: ["powermap-history"]
+              args: ["build"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ required "database.existingSecret is required" .Values.database.existingSecret }}
+                      key: {{ .Values.database.uriKey }}
+                - name: HISTORY_PBF_URL
+                  value: {{ .Values.history.pbfUrl | quote }}
+                - name: WORK_DIR
+                  value: /scratch
+                - name: TMPDIR
+                  value: /scratch
+                - name: SQL_DIR
+                  value: /app/sql
+                - name: MAX_ZOOM
+                  value: {{ .Values.history.maxZoom | quote }}
+                - name: CONCURRENCY
+                  value: {{ .Values.history.concurrency | quote }}
+                {{- if .Values.history.r2.existingSecret }}
+                - name: R2_ENDPOINT
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.history.r2.existingSecret }}
+                      key: {{ .Values.history.r2.endpointKey }}
+                {{- if .Values.history.r2.bucket }}
+                - name: R2_BUCKET
+                  value: {{ .Values.history.r2.bucket | quote }}
+                {{- else }}
+                - name: R2_BUCKET
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.history.r2.existingSecret }}
+                      key: {{ .Values.history.r2.bucketKey }}
+                {{- end }}
+                - name: R2_KEY
+                  value: {{ .Values.history.r2.objectKey | quote }}
+                - name: R2_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.history.r2.existingSecret }}
+                      key: {{ .Values.history.r2.accessKeyIdKey }}
+                - name: R2_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.history.r2.existingSecret }}
+                      key: {{ .Values.history.r2.secretAccessKeyKey }}
+                {{- end }}
+              volumeMounts:
+                - name: scratch
+                  mountPath: /scratch
+              resources:
+                {{- toYaml .Values.history.resources | nindent 16 }}
+          volumes:
+            - name: scratch
+              {{- if or .Values.history.scratch.existingClaim .Values.history.scratch.storageClass }}
+              persistentVolumeClaim:
+                claimName: {{ .Values.history.scratch.existingClaim | default (printf "%s-history-scratch" (include "powermap.fullname" .)) }}
+              {{- else }}
+              emptyDir:
+                sizeLimit: {{ .Values.history.scratch.sizeLimit }}
+              {{- end }}
+{{- end }}

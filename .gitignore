@@ -1,3 +1,4 @@
+/target
 /worker/target
 /history/target
 *.osm.pbf

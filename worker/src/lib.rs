@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use tracing::{error, info, warn};
 
 use crate::metrics::Metrics;
@@ -17,25 +17,31 @@ use crate::replication::Osm2pgsqlConfig;
 
 #[derive(Parser, Debug)]
 #[command(name = "powermap-worker", version, about)]
-struct Cli {
+pub struct Cli {
+    #[command(flatten)]
+    pub args: CliArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct CliArgs {
     /// PostgreSQL connection URI
     #[arg(long, env = "DATABASE_URL")]
-    database_url: String,
+    pub database_url: String,
 
     /// Path to osm2pgsql Flex Lua script
     #[arg(long, env = "FLEX_LUA_PATH", default_value = "/app/flex/power.lua")]
-    flex_lua_path: PathBuf,
+    pub flex_lua_path: PathBuf,
 
     /// Directory containing idempotent SQL scripts (01_*.sql, 02_*.sql, ...)
     #[arg(long, env = "SQL_DIR", default_value = "/app/sql")]
-    sql_dir: PathBuf,
+    pub sql_dir: PathBuf,
 
     #[command(subcommand)]
-    command: Command,
+    pub command: Command,
 }
 
 #[derive(Subcommand, Debug)]
-enum Command {
+pub enum Command {
     /// Run bootstrap (if needed), apply SQL, and enter the minutely replication loop
     Run {
         /// URL to download initial .osm.pbf if database is empty and --pbf-path is not set
@@ -100,17 +106,7 @@ enum Command {
     RefreshLowzoom,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "powermap_worker=info".into()),
-        )
-        .init();
-
-    let cli = Cli::parse();
-
+pub async fn run(cli: CliArgs) -> Result<()> {
     match cli.command {
         Command::ApplySql => {
             let pool = db::connect_with_retry(&cli.database_url, 30).await?;

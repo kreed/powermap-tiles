@@ -1,25 +1,18 @@
 [package]
 name = "powermap-worker"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Bootstrap, minutely OSM replication, and low-zoom refresh daemon for powermap"
 
 [features]
 e2e = ["dep:mvt-reader"]
 
 [dependencies]
-anyhow = "1"
+anyhow.workspace = true
 axum = "0.8"
-clap = { version = "4", features = ["derive", "env"] }
+clap.workspace = true
 fs4 = "1"
 mvt-reader = { version = "2.5", optional = true }
-tokio = { version = "1", features = ["full"] }
-sqlx = { version = "0.9", default-features = false, features = [
-    "macros",
-    "migrate",
-    "postgres",
-    "runtime-tokio",
-    "tls-rustls-ring-webpki",
-] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sqlx = { workspace = true, features = ["macros", "migrate"] }
+tokio.workspace = true
+tracing.workspace = true

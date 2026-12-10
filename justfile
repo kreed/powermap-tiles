@@ -5,25 +5,21 @@ base_url := env("BASE_URL", "http://localhost:3000")
 default:
     @just --list
 
-# Check Rust crates compilation
+# Check Rust workspace compilation
 check:
-    cargo check --manifest-path worker/Cargo.toml
-    cargo check --manifest-path history/Cargo.toml
+    cargo check --workspace
 
 # Run Rust unit tests
 test:
-    cargo test --manifest-path worker/Cargo.toml
-    cargo test --manifest-path history/Cargo.toml
+    cargo test --workspace
 
 # Format Rust code
 fmt:
-    cargo fmt --manifest-path worker/Cargo.toml
-    cargo fmt --manifest-path history/Cargo.toml
+    cargo fmt --all
 
 # Run Clippy with warnings denied
 clippy:
-    cargo clippy --manifest-path worker/Cargo.toml --all-targets --all-features -- -D warnings
-    cargo clippy --manifest-path history/Cargo.toml --all-targets -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Lint SQL and migrations with squawk (PostgreSQL parser + migration safety rules)
 sql-lint:
@@ -31,7 +27,7 @@ sql-lint:
 
 # Run synthetic E2E integration tests against a bootstrapped database (set E2E_DATABASE_URL)
 test-e2e:
-    cargo test --manifest-path worker/Cargo.toml --features e2e --test e2e -- --nocapture
+    cargo test -p powermap-worker --features e2e --test e2e -- --nocapture
 
 # Boot local PostGIS 18 + worker (Luxembourg extract) + Martin on :3000
 up:
