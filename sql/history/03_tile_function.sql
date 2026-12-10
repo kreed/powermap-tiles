@@ -1,4 +1,4 @@
--- Martin PostGIS MVT function source for static PMTiles export via `martin cp`.
+-- PostGIS MVT function for static PMTiles export (`powermap-history export`).
 -- Emits the exact same MVT layers and wire columns as sql/03_tile_function.sql
 -- (plus `vf` / `vt` Unix timestamps for client-side time-lapse filtering) so
 -- MapLibre renders Live and History from one shared style (`power-layers.ts`).
@@ -162,7 +162,7 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
--- Entry point exported by `martin cp --source power_history`
+-- Entry point exported by `powermap-history export`
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION power_history_tile(z integer, x integer, y integer)
 RETURNS bytea

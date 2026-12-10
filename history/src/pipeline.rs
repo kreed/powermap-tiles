@@ -6,6 +6,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
+use crate::export::{ExportOpts, run_export};
 use crate::extract::{ExtractOpts, run_extract};
 use crate::pg::{cleanup_history_tables, load_into_postgis};
 use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME};
@@ -24,15 +25,6 @@ pub const OSMIUM_TAG_FILTERS: &[&str] = &[
     "nwr/construction:power=substation,sub_station,station,plant,generator",
     "nwr/disused:power=substation,sub_station,station,plant,generator",
 ];
-
-#[derive(Debug, Clone)]
-pub struct ExportOpts {
-    pub database_url: String,
-    pub work_dir: PathBuf,
-    pub output: PathBuf,
-    pub max_zoom: u8,
-    pub concurrency: u16,
-}
 
 #[derive(Debug, Clone)]
 pub struct BuildOpts {
@@ -113,89 +105,9 @@ pub fn run_osmium_filter(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Stage 4: export tiles from PostGIS `power_history_tile` via `martin cp` and convert
-/// the resulting MBTiles archive into PMTiles via `pmtiles convert`.
-pub fn run_export(opts: &ExportOpts) -> Result<()> {
-    let t0 = Instant::now();
-    fs::create_dir_all(&opts.work_dir)
-        .with_context(|| format!("creating {}", opts.work_dir.display()))?;
-    if let Some(parent) = opts.output.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-
-    let pool_size = opts.concurrency.max(4) + 4;
-    let config_path = opts.work_dir.join("martin-history.yaml");
-    let config_yaml = format!(
-        "postgres:\n  connection_string: ${{DATABASE_URL}}\n  pool_size: {pool_size}\n  auto_publish:\n    tables: false\n    functions: false\n  functions:\n    power_history:\n      schema: public\n      function: power_history_tile\n      minzoom: 0\n      maxzoom: {}\n",
-        opts.max_zoom
-    );
-    fs::write(&config_path, config_yaml)
-        .with_context(|| format!("writing {}", config_path.display()))?;
-
-    let mbtiles_path = opts.work_dir.join("power-history.mbtiles");
-    if mbtiles_path.exists() {
-        fs::remove_file(&mbtiles_path)
-            .with_context(|| format!("removing stale {}", mbtiles_path.display()))?;
-    }
-
-    info!(
-        output = %mbtiles_path.display(),
-        max_zoom = opts.max_zoom,
-        concurrency = opts.concurrency,
-        "Stage 4a: exporting tiles via martin cp"
-    );
-    let mut martin = Command::new("martin");
-    martin
-        .env("DATABASE_URL", &opts.database_url)
-        .arg("cp")
-        .arg("--config")
-        .arg(&config_path)
-        .arg("--mode")
-        .arg("tile")
-        .arg("--source")
-        .arg("power_history")
-        .arg("--min-zoom")
-        .arg("0")
-        .arg("--max-zoom")
-        .arg(opts.max_zoom.to_string())
-        .arg("--concurrency")
-        .arg(opts.concurrency.to_string())
-        .arg("--mbtiles-type")
-        .arg("flat")
-        .arg("--skip-agg-tiles-hash")
-        .arg("--no-tui")
-        .arg("--output-file")
-        .arg(&mbtiles_path);
-    run_command(martin, "martin cp")?;
-
-    let t_conv = Instant::now();
-    info!(
-        input = %mbtiles_path.display(),
-        output = %opts.output.display(),
-        "Stage 4b: converting MBTiles to PMTiles"
-    );
-    let mut pmtiles = Command::new("pmtiles");
-    pmtiles
-        .arg("convert")
-        .arg("--force")
-        .arg(&mbtiles_path)
-        .arg(&opts.output);
-    run_command(pmtiles, "pmtiles convert")?;
-
-    let size_bytes = fs::metadata(&opts.output).map(|m| m.len()).unwrap_or(0);
-    info!(
-        output = %opts.output.display(),
-        size_mb = format!("{:.2}", size_bytes as f64 / (1024.0 * 1024.0)),
-        convert_s = t_conv.elapsed().as_secs(),
-        export_elapsed_s = t0.elapsed().as_secs(),
-        "Completed Martin -> PMTiles export"
-    );
-    Ok(())
-}
-
 /// Run the full history archive pipeline: optional download -> optional `osmium tags-filter` ->
 /// Rust temporal deduplication -> PostGIS `COPY` + unified tile SQL ->
-/// `martin cp` + `pmtiles convert` -> Postgres cleanup -> optional R2 upload.
+/// direct `sqlx` + `pmtiles` export -> Postgres cleanup -> optional R2 upload.
 pub async fn run_build(opts: &BuildOpts) -> Result<()> {
     let t0 = Instant::now();
     fs::create_dir_all(&opts.work_dir)
@@ -244,11 +156,11 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
 
     let export_res = run_export(&ExportOpts {
         database_url: opts.database_url.clone(),
-        work_dir: opts.work_dir.clone(),
         output: opts.output.clone(),
         max_zoom: opts.max_zoom,
         concurrency: opts.concurrency,
-    });
+    })
+    .await;
 
     if !opts.keep_tables
         && let Err(err) = cleanup_history_tables(&opts.database_url, &opts.sql_dir).await
@@ -256,7 +168,7 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
         warn!(%err, "failed to drop ephemeral history tables after export");
     }
 
-    export_res?;
+    let exported = export_res?;
 
     if let Some(r2_cfg) = &opts.r2 {
         upload_pmtiles(&opts.output, r2_cfg).await?;
@@ -268,6 +180,8 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
         points = loaded.points_loaded,
         extracted_lines = stats.emitted.lines,
         extracted_points = stats.emitted.points,
+        filled_tiles = exported.filled_tiles,
+        size_mb = format!("{:.2}", exported.size_bytes as f64 / (1024.0 * 1024.0)),
         uploaded_to_r2 = opts.r2.is_some(),
         total_elapsed_s = t0.elapsed().as_secs(),
         "History PMTiles pipeline complete"

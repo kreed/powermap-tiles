@@ -64,8 +64,8 @@ worker:
 
 history:
   # Monthly CronJob that downloads OSM full history, extracts [vf, vt) intervals into
-  # ephemeral UNLOGGED tables on the shared Postgres cluster, exports z0-z10 PMTiles via
-  # `martin cp` + `pmtiles convert`, drops the ephemeral tables, and uploads to R2.
+  # ephemeral UNLOGGED tables on the shared Postgres cluster, streams z0-z10 PMTiles
+  # directly from PostGIS via `pmtiles`, drops the ephemeral tables, and uploads to R2.
   enabled: false
   schedule: "0 3 1 * *"
   successfulJobsHistoryLimit: 2

@@ -1,4 +1,5 @@
 mod dedup;
+mod export;
 mod extract;
 mod pg;
 mod pg_copy;
@@ -13,9 +14,10 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
 use crate::dedup::DEFAULT_START_TS;
+use crate::export::{ExportOpts, run_export};
 use crate::extract::{ExtractOpts, run_extract};
 use crate::pg::{cleanup_history_tables, load_into_postgis};
-use crate::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL, ExportOpts, run_build, run_export};
+use crate::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL, run_build};
 use crate::r2::{R2UploadArgs, upload_pmtiles};
 
 #[derive(Parser, Debug)]
@@ -53,7 +55,7 @@ impl From<CommonExtractArgs> for ExtractOpts {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// End-to-end pipeline: download/osmium -> TSV extraction -> PostGIS COPY & SQL -> martin cp -> PMTiles -> optional R2 upload
+    /// End-to-end pipeline: download/osmium -> TSV extraction -> PostGIS COPY & SQL -> PMTiles -> optional R2 upload
     Build {
         /// Local OSM full-history file (.osh.pbf). Omit to download --input-url automatically.
         #[arg(short, long, env = "HISTORY_PBF_PATH")]
@@ -131,25 +133,25 @@ pub enum Command {
         database_url: String,
     },
 
-    /// Export tiles from PostGIS `power_history_tile` via `martin cp` + `pmtiles convert`
+    /// Export tiles directly from PostGIS `power_history_tile` into a clustered PMTiles archive
     Export {
         /// PostgreSQL/PostGIS connection URL
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
 
-        /// Working directory for temporary `martin-history.yaml` and `.mbtiles`
-        #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap-history")]
-        work_dir: PathBuf,
+        /// Output PMTiles archive path
+        #[arg(
+            short,
+            long,
+            default_value = "/tmp/powermap-history/power-history.pmtiles"
+        )]
+        output: PathBuf,
 
-        /// Output PMTiles archive path (default: <work-dir>/power-history.pmtiles)
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-
-        /// Maximum tile zoom exported by `martin cp`
+        /// Maximum tile zoom to export
         #[arg(long, env = "MAX_ZOOM", default_value_t = 10)]
         max_zoom: u8,
 
-        /// Concurrent connections used by `martin cp`
+        /// Concurrent PostGIS tile queries
         #[arg(long, env = "CONCURRENCY", default_value_t = 16)]
         concurrency: u16,
     },
@@ -229,19 +231,18 @@ pub async fn run(cli: CliArgs) -> Result<()> {
         }
         Command::Export {
             database_url,
-            work_dir,
             output,
             max_zoom,
             concurrency,
         } => {
-            let output = output.unwrap_or_else(|| work_dir.join("power-history.pmtiles"));
             run_export(&ExportOpts {
                 database_url,
-                work_dir,
                 output,
                 max_zoom,
                 concurrency,
             })
+            .await?;
+            Ok(())
         }
         Command::Cleanup {
             sql_dir,

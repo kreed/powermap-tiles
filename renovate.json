@@ -17,14 +17,6 @@
       "datasourceTemplate": "github-releases"
     },
     {
-      "description": "Track go-pmtiles version in Dockerfile",
-      "customType": "regex",
-      "managerFilePatterns": ["Dockerfile"],
-      "matchStrings": ["ARG PMTILES_VERSION=(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"],
-      "depNameTemplate": "protomaps/go-pmtiles",
-      "datasourceTemplate": "github-releases"
-    },
-    {
       "description": "Track squawk CLI version in CI workflow",
       "customType": "regex",
       "managerFilePatterns": [".github/workflows/ci.yaml"],
