@@ -44,63 +44,24 @@ pub struct ParsedPower {
 }
 
 impl ParsedPower {
-    /// Minimum zoom for `power-line` features in the z0-z10 history archive.
-    /// Returns `None` if the feature should be dropped (e.g. `<40 kV` distribution).
-    pub fn line_minzoom(&self) -> Option<u8> {
-        if !self.kind.is_line() {
-            return None;
-        }
-        // Drop known distribution / low-voltage DC lines (<40 kV), while preserving
-        // unknown-voltage lines (major lines are often initially mapped as bare `power=line`).
-        if let Some(v) = self.max_voltage
-            && v < 40_000
-        {
-            return None;
-        }
-        if self.is_dc || self.max_voltage.is_some_and(|v| v >= 200_000) {
-            Some(0)
-        } else {
-            Some(5)
-        }
+    /// Whether this feature belongs in `power_line_history`.
+    /// Drops known `<40 kV` distribution/rail-DC lines while preserving unknown-voltage
+    /// `power=line`/`cable` (major lines are often initially mapped without a `voltage` tag).
+    /// All per-zoom thresholds live in `sql/history/03_tile_function.sql`.
+    pub fn include_in_history_lines(&self) -> bool {
+        self.kind.is_line() && self.max_voltage.is_none_or(|v| v >= 40_000)
     }
 
-    /// Minimum zoom for `power-point` features in the z0-z10 history archive.
-    /// Mirrors live `03_tile_function.sql` zoom tiers (z5 / z8 / z10).
-    pub fn point_minzoom(&self) -> Option<u8> {
+    /// Whether this feature belongs in `power_point_history`.
+    /// Drops `minor_distribution` substations and `solar` generators (matching live web map;
+    /// utility solar farms are mapped as `power=plant`). All per-zoom capacity/voltage tiers
+    /// live in `sql/history/03_tile_function.sql` and `sql/00_helpers.sql`.
+    pub fn include_in_history_points(&self) -> bool {
         match self.kind {
-            PowerKind::Substation => {
-                if self.substation.as_deref() == Some("minor_distribution") {
-                    return None;
-                }
-                if self.is_dc || self.max_voltage.is_some_and(|v| v >= 200_000) {
-                    Some(5)
-                } else if self.max_voltage.is_some_and(|v| v >= 40_000) {
-                    Some(8)
-                } else {
-                    Some(10)
-                }
-            }
-            PowerKind::Plant => {
-                if self.capacity.is_some_and(|c| c > 300_000_000) {
-                    Some(5)
-                } else if self.capacity.is_some_and(|c| c > 30_000_000) {
-                    Some(8)
-                } else {
-                    Some(10)
-                }
-            }
-            PowerKind::Generator => {
-                // Match live web map: solar generators are skipped on the generator symbol layer
-                // (utility solar farms are mapped as `power=plant`), and z10 requires >= 1 MW.
-                if self.fuel.as_deref() == Some("solar") {
-                    return None;
-                }
-                let eff_cap = self
-                    .capacity
-                    .unwrap_or_else(|| default_generator_capacity(self.fuel.as_deref()));
-                if eff_cap >= 1_000_000 { Some(10) } else { None }
-            }
-            PowerKind::Line | PowerKind::Cable => None,
+            PowerKind::Substation => self.substation.as_deref() != Some("minor_distribution"),
+            PowerKind::Plant => true,
+            PowerKind::Generator => self.fuel.as_deref() != Some("solar"),
+            PowerKind::Line | PowerKind::Cable => false,
         }
     }
 }
@@ -279,19 +240,6 @@ pub fn parse_fuel(raw: Option<&str>) -> Option<String> {
     Some(normalized.to_owned())
 }
 
-pub fn default_generator_capacity(fuel: Option<&str>) -> i64 {
-    match fuel {
-        Some("nuclear") => 500_000_000,
-        Some("coal") => 100_000_000,
-        Some("gas") => 50_000_000,
-        Some("oil" | "geothermal") => 10_000_000,
-        Some("wind") => 2_000_000,
-        Some("hydro" | "biomass" | "biogas" | "waste") => 500_000,
-        Some("battery") => 100_000,
-        _ => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,26 +247,26 @@ mod tests {
     #[test]
     fn keeps_unknown_voltage_lines_drops_distribution() {
         let bare_line = parse_power_tags([("power", "line")]).unwrap();
-        assert_eq!(bare_line.line_minzoom(), Some(5));
+        assert!(bare_line.include_in_history_lines());
 
         let dist_line = parse_power_tags([("power", "line"), ("voltage", "13800")]).unwrap();
-        assert_eq!(dist_line.line_minzoom(), None);
+        assert!(!dist_line.include_in_history_lines());
 
         let subtrans = parse_power_tags([("power", "line"), ("voltage", "69000")]).unwrap();
-        assert_eq!(subtrans.line_minzoom(), Some(5));
+        assert!(subtrans.include_in_history_lines());
 
         let bulk = parse_power_tags([("power", "line"), ("voltage", "345000;138000")]).unwrap();
         assert_eq!(bulk.max_voltage, Some(345_000));
-        assert_eq!(bulk.line_minzoom(), Some(0));
+        assert!(bulk.include_in_history_lines());
 
         let hvdc = parse_power_tags([("power", "cable"), ("frequency", "0")]).unwrap();
         assert!(hvdc.is_dc);
-        assert_eq!(hvdc.line_minzoom(), Some(0));
+        assert!(hvdc.include_in_history_lines());
 
         let rail_dc =
             parse_power_tags([("power", "cable"), ("frequency", "0"), ("voltage", "1500")])
                 .unwrap();
-        assert_eq!(rail_dc.line_minzoom(), None);
+        assert!(!rail_dc.include_in_history_lines());
     }
 
     #[test]
@@ -336,7 +284,7 @@ mod tests {
         .unwrap();
         assert_eq!(plant.fuel.as_deref(), Some("solar"));
         assert_eq!(plant.capacity, Some(450_000_000));
-        assert_eq!(plant.point_minzoom(), Some(5));
+        assert!(plant.include_in_history_points());
 
         assert!(
             parse_power_tags([("power", "plant"), ("plant:output:electricity", "no")]).is_none()
@@ -344,17 +292,24 @@ mod tests {
     }
 
     #[test]
-    fn generator_filters_solar_and_uses_fuel_defaults() {
+    fn point_filter_drops_minor_substations_and_solar_generators() {
+        let minor_sub = parse_power_tags([
+            ("power", "substation"),
+            ("substation", "minor_distribution"),
+        ])
+        .unwrap();
+        assert!(!minor_sub.include_in_history_points());
+
+        let trans_sub =
+            parse_power_tags([("power", "substation"), ("substation", "transmission")]).unwrap();
+        assert!(trans_sub.include_in_history_points());
+
         let solar_gen =
             parse_power_tags([("power", "generator"), ("generator:source", "solar")]).unwrap();
-        assert_eq!(solar_gen.point_minzoom(), None);
+        assert!(!solar_gen.include_in_history_points());
 
         let wind_gen =
             parse_power_tags([("power", "generator"), ("generator:source", "wind")]).unwrap();
-        assert_eq!(wind_gen.point_minzoom(), Some(10));
-
-        let hydro_gen =
-            parse_power_tags([("power", "generator"), ("generator:source", "hydro")]).unwrap();
-        assert_eq!(hydro_gen.point_minzoom(), None);
+        assert!(wind_gen.include_in_history_points());
     }
 }

@@ -1,5 +1,5 @@
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -8,7 +8,7 @@ use osmpbf::{Element, ElementReader, RelMemberType};
 use tracing::info;
 
 use crate::dedup::{CandidateVer, Geom, MAX_VT_TS, VisualFeature, build_intervals};
-use crate::geojson::{EmitCounts, write_interval};
+use crate::pg_copy::{CopyWriters, EmitCounts, LINES_TSV_NAME, POINTS_TSV_NAME};
 use crate::power::{ParsedPower, PowerKind, parse_power_tags};
 use crate::store::{CoordHistoryStore, CoordVer};
 
@@ -141,8 +141,8 @@ fn mean_point(pts: &[(i32, i32)]) -> Option<(i32, i32)> {
     Some(((sum_lat / n) as i32, (sum_lon / n) as i32))
 }
 
-struct Extractor<W: Write> {
-    out: W,
+struct Extractor<WL: Write, WP: Write> {
+    out: CopyWriters<WL, WP>,
     opts: ExtractOpts,
     t0: Instant,
     node_store: CoordHistoryStore,
@@ -158,8 +158,8 @@ struct Extractor<W: Write> {
     stats: ExtractStats,
 }
 
-impl<W: Write> Extractor<W> {
-    fn new(out: W, opts: ExtractOpts) -> Self {
+impl<WL: Write, WP: Write> Extractor<WL, WP> {
+    fn new(out: CopyWriters<WL, WP>, opts: ExtractOpts) -> Self {
         Self {
             out,
             opts,
@@ -215,10 +215,7 @@ impl<W: Write> Extractor<W> {
                 .map(|v| {
                     let feature = if v.visible {
                         v.power.as_ref().and_then(|p| {
-                            let minzoom = p.point_minzoom()?;
-                            Some(VisualFeature {
-                                layer: "power-point",
-                                minzoom,
+                            p.include_in_history_points().then(|| VisualFeature {
                                 power: p.clone(),
                                 geom: Geom::Point(v.lat_e7, v.lon_e7),
                             })
@@ -232,7 +229,7 @@ impl<W: Write> Extractor<W> {
 
             for iv in build_intervals(&candidates, self.opts.start_ts, self.opts.min_duration_secs)
             {
-                write_interval(&mut self.out, &iv, &mut self.stats.emitted)?;
+                self.out.write_interval(&iv, &mut self.stats.emitted)?;
             }
         }
 
@@ -322,28 +319,22 @@ impl<W: Write> Extractor<W> {
                 }
                 let feature = v.power.as_ref().and_then(|p| {
                     if p.kind.is_line() {
-                        if pts.len() < 2 {
+                        if pts.len() < 2 || !p.include_in_history_lines() {
                             return None;
                         }
-                        let minzoom = p.line_minzoom()?;
                         Some(VisualFeature {
-                            layer: "power-line",
-                            minzoom,
                             power: p.clone(),
                             geom: Geom::LineString(pts),
                         })
                     } else if p.kind.is_area_point() {
                         let is_closed = v.refs.len() >= 4 && v.refs.first() == v.refs.last();
-                        if !is_closed || pts.len() < 3 {
+                        if !is_closed || pts.len() < 3 || !p.include_in_history_points() {
                             return None;
                         }
-                        let minzoom = p.point_minzoom()?;
                         // Exclude duplicate closing vertex when averaging centroid.
                         let ring = &pts[..pts.len().saturating_sub(1)];
                         let (lat, lon) = mean_point(ring)?;
                         Some(VisualFeature {
-                            layer: "power-point",
-                            minzoom,
                             power: p.clone(),
                             geom: Geom::Point(lat, lon),
                         })
@@ -363,7 +354,7 @@ impl<W: Write> Extractor<W> {
         if has_power {
             for iv in build_intervals(&candidates, self.opts.start_ts, self.opts.min_duration_secs)
             {
-                write_interval(&mut self.out, &iv, &mut self.stats.emitted)?;
+                self.out.write_interval(&iv, &mut self.stats.emitted)?;
             }
         }
 
@@ -425,10 +416,9 @@ impl<W: Write> Extractor<W> {
                         "site" => matches!(p.kind, PowerKind::Plant | PowerKind::Substation),
                         _ => false,
                     };
-                    if !supported {
+                    if !supported || !p.include_in_history_points() {
                         return None;
                     }
-                    let minzoom = p.point_minzoom()?;
                     let mut member_pts = Vec::new();
                     for (mtype, mid) in &v.members {
                         let pt = match mtype {
@@ -442,8 +432,6 @@ impl<W: Write> Extractor<W> {
                     }
                     let (lat, lon) = mean_point(&member_pts)?;
                     Some(VisualFeature {
-                        layer: "power-point",
-                        minzoom,
                         power: p.clone(),
                         geom: Geom::Point(lat, lon),
                     })
@@ -455,7 +443,7 @@ impl<W: Write> Extractor<W> {
         }
 
         for iv in build_intervals(&candidates, self.opts.start_ts, self.opts.min_duration_secs) {
-            write_interval(&mut self.out, &iv, &mut self.stats.emitted)?;
+            self.out.write_interval(&iv, &mut self.stats.emitted)?;
         }
 
         self.cur_rel_vers.clear();
@@ -564,31 +552,32 @@ impl<W: Write> Extractor<W> {
             lines_emitted = self.stats.emitted.lines,
             points_emitted = self.stats.emitted.points,
             elapsed_s = self.t0.elapsed().as_secs(),
-            "Completed GeoJSONSeq extraction"
+            "Completed PostGIS COPY TSV extraction"
         );
         Ok(self.stats)
     }
 }
 
-/// Extract temporally deduplicated GeoJSONSeq features from an `.osh.pbf` file into `output`
-/// (or stdout if `output` is `None` or `"-"`).
-pub fn run_extract(input: &Path, output: Option<&Path>, opts: ExtractOpts) -> Result<ExtractStats> {
+/// Extract temporally deduplicated interval rows from an `.osh.pbf` file into
+/// `<out_dir>/power_line_history.tsv` and `<out_dir>/power_point_history.tsv`.
+pub fn run_extract(input: &Path, out_dir: &Path, opts: ExtractOpts) -> Result<ExtractStats> {
     let reader =
         ElementReader::from_path(input).with_context(|| format!("opening {}", input.display()))?;
 
-    let writer: BufWriter<Box<dyn Write>> = match output {
-        Some(p) if p.as_os_str() != "-" => {
-            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating {}", parent.display()))?;
-            }
-            let f = File::create(p).with_context(|| format!("creating {}", p.display()))?;
-            BufWriter::with_capacity(1024 * 1024, Box::new(f))
-        }
-        _ => BufWriter::with_capacity(1024 * 1024, Box::new(io::stdout().lock())),
+    fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
+    let lines_path = out_dir.join(LINES_TSV_NAME);
+    let points_path = out_dir.join(POINTS_TSV_NAME);
+    let lines_file =
+        File::create(&lines_path).with_context(|| format!("creating {}", lines_path.display()))?;
+    let points_file = File::create(&points_path)
+        .with_context(|| format!("creating {}", points_path.display()))?;
+
+    let writers = CopyWriters {
+        lines: BufWriter::with_capacity(1024 * 1024, lines_file),
+        points: BufWriter::with_capacity(1024 * 1024, points_file),
     };
 
-    let mut extractor = Extractor::new(writer, opts);
+    let mut extractor = Extractor::new(writers, opts);
     let mut loop_err: Option<anyhow::Error> = None;
 
     reader.for_each(|element| {

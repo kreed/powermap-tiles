@@ -18,7 +18,7 @@ const QUANTIZE_E7: i32 = 10_000;
 /// does not split historical intervals.
 const SIG_DP_TOL_SQ: f64 = 15_000.0 * 15_000.0;
 /// Quantize emitted timestamps to UTC day boundaries so same-day edits share identical
-/// `(vf, vt)` values and coalesce cleanly in Tippecanoe.
+/// `(vf, vt)` values and merge cleanly via `ST_LineMerge` in `power_line_history_lowzoom`.
 const DAY_SECS: u32 = 86_400;
 
 fn sq_perp_dist(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f64 {
@@ -105,14 +105,13 @@ impl Geom {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VisualSig {
-    layer: &'static str,
-    minzoom: u8,
     kind: PowerKind,
     max_voltage: Option<i32>,
     is_dc: bool,
     construction: bool,
     disused: bool,
     fuel: Option<String>,
+    capacity: Option<i64>,
     geom_hash: u64,
 }
 
@@ -124,28 +123,26 @@ pub struct CandidateVer {
 
 #[derive(Debug, Clone)]
 pub struct VisualFeature {
-    pub layer: &'static str,
-    pub minzoom: u8,
     pub power: ParsedPower,
     pub geom: Geom,
 }
 
 impl VisualFeature {
     fn sig(&self) -> VisualSig {
+        let is_gen = matches!(self.power.kind, PowerKind::Plant | PowerKind::Generator);
         VisualSig {
-            layer: self.layer,
-            minzoom: self.minzoom,
             kind: self.power.kind,
             max_voltage: self.power.max_voltage,
             is_dc: self.power.is_dc,
             construction: self.power.construction,
             disused: self.power.disused,
-            // Fuel only affects visual icons on plants/generators
-            fuel: if matches!(self.power.kind, PowerKind::Plant | PowerKind::Generator) {
+            // Fuel & capacity only affect visual styling/zoom thresholds on plants/generators.
+            fuel: if is_gen {
                 self.power.fuel.clone()
             } else {
                 None
             },
+            capacity: if is_gen { self.power.capacity } else { None },
             geom_hash: self.geom.visual_hash(),
         }
     }
@@ -228,9 +225,8 @@ mod tests {
 
     fn line_feat(tags: &[(&str, &str)], pts: &[(i32, i32)]) -> VisualFeature {
         let power = parse_power_tags(tags.iter().copied()).unwrap();
+        assert!(power.include_in_history_lines());
         VisualFeature {
-            layer: "power-line",
-            minzoom: power.line_minzoom().unwrap(),
             power,
             geom: Geom::LineString(pts.to_vec()),
         }
@@ -280,12 +276,10 @@ mod tests {
         assert_eq!(intervals[0].vf, DEFAULT_START_TS);
         assert_eq!(intervals[0].vt, (1_460_000_000 / DAY_SECS) * DAY_SECS);
         assert_eq!(intervals[0].feature.power.max_voltage, None);
-        assert_eq!(intervals[0].feature.minzoom, 5);
 
         assert_eq!(intervals[1].vf, (1_460_000_000 / DAY_SECS) * DAY_SECS);
         assert_eq!(intervals[1].vt, (1_580_000_000 / DAY_SECS) * DAY_SECS);
         assert_eq!(intervals[1].feature.power.max_voltage, Some(345_000));
-        assert_eq!(intervals[1].feature.minzoom, 0);
     }
 
     #[test]

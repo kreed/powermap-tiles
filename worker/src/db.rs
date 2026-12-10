@@ -200,7 +200,12 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["01_indexes.sql", "02_lowzoom.sql", "03_tile_function.sql"]
+            vec![
+                "00_helpers.sql",
+                "01_indexes.sql",
+                "02_lowzoom.sql",
+                "03_tile_function.sql"
+            ]
         );
     }
 
