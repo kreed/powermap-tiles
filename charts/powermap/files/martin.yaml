@@ -6,7 +6,8 @@ listen_addresses: "0.0.0.0:3000"
 # Disable Martin's in-memory LRU tile cache (defaults to 256 MB with no TTL or
 # PostGIS invalidation, which serves stale tiles across minutely updates and
 # defeats CDN/browser hard refreshes). Edge caching is handled upstream by the CDN.
-cache_size_mb: 0
+cache:
+  size_mb: 0
 
 postgres:
   connection_string: ${DATABASE_URL}
