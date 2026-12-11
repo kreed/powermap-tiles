@@ -54,6 +54,7 @@ jobs:
       - uses: azure/setup-helm@v5
       - run: helm lint charts/powermap --set database.existingSecret=dummy-db
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db > /dev/null
+      - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set martin.styleUrl=https://ohmsm.org/power-overlay.json > /dev/null
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set history.enabled=true --set history.r2.existingSecret=dummy-r2 --set history.scratch.storageClass=standard > /dev/null
 
   integration-bench:
@@ -118,15 +119,11 @@ jobs:
           docker run -d --name martin --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power \
             -v "$PWD/charts/powermap/files/martin.yaml:/config/config.yaml:ro" \
-            -v "$PWD/charts/powermap/files/styles:/config/styles:ro" \
             ghcr.io/maplibre/martin:2.1.0-full --config /config/config.yaml
           for i in $(seq 1 20); do
             docker run --rm --network powermap-ci curlimages/curl:latest -fsS http://martin:3000/health && break
             sleep 2
           done
-          docker run --rm --network powermap-ci curlimages/curl:latest -fsS -o /dev/null \
-            -w "Raster tile status=%{http_code} size=%{size_download}B time=%{time_total}s\n" \
-            http://martin:3000/style/power/10/529/348@2x.png
           docker run --rm --network powermap-ci \
             -v "$PWD/bench:/bench:ro" \
             -e BASE_URL=http://martin:3000 \

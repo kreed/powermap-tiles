@@ -21,22 +21,3 @@ postgres:
       function: power_tile
       minzoom: 0
       maxzoom: 14
-
-# Server-side MapLibre raster tile rendering (/style/power/{z}/{x}/{y}[@2x].png)
-# for transparent TMS editor overlays (JOSM, iD, Rapid, Vespucci, QGIS).
-# Local /power/{z}/{x}/{y} tiles resolve in-process directly from PostGIS;
-# ambient_cache_size_mb caches remote glyphs/sprites across renders.
-styles:
-  paths:
-    - /config/styles
-  rendering:
-    enabled: true
-    workers: 2
-    tile_size: 256
-    pixel_ratios:
-      - 1
-      - 2
-    renderers_per_worker: 2
-    static_renderers_per_worker: 1
-    ambient_cache_size_mb: 16
-    png_palette: true

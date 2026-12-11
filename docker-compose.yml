@@ -51,7 +51,6 @@ services:
     command: ["--config", "/config/config.yaml"]
     volumes:
       - ./charts/powermap/files/martin.yaml:/config/config.yaml:ro
-      - ./charts/powermap/files/styles:/config/styles:ro
     ports:
       - "3000:3000"
 

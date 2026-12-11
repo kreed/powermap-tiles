@@ -12,6 +12,16 @@ martin:
     repository: ghcr.io/maplibre/martin
     tag: "2.1.0-full"
     pullPolicy: IfNotPresent
+  # Optional URL to a MapLibre Style JSON (e.g. https://ohmsm.org/power-overlay.json).
+  # When set, an initContainer fetches it into /styles/power.json (rewriting /tiles/power/
+  # to local /power/ for in-process PostGIS resolution) and enables server-side raster
+  # tile rendering at /style/power/{z}/{x}/{y}[@2x].png.
+  styleUrl: ""
+  styleFetcher:
+    image:
+      repository: curlimages/curl
+      tag: "8.24.0"
+      pullPolicy: IfNotPresent
   replicas: 1
   service:
     port: 3000
