@@ -7,3 +7,22 @@ metadata:
 data:
   config.yaml: |
     {{- .Files.Get "files/martin.yaml" | nindent 4 }}
+    {{- if .Values.martin.styleUrl }}
+
+    # Server-side MapLibre raster tile rendering (/style/power/{z}/{x}/{y}[@2x].png)
+    # for transparent TMS editor overlays (JOSM, iD, Rapid, Vespucci, QGIS).
+    styles:
+      paths:
+        - /styles
+      rendering:
+        enabled: true
+        workers: 2
+        tile_size: 256
+        pixel_ratios:
+          - 1
+          - 2
+        renderers_per_worker: 2
+        static_renderers_per_worker: 1
+        ambient_cache_size_mb: 16
+        png_palette: true
+    {{- end }}

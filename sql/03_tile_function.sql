@@ -175,9 +175,7 @@ BEGIN
     FROM (
         SELECT
             p.osm_type, p.osm_id, p.kind, p.substation, p.construction, p.disused,
-            p.max_voltage,
-            power_substation_voltage(p.kind, p.max_voltage, p.is_dc) AS substation_voltage,
-            p.voltage_pretty, p.frequency, p.is_dc,
+            p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
             p.fuel, p.capacity, p.capacity_pretty,
             p.name, p.ref, p.refs::text AS refs,
             p.operator, p.operator_wikidata, p.wikidata, p.wikipedia, p.website,
@@ -196,10 +194,9 @@ $$;
 
 -- ---------------------------------------------------------------------------
 -- Layers 3 & 4: power-polygon (fills) and power-polygon-outline (boundaries)
--- Substation/plant fills use buffer=2 (preserving MapLibre anti-aliasing while
--- shrinking unclipped JOSM overlap 16x); their outlines are emitted as open
--- linestrings via ST_Boundary so clipping never creates tile-edge cut lines.
--- Solar generator polygons keep buffer=32 for fill-outline-color.
+-- Substation/plant outlines are emitted as open linestrings via ST_Boundary so
+-- tile-edge clipping never creates synthetic cut lines. Solar generator polygons
+-- keep buffer=32 for fill-outline-color.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION power_tile_polygons(
     z integer,
@@ -238,9 +235,8 @@ BEGIN
                 SELECT
                     (poly).osm_type, (poly).osm_id, (poly).kind, (poly).substation,
                     (poly).fuel, (poly).construction, (poly).disused,
-                    (p).max_voltage,
-                    power_substation_voltage((poly).kind, (p).max_voltage, (p).is_dc) AS substation_voltage,
-                    (p).voltage_pretty, (p).frequency, COALESCE((p).is_dc, false) AS is_dc,
+                    (p).max_voltage, (p).voltage_pretty, (p).frequency,
+                    COALESCE((p).is_dc, false) AS is_dc,
                     (p).capacity, (p).capacity_pretty,
                     (p).name, (p).ref, (p).refs::text AS refs,
                     (p).operator, (p).operator_wikidata, (p).wikidata, (p).wikipedia, (p).website,
@@ -263,7 +259,6 @@ BEGIN
                     (poly).kind AS outline_kind,
                     (p).max_voltage AS outline_max_voltage,
                     COALESCE((p).is_dc, false) AS outline_is_dc,
-                    power_substation_voltage((poly).kind, (p).max_voltage, (p).is_dc) AS outline_voltage,
                     ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
                 FROM polys
                 WHERE (poly).kind IN ('substation', 'plant')

@@ -20,6 +20,25 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/configmap-martin.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- if .Values.martin.styleUrl }}
+      initContainers:
+        - name: fetch-style
+          image: "{{ .Values.martin.styleFetcher.image.repository }}:{{ .Values.martin.styleFetcher.image.tag }}"
+          imagePullPolicy: {{ .Values.martin.styleFetcher.image.pullPolicy }}
+          command:
+            - sh
+            - -ec
+            - |
+              curl -fsSL "$STYLE_URL" \
+                | sed -E 's|https?://[^"]*/tiles/power/\{z\}/\{x\}/\{y\}|/power/{z}/{x}/{y}|g' \
+                > /styles/power.json
+          env:
+            - name: STYLE_URL
+              value: {{ .Values.martin.styleUrl | quote }}
+          volumeMounts:
+            - name: styles
+              mountPath: /styles
+      {{- end }}
       containers:
         - name: martin
           image: "{{ .Values.martin.image.repository }}:{{ .Values.martin.image.tag }}"
@@ -50,9 +69,18 @@ spec:
             - name: config
               mountPath: /config
               readOnly: true
+            {{- if .Values.martin.styleUrl }}
+            - name: styles
+              mountPath: /styles
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.martin.resources | nindent 12 }}
       volumes:
         - name: config
           configMap:
             name: {{ include "powermap.fullname" . }}-martin-config
+        {{- if .Values.martin.styleUrl }}
+        - name: styles
+          emptyDir: {}
+        {{- end }}

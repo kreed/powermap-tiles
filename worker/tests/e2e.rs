@@ -275,10 +275,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let polys_z11 = layer_features(&mvt_z11, "power-polygon");
     assert!(has_str(&polys_z11, "name", "Horizon Solar Fixture"));
     assert!(has_str(&polys_z11, "name", "Test 230kV Substation"));
-    assert!(has_int(&polys_z11, "substation_voltage", 230_000));
+    assert!(has_int(&polys_z11, "max_voltage", 230_000));
     let outlines_z11 = layer_features(&mvt_z11, "power-polygon-outline");
     assert!(has_str(&outlines_z11, "outline_kind", "substation"));
-    assert!(has_int(&outlines_z11, "outline_voltage", 230_000));
     assert!(has_int(&outlines_z11, "outline_max_voltage", 230_000));
     assert!(has_str(&outlines_z11, "outline_kind", "plant"));
 

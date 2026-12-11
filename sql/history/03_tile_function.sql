@@ -145,7 +145,6 @@ BEGIN
             p.construction,
             p.disused,
             p.max_voltage,
-            power_substation_voltage(p.kind, p.max_voltage, p.is_dc) AS substation_voltage,
             p.is_dc,
             p.fuel,
             p.capacity,
