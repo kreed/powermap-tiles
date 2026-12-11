@@ -82,10 +82,17 @@ jobs:
           docker run -d --name pg --network powermap-ci -p 127.0.0.1:5432:5432 \
             -e POSTGRES_USER=power -e POSTGRES_PASSWORD=power -e POSTGRES_DB=power \
             postgis/postgis:18-3.6
+          # Check TCP (127.0.0.1) rather than the default Unix socket: the official
+          # Postgres entrypoint runs a temporary socket-only server during initdb
+          # and restarts before listening on TCP, which otherwise races `createdb`.
           for i in $(seq 1 30); do
-            docker exec pg pg_isready -U power -d power && break
+            if docker exec pg pg_isready -h 127.0.0.1 -U power -d power; then
+              exit 0
+            fi
             sleep 2
           done
+          echo "PostGIS did not become ready in time" >&2
+          exit 1
       - name: Run synthetic fixture E2E test suite
         run: |
           docker exec pg createdb -U power power_e2e
