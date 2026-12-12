@@ -54,9 +54,22 @@ spec:
                 {{- toYaml .Values.history.resources | nindent 16 }}
           volumes:
             - name: scratch
-              {{- if or .Values.history.scratch.existingClaim .Values.history.scratch.storageClass }}
+              {{- if .Values.history.scratch.existingClaim }}
               persistentVolumeClaim:
-                claimName: {{ .Values.history.scratch.existingClaim | default (printf "%s-history-scratch" (include "powermap.fullname" .)) }}
+                claimName: {{ .Values.history.scratch.existingClaim }}
+              {{- else if .Values.history.scratch.storageClass }}
+              ephemeral:
+                volumeClaimTemplate:
+                  metadata:
+                    labels:
+                      {{- include "powermap.labels" . | nindent 22 }}
+                      app.kubernetes.io/component: history
+                  spec:
+                    accessModes: ["ReadWriteOnce"]
+                    storageClassName: {{ .Values.history.scratch.storageClass }}
+                    resources:
+                      requests:
+                        storage: {{ .Values.history.scratch.size }}
               {{- else }}
               emptyDir:
                 sizeLimit: {{ .Values.history.scratch.sizeLimit }}
