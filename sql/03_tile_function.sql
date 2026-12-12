@@ -153,10 +153,18 @@ BEGIN
           )
           AND NOT (p.kind = 'plant' AND p.disused)
         UNION ALL
-        -- z10-z14: matches power_point_geom_idx
+        -- z10-z12: matches power_point_z10_idx (skips tower/pole equipment nodes)
         SELECT p.*
         FROM power_point p
-        WHERE z >= 10
+        WHERE z BETWEEN 10 AND 12
+          AND p.geom && bounds
+          AND p.kind IN ('substation', 'plant', 'generator')
+          AND power_point_visible_z10(z, p.kind, p.substation, p.fuel, p.capacity)
+        UNION ALL
+        -- z13-z14: matches power_point_geom_idx (adds towers, converters, poles, substation equipment)
+        SELECT p.*
+        FROM power_point p
+        WHERE z >= 13
           AND p.geom && bounds
           AND power_point_visible_z10(z, p.kind, p.substation, p.fuel, p.capacity)
     )

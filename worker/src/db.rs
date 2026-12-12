@@ -220,5 +220,12 @@ mod tests {
         assert!(versions.contains(&1));
         assert!(versions.contains(&2));
         assert!(versions.contains(&3));
+        assert!(versions.contains(&4));
+        let m5 = MIGRATOR
+            .migrations
+            .iter()
+            .find(|m| m.version == 5)
+            .expect("migration 5 should be embedded");
+        assert!(m5.no_tx, "migration 5 uses CONCURRENTLY and must set no_tx");
     }
 }
