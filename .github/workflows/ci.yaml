@@ -111,6 +111,9 @@ jobs:
             powermap-worker:ci apply-sql
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci compute-grids
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             powermap-worker:ci refresh-lowzoom
           E2E_DATABASE_URL=postgres://power:power@127.0.0.1:5432/power_e2e \
             cargo test -p powermap-worker --features e2e --test e2e -- --nocapture

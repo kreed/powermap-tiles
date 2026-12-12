@@ -255,6 +255,7 @@ BEGIN
                     COALESCE((p).is_dc, false) AS outline_is_dc,
                     (poly).disused AS outline_disused,
                     (poly).construction AS outline_construction,
+                    grid_id,
                     ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
                 FROM polys
                 WHERE (poly).kind IN ('substation', 'plant')

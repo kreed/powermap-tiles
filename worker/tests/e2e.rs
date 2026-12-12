@@ -300,3 +300,46 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let pts_z14 = layer_features(&mvt_z14, "power-point");
     assert!(has_str(&pts_z14, "kind", "pole"));
 }
+
+#[tokio::test]
+async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
+    let pool = connect().await;
+
+    let grid_400: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2001",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("query power_grid_membership for way 2001");
+    let grid_400 = grid_400.expect("400kV AC way 2001 should have a grid_id");
+
+    let grid_dc: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("query power_grid_membership for HVDC way 2003");
+    assert!(grid_dc.is_none(), "HVDC way 2003 must not have a grid_id");
+
+    let stats_count: i64 = sqlx::query_scalar("SELECT count(*) FROM power_grid_stats")
+        .fetch_one(&pool)
+        .await
+        .expect("count power_grid_stats");
+    assert!(stats_count >= 1, "expected >= 1 row in power_grid_stats");
+
+    // Verify grid_id flows through lowzoom (z0) and raw (z8) MVT tiles
+    let mvt_z0 = fetch_tile(&pool, 0, 0, 0).await;
+    let lines_z0 = layer_features(&mvt_z0, "power-line");
+    assert!(
+        has_str(&lines_z0, "grid_id", &grid_400),
+        "z0 lowzoom MVT missing grid_id {grid_400}"
+    );
+
+    let (x8, y8) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 8);
+    let mvt_z8 = fetch_tile(&pool, 8, x8, y8).await;
+    let lines_z8 = layer_features(&mvt_z8, "power-line");
+    assert!(
+        has_str(&lines_z8, "grid_id", &grid_400),
+        "z8 raw MVT missing grid_id {grid_400}"
+    );
+}
