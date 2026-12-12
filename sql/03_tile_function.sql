@@ -29,7 +29,8 @@ DECLARE
     buf          integer;
 BEGIN
     IF z <= 7 THEN
-        simplify_tol := CASE WHEN z <= 4 THEN 2.0 * mvt_unit ELSE 1.5 * mvt_unit END;
+        simplify_tol := power_line_simplify_tol(z, mvt_unit);
+        buf          := power_line_buffer(z);
 
         WITH filtered AS (
             -- z0-z4: matches power_line_lowzoom_z0_idx
@@ -52,7 +53,7 @@ BEGIN
         FROM (
             SELECT
                 kind, max_voltage, is_dc, construction, grid_id,
-                ST_AsMVTGeom(ST_Simplify(geom, simplify_tol), bounds, 4096, 16, true) AS geom
+                ST_AsMVTGeom(ST_Simplify(geom, simplify_tol), bounds, 4096, buf, true) AS geom
             FROM filtered
             ORDER BY max_voltage NULLS FIRST
         ) q
@@ -62,8 +63,8 @@ BEGIN
     END IF;
 
     -- Single-MVT-unit simplification for z8-z10; full precision for z11+
-    simplify_tol := CASE WHEN z <= 10 THEN mvt_unit ELSE 0.0 END;
-    buf          := CASE WHEN z <= 11 THEN 32 ELSE 64 END;
+    simplify_tol := power_line_simplify_tol(z, mvt_unit);
+    buf          := power_line_buffer(z);
 
     WITH filtered AS (
         -- z8-z11: matches power_line_40kv_idx
@@ -139,6 +140,7 @@ BEGIN
               (p.kind = 'substation' AND (p.max_voltage >= 200000 OR p.is_dc))
               OR (p.kind = 'plant' AND p.capacity > 300000000)
           )
+          AND NOT (p.kind = 'plant' AND p.disused)
         UNION ALL
         -- z8-z9: matches power_point_z8_idx
         SELECT p.*
@@ -149,27 +151,14 @@ BEGIN
               (p.kind = 'substation' AND (p.max_voltage >= 40000 OR p.is_dc))
               OR (p.kind = 'plant' AND p.capacity > 30000000)
           )
+          AND NOT (p.kind = 'plant' AND p.disused)
         UNION ALL
         -- z10-z14: matches power_point_geom_idx
         SELECT p.*
         FROM power_point p
         WHERE z >= 10
           AND p.geom && bounds
-          AND (
-              (p.kind = 'substation' AND (z >= 12 OR COALESCE(p.substation, '') <> 'minor_distribution'))
-              OR (p.kind = 'plant' AND (
-                  z >= 12
-                  OR (z = 11 AND p.capacity IS NOT NULL)
-                  OR (z = 10 AND p.capacity > 30000000)
-              ))
-              OR (p.kind = 'generator' AND (
-                  z >= 14
-                  OR COALESCE(p.capacity, power_default_generator_capacity(p.fuel))
-                      >= CASE WHEN z < 12 THEN 1000000 ELSE 100000 END
-              ))
-              OR (z >= 13 AND p.kind IN ('tower', 'converter'))
-              OR (z >= 14 AND p.kind IN ('pole', 'portal', 'switch', 'transformer', 'compensator'))
-          )
+          AND power_point_visible_z10(z, p.kind, p.substation, p.fuel, p.capacity)
     )
     SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
     FROM (
@@ -223,10 +212,7 @@ BEGIN
         LEFT JOIN power_grid_membership g
             ON g.osm_type = poly.osm_type AND g.osm_id = poly.osm_id
         WHERE poly.geom && bounds
-          AND (
-              poly.kind IN ('substation', 'plant')
-              OR (z >= 13 AND poly.kind = 'generator')
-          )
+          AND power_polygon_visible(z, poly.kind)
     )
     SELECT
         (
@@ -245,7 +231,7 @@ BEGIN
                         (poly).geom,
                         bounds,
                         4096,
-                        CASE WHEN (poly).kind = 'generator' THEN 32 ELSE 2 END,
+                        power_polygon_buffer((poly).kind),
                         true
                     ) AS geom
                 FROM polys
@@ -259,6 +245,8 @@ BEGIN
                     (poly).kind AS outline_kind,
                     (p).max_voltage AS outline_max_voltage,
                     COALESCE((p).is_dc, false) AS outline_is_dc,
+                    (poly).disused AS outline_disused,
+                    (poly).construction AS outline_construction,
                     ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
                 FROM polys
                 WHERE (poly).kind IN ('substation', 'plant')
@@ -290,7 +278,7 @@ BEGIN
     END IF;
 
     bounds   := ST_TileEnvelope(z, x, y);
-    mvt_unit := 40075016.68557849 / (4096.0 * (1 << z));
+    mvt_unit := power_mvt_unit(z);
 
     RETURN COALESCE(power_tile_lines(z, bounds, mvt_unit), ''::bytea)
         || COALESCE(power_tile_points(z, bounds), ''::bytea)

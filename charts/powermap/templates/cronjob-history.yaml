@@ -47,39 +47,6 @@ spec:
                   value: /scratch
                 - name: SQL_DIR
                   value: /app/sql
-                - name: MAX_ZOOM
-                  value: {{ .Values.history.maxZoom | quote }}
-                - name: CONCURRENCY
-                  value: {{ .Values.history.concurrency | quote }}
-                {{- if .Values.history.r2.existingSecret }}
-                - name: R2_ENDPOINT
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ .Values.history.r2.existingSecret }}
-                      key: {{ .Values.history.r2.endpointKey }}
-                {{- if .Values.history.r2.bucket }}
-                - name: R2_BUCKET
-                  value: {{ .Values.history.r2.bucket | quote }}
-                {{- else }}
-                - name: R2_BUCKET
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ .Values.history.r2.existingSecret }}
-                      key: {{ .Values.history.r2.bucketKey }}
-                {{- end }}
-                - name: R2_KEY
-                  value: {{ .Values.history.r2.objectKey | quote }}
-                - name: R2_ACCESS_KEY_ID
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ .Values.history.r2.existingSecret }}
-                      key: {{ .Values.history.r2.accessKeyIdKey }}
-                - name: R2_SECRET_ACCESS_KEY
-                  valueFrom:
-                    secretKeyRef:
-                      name: {{ .Values.history.r2.existingSecret }}
-                      key: {{ .Values.history.r2.secretAccessKeyKey }}
-                {{- end }}
               volumeMounts:
                 - name: scratch
                   mountPath: /scratch

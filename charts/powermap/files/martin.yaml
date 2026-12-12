@@ -21,3 +21,8 @@ postgres:
       function: power_tile
       minzoom: 0
       maxzoom: 14
+    history:
+      schema: public
+      function: power_history_tile
+      minzoom: 0
+      maxzoom: 14

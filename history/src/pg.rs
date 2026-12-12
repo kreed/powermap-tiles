@@ -1,4 +1,4 @@
-//! PostGIS loader for historical interval TSV streams and unified tile SQL.
+//! PostGIS loader for historical interval TSV streams with atomic staging-table swap.
 
 use std::fs;
 use std::path::Path;
@@ -10,7 +10,7 @@ use sqlx::postgres::{PgPoolCopyExt, PgPoolOptions};
 use tokio::io::AsyncReadExt;
 use tracing::info;
 
-use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME};
+use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 
@@ -83,10 +83,12 @@ async fn copy_tsv(pool: &PgPool, copy_stmt: &str, tsv_path: &Path) -> Result<u64
 pub struct LoadStats {
     pub lines_loaded: u64,
     pub points_loaded: u64,
+    pub polygons_loaded: u64,
 }
 
-/// Apply shared helpers + history schema, stream `COPY` for lines & points, build
-/// spatial indexes and `power_line_history_lowzoom`, and install `power_history_tile`.
+/// Load extracted TSV streams into `*_next` staging tables, normalize geometries, build
+/// spatial indexes and `power_line_history_lowzoom_next`, convert to LOGGED tables,
+/// atomically swap into live `power_*_history` names, and ensure `power_history_tile` is installed.
 pub async fn load_into_postgis(
     database_url: &str,
     sql_dir: &Path,
@@ -100,32 +102,33 @@ pub async fn load_into_postgis(
 
     let lines_loaded = copy_tsv(
         &pool,
-        "COPY power_line_history (kind, construction, disused, max_voltage, is_dc, vf, vt, geom) FROM STDIN",
+        "COPY power_line_history_next (osm_id, kind, line_subtype, location, construction, disused, voltages, max_voltage, voltage_pretty, frequency, is_dc, cables, circuits, name, ref, refs, operator, operator_wikidata, wikidata, wikipedia, website, vf, vt, geom) FROM STDIN",
         &tsv_dir.join(LINES_TSV_NAME),
     )
     .await?;
 
     let points_loaded = copy_tsv(
         &pool,
-        "COPY power_point_history (kind, substation, construction, disused, max_voltage, is_dc, fuel, capacity, vf, vt, geom) FROM STDIN",
+        "COPY power_point_history_next (osm_type, osm_id, kind, substation, construction, disused, max_voltage, voltage_pretty, frequency, is_dc, fuel, capacity, capacity_pretty, name, ref, refs, operator, operator_wikidata, wikidata, wikipedia, website, vf, vt, geom) FROM STDIN",
         &tsv_dir.join(POINTS_TSV_NAME),
     )
     .await?;
 
+    let polygons_loaded = copy_tsv(
+        &pool,
+        "COPY power_polygon_history_next (osm_type, osm_id, kind, substation, fuel, construction, disused, vf, vt, geom) FROM STDIN",
+        &tsv_dir.join(POLYGONS_TSV_NAME),
+    )
+    .await?;
+
     exec_sql_file(&pool, &history_sql_dir.join("02_postload.sql")).await?;
-    exec_sql_file(&pool, &history_sql_dir.join("03_tile_function.sql")).await?;
+    exec_sql_file(&pool, &history_sql_dir.join("03_swap.sql")).await?;
+    exec_sql_file(&pool, &sql_dir.join("04_history_tile_function.sql")).await?;
 
     pool.close().await;
     Ok(LoadStats {
         lines_loaded,
         points_loaded,
+        polygons_loaded,
     })
-}
-
-/// Drop ephemeral historical tables and low-zoom materialized view after export completes.
-pub async fn cleanup_history_tables(database_url: &str, sql_dir: &Path) -> Result<()> {
-    let pool = connect(database_url).await?;
-    exec_sql_file(&pool, &sql_dir.join("history").join("04_cleanup.sql")).await?;
-    pool.close().await;
-    Ok(())
 }

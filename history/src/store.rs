@@ -1,8 +1,10 @@
-//! Compact CSR coordinate-history store for resolving way and relation geometries at any timestamp.
+//! Compact CSR coordinate-history stores for resolving way and relation geometries at any timestamp.
 //!
 //! Each coordinate version takes 12 bytes (`u32` Unix seconds + `i32` lat_e7 + `i32` lon_e7).
 //! Entries must be inserted in ascending `id` order (as guaranteed by `.osh.pbf` files); within
 //! an `id`, versions are sorted by timestamp on lookup/insert.
+
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -98,6 +100,51 @@ impl CoordHistoryStore {
             }
             out.push(cv.ts);
         }
+    }
+}
+
+type WayRingVer = (u32, Vec<(i32, i32)>);
+
+/// Versioned polyline history for ways referenced by `type=multipolygon` power relations.
+/// Only populated for the small subset of ways that belong to a power multipolygon.
+#[derive(Default)]
+pub struct WayRingHistoryStore {
+    by_id: HashMap<i64, Vec<WayRingVer>>,
+}
+
+impl WayRingHistoryStore {
+    pub fn insert_group(&mut self, id: i64, mut vers: Vec<WayRingVer>) {
+        if vers.is_empty() {
+            return;
+        }
+        vers.sort_unstable_by_key(|(ts, _)| *ts);
+        let mut deduped: Vec<(u32, Vec<(i32, i32)>)> = Vec::with_capacity(vers.len());
+        for (ts, pts) in vers {
+            if pts.len() < 2 {
+                continue;
+            }
+            if deduped.last().is_some_and(|(_, prev)| prev == &pts) {
+                continue;
+            }
+            deduped.push((ts, pts));
+        }
+        if !deduped.is_empty() {
+            self.by_id.insert(id, deduped);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub fn get_at(&self, id: i64, ts: u32) -> Option<&[(i32, i32)]> {
+        let slice = self.by_id.get(&id)?;
+        if slice.is_empty() {
+            return None;
+        }
+        let pos = slice.partition_point(|(vts, _)| *vts <= ts);
+        let chosen = if pos > 0 { &slice[pos - 1] } else { &slice[0] };
+        Some(&chosen.1)
     }
 }
 

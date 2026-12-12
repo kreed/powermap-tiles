@@ -2,16 +2,12 @@
 name = "powermap-history"
 version.workspace = true
 edition.workspace = true
-description = "OSM full-history (.osh.pbf) to PostGIS + Martin PMTiles + R2 ETL for powermap time-lapse"
+description = "OSM full-history (.osh.pbf) to PostGIS ETL for on-demand Martin time-lapse tiles"
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-flate2 = "1"
-futures = "0.3"
-object_store = { version = "0.12", default-features = false, features = ["aws"] }
 osmpbf = "0.3"
-pmtiles = { version = "0.28", default-features = false, features = ["write"] }
 sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true

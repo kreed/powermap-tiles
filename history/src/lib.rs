@@ -1,11 +1,9 @@
 mod dedup;
-mod export;
 mod extract;
 mod pg;
 mod pg_copy;
 mod pipeline;
 mod power;
-mod r2;
 mod store;
 
 use std::path::PathBuf;
@@ -14,11 +12,9 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
 use crate::dedup::DEFAULT_START_TS;
-use crate::export::{ExportOpts, run_export};
 use crate::extract::{ExtractOpts, run_extract};
-use crate::pg::{cleanup_history_tables, load_into_postgis};
+use crate::pg::load_into_postgis;
 use crate::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL, run_build};
-use crate::r2::{R2UploadArgs, upload_pmtiles};
 
 #[derive(Parser, Debug)]
 #[command(name = "powermap-history", version, about)]
@@ -55,7 +51,7 @@ impl From<CommonExtractArgs> for ExtractOpts {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// End-to-end pipeline: download/osmium -> TSV extraction -> PostGIS COPY & SQL -> PMTiles -> optional R2 upload
+    /// End-to-end pipeline: download/osmium -> TSV extraction -> PostGIS staging load & atomic swap
     Build {
         /// Local OSM full-history file (.osh.pbf). Omit to download --input-url automatically.
         #[arg(short, long, env = "HISTORY_PBF_PATH")]
@@ -65,19 +61,15 @@ pub enum Command {
         #[arg(long, env = "HISTORY_PBF_URL", default_value = DEFAULT_HISTORY_PBF_URL)]
         input_url: String,
 
-        /// Output PMTiles archive path (default: <work-dir>/power-history.pmtiles)
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-
-        /// Working directory for downloads, filtered .osh.pbf, COPY TSVs, and .mbtiles files
+        /// Working directory for downloads, filtered .osh.pbf, and COPY TSVs
         #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap-history")]
         work_dir: PathBuf,
 
-        /// Path to SQL directory containing `00_helpers.sql` and `history/*.sql`
+        /// Path to SQL directory containing `00_helpers.sql`, `04_history_tile_function.sql`, and `history/*.sql`
         #[arg(long, env = "SQL_DIR", default_value = "/app/sql")]
         sql_dir: PathBuf,
 
-        /// PostgreSQL/PostGIS connection URL for ephemeral UNLOGGED tables & Martin export
+        /// PostgreSQL/PostGIS connection URL
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
 
@@ -85,23 +77,8 @@ pub enum Command {
         #[arg(long)]
         filter: bool,
 
-        /// Keep ephemeral `power_*_history*` tables in Postgres after export (default: drop)
-        #[arg(long, default_value_t = false)]
-        keep_tables: bool,
-
-        /// Maximum tile zoom exported by `martin cp`
-        #[arg(long, env = "MAX_ZOOM", default_value_t = 10)]
-        max_zoom: u8,
-
-        /// Concurrent connections used by `martin cp`
-        #[arg(long, env = "CONCURRENCY", default_value_t = 16)]
-        concurrency: u16,
-
         #[command(flatten)]
         extract: CommonExtractArgs,
-
-        #[command(flatten)]
-        r2: R2UploadArgs,
     },
 
     /// Extract temporally deduplicated intervals from an `.osh.pbf` into PostGIS COPY TSV files
@@ -110,7 +87,7 @@ pub enum Command {
         #[arg(short, long)]
         input: PathBuf,
 
-        /// Directory to write `power_line_history.tsv` and `power_point_history.tsv`
+        /// Directory to write `power_*_history.tsv`
         #[arg(short, long, default_value = "/tmp/powermap-history")]
         out_dir: PathBuf,
 
@@ -118,63 +95,19 @@ pub enum Command {
         extract: CommonExtractArgs,
     },
 
-    /// Load extracted TSV files into PostGIS, build indexes & low-zoom MV, and install `power_history_tile`
+    /// Load extracted TSV files into PostGIS staging tables, build indexes & low-zoom MV, and swap atomically
     Load {
-        /// Directory containing `power_line_history.tsv` and `power_point_history.tsv`
+        /// Directory containing `power_*_history.tsv`
         #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap-history")]
         in_dir: PathBuf,
 
-        /// Path to SQL directory containing `00_helpers.sql` and `history/*.sql`
+        /// Path to SQL directory containing `00_helpers.sql`, `04_history_tile_function.sql`, and `history/*.sql`
         #[arg(long, env = "SQL_DIR", default_value = "/app/sql")]
         sql_dir: PathBuf,
 
         /// PostgreSQL/PostGIS connection URL
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
-    },
-
-    /// Export tiles directly from PostGIS `power_history_tile` into a clustered PMTiles archive
-    Export {
-        /// PostgreSQL/PostGIS connection URL
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-
-        /// Output PMTiles archive path
-        #[arg(
-            short,
-            long,
-            default_value = "/tmp/powermap-history/power-history.pmtiles"
-        )]
-        output: PathBuf,
-
-        /// Maximum tile zoom to export
-        #[arg(long, env = "MAX_ZOOM", default_value_t = 10)]
-        max_zoom: u8,
-
-        /// Concurrent PostGIS tile queries
-        #[arg(long, env = "CONCURRENCY", default_value_t = 16)]
-        concurrency: u16,
-    },
-
-    /// Drop ephemeral `power_*_history*` tables and low-zoom MV from PostGIS
-    Cleanup {
-        /// Path to SQL directory containing `history/04_cleanup.sql`
-        #[arg(long, env = "SQL_DIR", default_value = "/app/sql")]
-        sql_dir: PathBuf,
-
-        /// PostgreSQL/PostGIS connection URL
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-    },
-
-    /// Upload an existing PMTiles archive to Cloudflare R2 (S3-compatible multipart upload)
-    Upload {
-        /// Local PMTiles file path to upload
-        #[arg(short, long)]
-        file: PathBuf,
-
-        #[command(flatten)]
-        r2: R2UploadArgs,
     },
 }
 
@@ -183,33 +116,20 @@ pub async fn run(cli: CliArgs) -> Result<()> {
         Command::Build {
             input,
             input_url,
-            output,
             work_dir,
             sql_dir,
             database_url,
             filter,
-            keep_tables,
-            max_zoom,
-            concurrency,
             extract,
-            r2,
         } => {
-            // Validate R2 config up front so misconfiguration fails immediately, not after downloading 155 GB.
-            let r2 = r2.resolve_optional()?;
-            let output = output.unwrap_or_else(|| work_dir.join("power-history.pmtiles"));
             run_build(&BuildOpts {
                 input,
                 input_url,
-                output,
                 work_dir,
                 sql_dir,
                 database_url,
                 filter,
-                keep_tables,
-                max_zoom,
-                concurrency,
                 extract: extract.into(),
-                r2,
             })
             .await
         }
@@ -228,29 +148,6 @@ pub async fn run(cli: CliArgs) -> Result<()> {
         } => {
             load_into_postgis(&database_url, &sql_dir, &in_dir).await?;
             Ok(())
-        }
-        Command::Export {
-            database_url,
-            output,
-            max_zoom,
-            concurrency,
-        } => {
-            run_export(&ExportOpts {
-                database_url,
-                output,
-                max_zoom,
-                concurrency,
-            })
-            .await?;
-            Ok(())
-        }
-        Command::Cleanup {
-            sql_dir,
-            database_url,
-        } => cleanup_history_tables(&database_url, &sql_dir).await,
-        Command::Upload { file, r2 } => {
-            let cfg = r2.resolve_required()?;
-            upload_pmtiles(&file, &cfg).await
         }
     }
 }

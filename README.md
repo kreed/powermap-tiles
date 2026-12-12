@@ -10,7 +10,9 @@ Vector tile backend and deployable appliance for worldwide OpenStreetMap electri
   - `01_indexes.sql`: Partial GiST indexes and `power_grid_membership` sidecar table.
   - `02_lowzoom.sql`: Lock-free `power_line_lowzoom` materialized view (`z0–z5`).
   - `03_tile_function.sql`: Martin `power_tile(z, x, y)` MVT function (`z0–z14`, overzoomed by clients to `z20+`).
+  - `04_history_tile_function.sql`: Martin `power_history_tile(z, x, y)` MVT function (`z0–z14`) serving temporal full-history tiles on demand with live schema parity.
 - **`worker/`**: Single Rust daemon (`powermap-worker`) + `osm2pgsql` v2 container handling initial PBF bootstrap, `sqlx` migrations, 60-second `osm2pgsql-replication` updates, 15-minute `REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom`, and Prometheus `/metrics` + `/healthz`/`/readyz`.
+- **`history/`**: Rust ETL (`powermap-history`) extracting OSM full-history (`.osh.pbf`) power infrastructure into PostGIS staging tables and atomically swapping them into production (`sql/history/`).
 - **`charts/powermap/`**: Cloud-agnostic OCI Helm chart (`martin` + `powermap-worker` + flatnodes PVC + optional `Ingress`), with `files/martin.yaml` shared by both Helm and `docker-compose.yml`.
 - **`bench/`**: Stratified `k6` tile-generation load test (`tiles.json` for planet, `tiles-luxembourg.json` for CI/local) and `EXPLAIN (ANALYZE, BUFFERS)` helper.
 

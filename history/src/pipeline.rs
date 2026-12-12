@@ -6,40 +6,36 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
-use crate::export::{ExportOpts, run_export};
 use crate::extract::{ExtractOpts, run_extract};
-use crate::pg::{cleanup_history_tables, load_into_postgis};
-use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME};
-use crate::r2::{R2Config, upload_pmtiles};
+use crate::pg::load_into_postgis;
+use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
 
 pub const DEFAULT_HISTORY_PBF_URL: &str =
     "https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf";
 
-/// Canonical `osmium tags-filter` expressions matching the power infrastructure
-/// history layers (keeps deletion tombstones and tag-removal versions intact).
+/// Full-parity `osmium tags-filter` expressions matching `flex/power.lua`
+/// (keeps deletion tombstones and tag-removal versions intact).
 pub const OSMIUM_TAG_FILTERS: &[&str] = &[
-    "w/power=line,cable,construction,disused",
-    "w/construction:power=line,cable",
-    "w/disused:power=line,cable",
+    "w/power=line,minor_line,cable,minor_cable,construction,disused",
+    "w/construction:power=line,minor_line,cable,minor_cable",
+    "w/disused:power=line,minor_line,cable,minor_cable",
     "nwr/power=substation,sub_station,station,plant,generator,construction,disused",
     "nwr/construction:power=substation,sub_station,station,plant,generator",
     "nwr/disused:power=substation,sub_station,station,plant,generator",
+    "n/power=tower,pole,portal,switch,transformer,compensator,converter",
+    "n/construction:power=tower,pole,portal,switch,transformer,compensator,converter",
+    "n/disused:power=tower,pole,portal,switch,transformer,compensator,converter",
 ];
 
 #[derive(Debug, Clone)]
 pub struct BuildOpts {
     pub input: Option<PathBuf>,
     pub input_url: String,
-    pub output: PathBuf,
     pub work_dir: PathBuf,
     pub sql_dir: PathBuf,
     pub database_url: String,
     pub filter: bool,
-    pub keep_tables: bool,
-    pub max_zoom: u8,
-    pub concurrency: u16,
     pub extract: ExtractOpts,
-    pub r2: Option<R2Config>,
 }
 
 fn run_command(mut cmd: Command, label: &str) -> Result<()> {
@@ -105,9 +101,9 @@ pub fn run_osmium_filter(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Run the full history archive pipeline: optional download -> optional `osmium tags-filter` ->
-/// Rust temporal deduplication -> PostGIS `COPY` + unified tile SQL ->
-/// direct `sqlx` + `pmtiles` export -> Postgres cleanup -> optional R2 upload.
+/// Run the full history ETL pipeline: optional download -> optional `osmium tags-filter` ->
+/// Rust temporal deduplication -> PostGIS staging COPY, geometry normalization, indexing,
+/// and zero-downtime atomic swap for on-demand Martin serving (`power_history_tile`).
 pub async fn run_build(opts: &BuildOpts) -> Result<()> {
     let t0 = Instant::now();
     fs::create_dir_all(&opts.work_dir)
@@ -144,47 +140,25 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
 
     info!(
         sql_dir = %opts.sql_dir.display(),
-        "Stage 3: loading intervals into PostGIS and building low-zoom MV"
+        "Stage 3: loading intervals into PostGIS staging tables and atomically swapping"
     );
     let loaded = load_into_postgis(&opts.database_url, &opts.sql_dir, &opts.work_dir).await?;
 
     // Remove intermediate TSVs once loaded into PostGIS to keep scratch footprint low.
-    for name in [LINES_TSV_NAME, POINTS_TSV_NAME] {
+    for name in [LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME] {
         let p = opts.work_dir.join(name);
         let _ = fs::remove_file(p);
     }
 
-    let export_res = run_export(&ExportOpts {
-        database_url: opts.database_url.clone(),
-        output: opts.output.clone(),
-        max_zoom: opts.max_zoom,
-        concurrency: opts.concurrency,
-    })
-    .await;
-
-    if !opts.keep_tables
-        && let Err(err) = cleanup_history_tables(&opts.database_url, &opts.sql_dir).await
-    {
-        warn!(%err, "failed to drop ephemeral history tables after export");
-    }
-
-    let exported = export_res?;
-
-    if let Some(r2_cfg) = &opts.r2 {
-        upload_pmtiles(&opts.output, r2_cfg).await?;
-    }
-
     info!(
-        output = %opts.output.display(),
         lines = loaded.lines_loaded,
         points = loaded.points_loaded,
+        polygons = loaded.polygons_loaded,
         extracted_lines = stats.emitted.lines,
         extracted_points = stats.emitted.points,
-        filled_tiles = exported.filled_tiles,
-        size_mb = format!("{:.2}", exported.size_bytes as f64 / (1024.0 * 1024.0)),
-        uploaded_to_r2 = opts.r2.is_some(),
+        extracted_polygons = stats.emitted.polygons,
         total_elapsed_s = t0.elapsed().as_secs(),
-        "History PMTiles pipeline complete"
+        "History PostGIS load & atomic swap complete"
     );
     Ok(())
 }
