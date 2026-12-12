@@ -142,6 +142,14 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         freq: LineFreq::Hz60,
     },
     GridSeed {
+        grid_id: "Mexico-SIN",
+        name: "Mexico (SIN)",
+        lat: 19.43,
+        lon: -99.13,
+        radius_km: 80.0,
+        freq: LineFreq::Hz60,
+    },
+    GridSeed {
         grid_id: "Alaska-Railbelt",
         name: "Alaska Railbelt",
         lat: 61.22,
@@ -214,7 +222,31 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
-    // Asia-Pacific
+    // Asia-Pacific & Middle East
+    GridSeed {
+        grid_id: "China-State-Grid",
+        name: "China State Grid",
+        lat: 34.75,
+        lon: 113.65,
+        radius_km: 80.0,
+        freq: LineFreq::Hz50,
+    },
+    GridSeed {
+        grid_id: "China-Southern",
+        name: "China Southern Grid",
+        lat: 23.13,
+        lon: 113.26,
+        radius_km: 80.0,
+        freq: LineFreq::Hz50,
+    },
+    GridSeed {
+        grid_id: "Saudi-Arabia",
+        name: "Saudi Arabia (SEC)",
+        lat: 24.71,
+        lon: 46.68,
+        radius_km: 80.0,
+        freq: LineFreq::Hz60,
+    },
     GridSeed {
         grid_id: "Japan-50Hz",
         name: "Eastern Japan (50 Hz)",
@@ -519,10 +551,45 @@ pub fn solve_grids(
         sub_bridges.push((sub.osm_type, sub.osm_id, did_bridge, incident));
     }
 
-    // Match curated seeds to the highest-voltage compatible line within radius_km
+    // Aggregate per-component stats before seed matching so curated seeds anchor
+    // to the largest compatible synchronous grid in their radius (rather than
+    // being hijacked by a disconnected high-voltage stub or voltage typo).
+    struct CompAcc {
+        way_count: usize,
+        approx_km: f64,
+        max_voltage: Option<i32>,
+        anchor_voltage: i32,
+        anchor_osm_id: i64,
+    }
+    let mut comps: HashMap<usize, CompAcc> = HashMap::new();
+    for (idx, l) in lines.iter().enumerate() {
+        let root = dsu.find(idx);
+        let v = l.max_voltage.unwrap_or(0);
+        let acc = comps.entry(root).or_insert(CompAcc {
+            way_count: 0,
+            approx_km: 0.0,
+            max_voltage: l.max_voltage,
+            anchor_voltage: v,
+            anchor_osm_id: l.osm_id,
+        });
+        acc.way_count += 1;
+        acc.approx_km += l.length_km;
+        acc.max_voltage = match (acc.max_voltage, l.max_voltage) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if v > acc.anchor_voltage || (v == acc.anchor_voltage && l.osm_id < acc.anchor_osm_id) {
+            acc.anchor_voltage = v;
+            acc.anchor_osm_id = l.osm_id;
+        }
+    }
+
+    // Match curated seeds to the largest compatible component within radius_km,
+    // picking the highest-voltage (tie-broken by closest) line in that component
+    // as the BFS diagnostic anchor.
     let mut seed_anchors: Vec<(&GridSeed, usize)> = Vec::new();
     for seed in seeds {
-        let mut best: Option<(usize, i32, f64)> = None;
+        let mut best: Option<(usize, f64, i32, f64)> = None;
         for (idx, l) in lines.iter().enumerate() {
             if l.freq.conflicts_with(seed.freq) {
                 continue;
@@ -531,16 +598,21 @@ pub fn solve_grids(
             if dist > seed.radius_km {
                 continue;
             }
+            let root = dsu.find(idx);
+            let comp_km = comps.get(&root).map_or(0.0, |c| c.approx_km);
             let v = l.max_voltage.unwrap_or(0);
             let better = match best {
                 None => true,
-                Some((_, best_v, best_d)) => v > best_v || (v == best_v && dist < best_d),
+                Some((_, best_km, best_v, best_d)) => {
+                    comp_km > best_km
+                        || (comp_km == best_km && (v > best_v || (v == best_v && dist < best_d)))
+                }
             };
             if better {
-                best = Some((idx, v, dist));
+                best = Some((idx, comp_km, v, dist));
             }
         }
-        if let Some((idx, _, _)) = best {
+        if let Some((idx, _, _, _)) = best {
             seed_anchors.push((seed, idx));
         }
     }
@@ -599,46 +671,15 @@ pub fn solve_grids(
             let primary = list[0];
             for &other in &list[1..] {
                 seed_collisions += 1;
-                let path = bfs_shortest_path(primary.1, other.1, &adj, lines);
+                let (total_hops, path) = bfs_shortest_path(primary.1, other.1, &adj, lines);
                 warn!(
                     seed_a = primary.0.grid_id,
                     seed_b = other.0.grid_id,
-                    hops = path.len(),
+                    hops = total_hops,
                     bridge_sample = %path.join(" -> "),
                     "synchronous grid seed collision detected"
                 );
             }
-        }
-    }
-
-    // Aggregate per-component stats
-    struct CompAcc {
-        way_count: usize,
-        approx_km: f64,
-        max_voltage: Option<i32>,
-        anchor_voltage: i32,
-        anchor_osm_id: i64,
-    }
-    let mut comps: HashMap<usize, CompAcc> = HashMap::new();
-    for (idx, l) in lines.iter().enumerate() {
-        let root = dsu.find(idx);
-        let v = l.max_voltage.unwrap_or(0);
-        let acc = comps.entry(root).or_insert(CompAcc {
-            way_count: 0,
-            approx_km: 0.0,
-            max_voltage: l.max_voltage,
-            anchor_voltage: v,
-            anchor_osm_id: l.osm_id,
-        });
-        acc.way_count += 1;
-        acc.approx_km += l.length_km;
-        acc.max_voltage = match (acc.max_voltage, l.max_voltage) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        if v > acc.anchor_voltage || (v == acc.anchor_voltage && l.osm_id < acc.anchor_osm_id) {
-            acc.anchor_voltage = v;
-            acc.anchor_osm_id = l.osm_id;
         }
     }
 
@@ -708,7 +749,7 @@ fn bfs_shortest_path(
     goal: usize,
     adj: &HashMap<usize, Vec<(usize, EdgeReason)>>,
     lines: &[BulkLine],
-) -> Vec<String> {
+) -> (usize, Vec<String>) {
     let mut prev: HashMap<usize, (usize, EdgeReason)> = HashMap::new();
     let mut queue = VecDeque::new();
     queue.push_back(start);
@@ -729,7 +770,7 @@ fn bfs_shortest_path(
     }
 
     if !prev.contains_key(&goal) {
-        return vec!["(no path found)".to_owned()];
+        return (0, vec!["(no path found)".to_owned()]);
     }
 
     let mut hops: Vec<(usize, Option<EdgeReason>)> = Vec::new();
@@ -743,6 +784,7 @@ fn bfs_shortest_path(
     hops.reverse();
 
     let total = hops.len();
+    let total_hops = total.saturating_sub(1);
     let fmt_hop = |(idx, reason): &(usize, Option<EdgeReason>)| {
         let l = &lines[*idx];
         match reason {
@@ -751,7 +793,7 @@ fn bfs_shortest_path(
         }
     };
 
-    if total <= 16 {
+    let sample = if total <= 16 {
         hops.iter().map(fmt_hop).collect()
     } else {
         let mut out: Vec<String> = hops[..4].iter().map(fmt_hop).collect();
@@ -761,7 +803,8 @@ fn bfs_shortest_path(
         out.push("...".to_owned());
         out.extend(hops[total - 4..].iter().map(fmt_hop));
         out
-    }
+    };
+    (total_hops, sample)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -792,35 +835,80 @@ fn copy_escape(s: &str) -> String {
 pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     let start = Instant::now();
 
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("acquiring connection for grid computation")?;
+
     let has_slim_ways: bool =
         sqlx::query_scalar("SELECT to_regclass('public.planet_osm_ways') IS NOT NULL")
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await
             .context("checking planet_osm_ways")?;
 
-    // 1. Collect converter node IDs and any power nodes inside converter substation yards
-    //    so AC lines meeting inside a converter yard never merge across the DC link.
-    let blocked_node_rows: Vec<i64> = sqlx::query_scalar(
-        "WITH conv_polys AS (
-             SELECT poly.geom
-             FROM power_polygon poly
-             WHERE poly.kind = 'substation'
-               AND (
-                   COALESCE(poly.substation, '') = 'converter'
-                   OR EXISTS (
-                       SELECT 1 FROM power_point c
-                       WHERE c.kind = 'converter' AND ST_DWithin(poly.geom, c.geom, 30)
-                   )
-               )
+    // 1. Materialize converter points, converter substation yards, and HVDC-adjacent
+    //    substations once using tiny point/endpoint-driven spatial probes instead of
+    //    correlating across all ~600k substation polygons.
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS tmp_conv_pts, tmp_conv_polys, tmp_dc_subs,
+                              power_grid_membership_stage, power_grid_stats_stage;
+
+         CREATE TEMP TABLE tmp_conv_pts AS
+         SELECT osm_type, osm_id, geom
+         FROM power_point
+         WHERE kind = 'converter';
+         ANALYZE tmp_conv_pts;
+
+         CREATE TEMP TABLE tmp_conv_polys AS
+         SELECT poly.osm_type, poly.osm_id, poly.geom
+         FROM power_polygon poly
+         WHERE poly.kind = 'substation'
+           AND COALESCE(poly.substation, '') = 'converter'
+         UNION
+         SELECT poly.osm_type, poly.osm_id, poly.geom
+         FROM tmp_conv_pts c
+         JOIN power_polygon poly
+           ON poly.kind = 'substation'
+          AND ST_DWithin(poly.geom, c.geom, 30);
+         CREATE INDEX ON tmp_conv_polys USING gist (geom);
+         CREATE INDEX ON tmp_conv_polys (osm_type, osm_id);
+         ANALYZE tmp_conv_polys;
+
+         CREATE TEMP TABLE tmp_dc_subs AS
+         WITH dc_endpoints AS MATERIALIZED (
+             SELECT ST_StartPoint(geom) AS pt
+             FROM power_line
+             WHERE is_dc AND NOT disused AND NOT construction
+             UNION ALL
+             SELECT ST_EndPoint(geom) AS pt
+             FROM power_line
+             WHERE is_dc AND NOT disused AND NOT construction
          )
-         SELECT osm_id FROM power_point WHERE osm_type = 'N' AND kind = 'converter'
+         SELECT DISTINCT poly.osm_type, poly.osm_id
+         FROM dc_endpoints dc
+         JOIN power_polygon poly
+           ON poly.kind = 'substation'
+          AND NOT poly.disused
+          AND NOT poly.construction
+          AND ST_DWithin(poly.geom, dc.pt, 30);
+         CREATE INDEX ON tmp_dc_subs (osm_type, osm_id);
+         ANALYZE tmp_dc_subs;",
+    )
+    .execute(&mut *conn)
+    .await
+    .context("materializing converter and HVDC barrier temp tables")?;
+
+    // Collect converter node IDs and any power nodes inside converter substation yards
+    // so AC lines meeting inside a converter yard never merge across the DC link.
+    let blocked_node_rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT osm_id FROM tmp_conv_pts WHERE osm_type = 'N'
          UNION
          SELECT pt.osm_id
-         FROM power_point pt
-         JOIN conv_polys cp ON ST_Intersects(cp.geom, pt.geom)
+         FROM tmp_conv_polys cp
+         JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
          WHERE pt.osm_type = 'N'",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .context("fetching converter barrier node IDs")?;
     let blocked_nodes: HashSet<i64> = blocked_node_rows.into_iter().collect();
@@ -829,19 +917,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     //    and short internal jumpers inside converter substation yards.
     let line_rows = if has_slim_ways {
         sqlx::query(
-            "WITH conv_polys AS (
-                 SELECT poly.geom
-                 FROM power_polygon poly
-                 WHERE poly.kind = 'substation'
-                   AND (
-                       COALESCE(poly.substation, '') = 'converter'
-                       OR EXISTS (
-                           SELECT 1 FROM power_point c
-                           WHERE c.kind = 'converter' AND ST_DWithin(poly.geom, c.geom, 30)
-                       )
-                   )
-             )
-             SELECT
+            "SELECT
                  l.osm_id,
                  l.max_voltage,
                  l.frequency,
@@ -857,7 +933,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
                AND NOT l.construction
                AND l.max_voltage >= $1
                AND NOT EXISTS (
-                   SELECT 1 FROM conv_polys cp
+                   SELECT 1 FROM tmp_conv_polys cp
                    WHERE ST_Intersects(cp.geom, l.geom)
                      AND (
                          ST_Within(l.geom, ST_Buffer(cp.geom, 10))
@@ -866,24 +942,12 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
                )",
         )
         .bind(CORE_MIN_VOLTAGE)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .context("fetching AC bulk lines with planet_osm_ways")?
     } else {
         sqlx::query(
-            "WITH conv_polys AS (
-                 SELECT poly.geom
-                 FROM power_polygon poly
-                 WHERE poly.kind = 'substation'
-                   AND (
-                       COALESCE(poly.substation, '') = 'converter'
-                       OR EXISTS (
-                           SELECT 1 FROM power_point c
-                           WHERE c.kind = 'converter' AND ST_DWithin(poly.geom, c.geom, 30)
-                       )
-                   )
-             )
-             SELECT
+            "SELECT
                  l.osm_id,
                  l.max_voltage,
                  l.frequency,
@@ -903,7 +967,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
                AND NOT l.construction
                AND l.max_voltage >= $1
                AND NOT EXISTS (
-                   SELECT 1 FROM conv_polys cp
+                   SELECT 1 FROM tmp_conv_polys cp
                    WHERE ST_Intersects(cp.geom, l.geom)
                      AND (
                          ST_Within(l.geom, ST_Buffer(cp.geom, 10))
@@ -912,7 +976,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
                )",
         )
         .bind(CORE_MIN_VOLTAGE)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await
         .context("fetching AC bulk lines with geometry endpoint fallback")?
     };
@@ -936,62 +1000,62 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     }
 
     // 3. Fetch safe AC substation polygons touching >=100 kV AC endpoints.
-    //    Substations without internal busbar/bay ways bridge their terminating lines;
-    //    detailed switchyards with explicit busbars/bays preserve mapper-drawn isolation.
+    //    Probe power_polygon from line start/end points (tiny 30m bboxes instead of
+    //    full line bboxes), and check internal busbar/bay ways only on matched yards.
     let sub_rows = sqlx::query(
-        "WITH safe_subs AS (
+        "WITH bulk_endpoints AS (
+             SELECT l.osm_id, ST_StartPoint(l.geom) AS pt
+             FROM power_line l
+             WHERE l.kind IN ('line', 'cable')
+               AND NOT l.is_dc
+               AND NOT l.disused
+               AND NOT l.construction
+               AND l.max_voltage >= $1
+             UNION ALL
+             SELECT l.osm_id, ST_EndPoint(l.geom) AS pt
+             FROM power_line l
+             WHERE l.kind IN ('line', 'cable')
+               AND NOT l.is_dc
+               AND NOT l.disused
+               AND NOT l.construction
+               AND l.max_voltage >= $1
+         ),
+         sub_hits AS (
              SELECT
                  poly.osm_type,
                  poly.osm_id,
                  poly.geom,
-                 NOT EXISTS (
-                     SELECT 1 FROM power_line b
-                     WHERE COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
-                       AND ST_Intersects(poly.geom, b.geom)
-                 ) AS bridge_lines
-             FROM power_polygon poly
-             WHERE poly.kind = 'substation'
-               AND NOT poly.disused
-               AND NOT poly.construction
-               AND COALESCE(poly.substation, '') NOT IN ('converter', 'traction', 'transition')
+                 array_agg(DISTINCT e.osm_id) AS way_ids
+             FROM bulk_endpoints e
+             JOIN power_polygon poly
+               ON poly.kind = 'substation'
+              AND NOT poly.disused
+              AND NOT poly.construction
+              AND COALESCE(poly.substation, '') NOT IN ('converter', 'traction', 'transition')
+              AND ST_DWithin(poly.geom, e.pt, 15)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM tmp_conv_polys cp
+                 WHERE cp.osm_type = poly.osm_type AND cp.osm_id = poly.osm_id
+             )
                AND NOT EXISTS (
-                   SELECT 1 FROM power_point c
-                   WHERE c.kind = 'converter'
-                     AND ST_DWithin(poly.geom, c.geom, 30)
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM power_line dc
-                   WHERE dc.is_dc
-                     AND NOT dc.disused
-                     AND NOT dc.construction
-                     AND ST_DWithin(poly.geom, dc.geom, 30)
-                     AND (
-                         ST_DWithin(poly.geom, ST_StartPoint(dc.geom), 30)
-                         OR ST_DWithin(poly.geom, ST_EndPoint(dc.geom), 30)
-                     )
-               )
+                 SELECT 1 FROM tmp_dc_subs ds
+                 WHERE ds.osm_type = poly.osm_type AND ds.osm_id = poly.osm_id
+             )
+             GROUP BY poly.osm_type, poly.osm_id, poly.geom
          )
          SELECT
              s.osm_type::text AS osm_type,
              s.osm_id,
-             s.bridge_lines,
-             array_agg(DISTINCT l.osm_id) AS way_ids
-         FROM safe_subs s
-         JOIN power_line l
-           ON l.kind IN ('line', 'cable')
-          AND NOT l.is_dc
-          AND NOT l.disused
-          AND NOT l.construction
-          AND l.max_voltage >= $1
-          AND ST_DWithin(s.geom, l.geom, 15)
-          AND (
-              ST_DWithin(s.geom, ST_StartPoint(l.geom), 15)
-              OR ST_DWithin(s.geom, ST_EndPoint(l.geom), 15)
-          )
-         GROUP BY s.osm_type, s.osm_id, s.bridge_lines",
+             NOT EXISTS (
+                 SELECT 1 FROM power_line b
+                 WHERE COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
+                   AND ST_Intersects(s.geom, b.geom)
+             ) AS bridge_lines,
+             s.way_ids
+         FROM sub_hits s",
     )
     .bind(CORE_MIN_VOLTAGE)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .context("fetching safe substation busbar bridges")?;
 
@@ -1014,17 +1078,11 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     let mut solved = solve_grids(&lines, &blocked_nodes, &substations, GRID_SEEDS);
     let solve_ms = solve_start.elapsed().as_millis();
 
-    // 4. Stage memberships & stats on a dedicated connection, attach secondary
-    //    features (subtransmission <100 kV lines, plants, point substations/generators)
-    //    in SQL without letting them bridge distinct bulk grids, then diff-upsert.
-    let mut conn = pool
-        .acquire()
-        .await
-        .context("acquiring connection for grid swap")?;
-
+    // 4. Stage memberships & stats, attach secondary features (subtransmission <100 kV
+    //    lines, plants, point substations/generators) in SQL without letting them bridge
+    //    distinct bulk grids, then diff-upsert.
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS power_grid_membership_stage, power_grid_stats_stage;
-         CREATE TEMP TABLE power_grid_membership_stage (
+        "CREATE TEMP TABLE power_grid_membership_stage (
              osm_type char(1) NOT NULL,
              osm_id   bigint NOT NULL,
              grid_id  text NOT NULL,
@@ -1094,81 +1152,106 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
 
     // Non-bridging secondary attachment:
     // (a) <100 kV / untagged AC lines terminating at an unambiguous labeled substation,
-    // (b) plant polygons adjacent to an unambiguous labeled bulk line,
-    // (c) point substations/plants/generators adjacent to an unambiguous labeled bulk line.
-    sqlx::raw_sql(
+    // (b) plant polygons adjacent to an unambiguous labeled line endpoint,
+    // (c) point substations/plants/generators adjacent to an unambiguous labeled line endpoint.
+    sqlx::raw_sql("ANALYZE power_grid_membership_stage; ANALYZE power_grid_stats_stage;")
+        .execute(&mut *conn)
+        .await
+        .context("analyzing grid staging tables")?;
+
+    sqlx::query(
         "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
          SELECT 'W', l.osm_id, min(m.grid_id)
-         FROM power_line l
+         FROM power_grid_membership_stage m
          JOIN power_polygon s
-           ON s.kind = 'substation'
-          AND NOT s.disused AND NOT s.construction
+           ON s.osm_type = m.osm_type
+          AND s.osm_id = m.osm_id
+          AND s.kind = 'substation'
+          AND NOT s.disused
+          AND NOT s.construction
+         JOIN power_line l
+           ON l.kind IN ('line', 'cable')
+          AND NOT l.is_dc
+          AND NOT l.disused
+          AND NOT l.construction
+          AND (l.max_voltage IS NULL OR l.max_voltage < 100000)
           AND ST_DWithin(s.geom, l.geom, 15)
           AND (
               ST_DWithin(s.geom, ST_StartPoint(l.geom), 15)
               OR ST_DWithin(s.geom, ST_EndPoint(l.geom), 15)
           )
-         JOIN power_grid_membership_stage m
-           ON m.osm_type = s.osm_type AND m.osm_id = s.osm_id
-         WHERE l.kind IN ('line', 'cable')
-           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction
-           AND (l.max_voltage IS NULL OR l.max_voltage < 100000)
-           AND NOT EXISTS (
-               SELECT 1 FROM power_grid_membership_stage ex
-               WHERE ex.osm_type = 'W' AND ex.osm_id = l.osm_id
-           )
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_grid_membership_stage ex
+             WHERE ex.osm_type = 'W' AND ex.osm_id = l.osm_id
+         )
          GROUP BY l.osm_id
          HAVING count(DISTINCT m.grid_id) = 1
-         ON CONFLICT (osm_type, osm_id) DO NOTHING;
-
-         INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
-         SELECT p.osm_type, p.osm_id, min(m.grid_id)
-         FROM power_polygon p
-         JOIN power_line l
-           ON l.kind IN ('line', 'cable')
-          AND NOT l.is_dc AND NOT l.disused AND NOT l.construction
-          AND ST_DWithin(p.geom, l.geom, 50)
-          AND (
-              ST_DWithin(p.geom, ST_StartPoint(l.geom), 50)
-              OR ST_DWithin(p.geom, ST_EndPoint(l.geom), 50)
-          )
-         JOIN power_grid_membership_stage m
-           ON m.osm_type = 'W' AND m.osm_id = l.osm_id
-         WHERE p.kind = 'plant'
-           AND NOT p.disused
-           AND NOT p.construction
-         GROUP BY p.osm_type, p.osm_id
-         HAVING count(DISTINCT m.grid_id) = 1
-         ON CONFLICT (osm_type, osm_id) DO NOTHING;
-
-         INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
-         SELECT pt.osm_type, pt.osm_id, min(m.grid_id)
-         FROM power_point pt
-         JOIN power_line l
-           ON l.kind IN ('line', 'cable')
-          AND NOT l.is_dc AND NOT l.disused AND NOT l.construction
-          AND ST_DWithin(pt.geom, l.geom, 30)
-          AND (
-              ST_DWithin(pt.geom, ST_StartPoint(l.geom), 30)
-              OR ST_DWithin(pt.geom, ST_EndPoint(l.geom), 30)
-          )
-         JOIN power_grid_membership_stage m
-           ON m.osm_type = 'W' AND m.osm_id = l.osm_id
-         WHERE pt.kind IN ('substation', 'plant', 'generator')
-           AND NOT pt.disused
-           AND NOT pt.construction
-           AND COALESCE(pt.substation, '') NOT IN ('converter', 'traction', 'transition')
-           AND NOT EXISTS (
-               SELECT 1 FROM power_grid_membership_stage ex
-               WHERE ex.osm_type = pt.osm_type AND ex.osm_id = pt.osm_id
-           )
-         GROUP BY pt.osm_type, pt.osm_id
-         HAVING count(DISTINCT m.grid_id) = 1
-         ON CONFLICT (osm_type, osm_id) DO NOTHING;",
+         ON CONFLICT (osm_type, osm_id) DO NOTHING",
     )
     .execute(&mut *conn)
     .await
-    .context("attaching secondary subtransmission lines, plants, and points to grids")?;
+    .context("attaching secondary subtransmission lines to grids")?;
+
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS tmp_labeled_line_endpoints;
+         CREATE TEMP TABLE tmp_labeled_line_endpoints AS
+         SELECT m.grid_id, ST_StartPoint(l.geom) AS pt
+         FROM power_grid_membership_stage m
+         JOIN power_line l
+           ON m.osm_type = 'W' AND l.osm_id = m.osm_id
+         WHERE l.kind IN ('line', 'cable')
+           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction
+         UNION ALL
+         SELECT m.grid_id, ST_EndPoint(l.geom) AS pt
+         FROM power_grid_membership_stage m
+         JOIN power_line l
+           ON m.osm_type = 'W' AND l.osm_id = m.osm_id
+         WHERE l.kind IN ('line', 'cable')
+           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction;
+         ANALYZE tmp_labeled_line_endpoints;",
+    )
+    .execute(&mut *conn)
+    .await
+    .context("materializing labeled line endpoints for secondary attachment")?;
+
+    sqlx::query(
+        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
+         SELECT p.osm_type, p.osm_id, min(e.grid_id)
+         FROM tmp_labeled_line_endpoints e
+         JOIN power_polygon p
+           ON p.kind = 'plant'
+          AND NOT p.disused
+          AND NOT p.construction
+          AND ST_DWithin(p.geom, e.pt, 50)
+         GROUP BY p.osm_type, p.osm_id
+         HAVING count(DISTINCT e.grid_id) = 1
+         ON CONFLICT (osm_type, osm_id) DO NOTHING",
+    )
+    .execute(&mut *conn)
+    .await
+    .context("attaching plant polygons to grids")?;
+
+    sqlx::query(
+        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
+         SELECT pt.osm_type, pt.osm_id, min(e.grid_id)
+         FROM tmp_labeled_line_endpoints e
+         JOIN power_point pt
+           ON pt.kind IN ('substation', 'plant', 'generator')
+          AND NOT pt.disused
+          AND NOT pt.construction
+          AND COALESCE(pt.substation, '') NOT IN ('converter', 'traction', 'transition')
+          AND ST_DWithin(pt.geom, e.pt, 30)
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_grid_membership_stage ex
+             WHERE ex.osm_type = pt.osm_type AND ex.osm_id = pt.osm_id
+         )
+         GROUP BY pt.osm_type, pt.osm_id
+         HAVING count(DISTINCT e.grid_id) = 1
+         ON CONFLICT (osm_type, osm_id) DO NOTHING",
+    )
+    .execute(&mut *conn)
+    .await
+    .context("attaching point substations, plants, and generators to grids")?;
 
     let staged_members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM power_grid_membership_stage")
@@ -1210,7 +1293,9 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     .context("swapping grid membership and stats")?;
 
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS power_grid_membership_stage, power_grid_stats_stage;
+        "DROP TABLE IF EXISTS tmp_conv_pts, tmp_conv_polys, tmp_dc_subs,
+                              tmp_labeled_line_endpoints,
+                              power_grid_membership_stage, power_grid_stats_stage;
          ANALYZE power_grid_membership;
          ANALYZE power_grid_stats;",
     )
@@ -1359,5 +1444,38 @@ mod tests {
         assert_eq!(by_key.get(&('W', 900)), Some(&"#840"));
         assert_eq!(by_key.get(&('W', 850)), Some(&"#840"));
         assert_eq!(by_key.get(&('W', 840)), Some(&"#840"));
+    }
+
+    #[test]
+    fn seed_anchors_to_largest_component_not_disconnected_high_voltage_stub() {
+        let mut stub = make_line(100, Some(765_000), LineFreq::Hz60, -23.55, -46.63, &[1, 2]);
+        stub.length_km = 0.5;
+        let main_a = make_line(
+            200,
+            Some(500_000),
+            LineFreq::Hz60,
+            -23.60,
+            -46.60,
+            &[10, 11],
+        );
+        let main_b = make_line(
+            201,
+            Some(500_000),
+            LineFreq::Hz60,
+            -24.00,
+            -47.00,
+            &[11, 12],
+        );
+        let out = solve_grids(&[stub, main_a, main_b], &HashSet::new(), &[], GRID_SEEDS);
+        assert_eq!(out.seed_collisions, 0);
+
+        let by_key: HashMap<(char, i64), &str> = out
+            .memberships
+            .iter()
+            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .collect();
+        assert_eq!(by_key.get(&('W', 200)), Some(&"Brazil-SIN"));
+        assert_eq!(by_key.get(&('W', 201)), Some(&"Brazil-SIN"));
+        assert!(!by_key.contains_key(&('W', 100)));
     }
 }
