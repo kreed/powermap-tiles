@@ -112,7 +112,7 @@ BEGIN
           AND p.geom && bounds
           AND (
               (p.kind = 'substation' AND (p.max_voltage >= 200000 OR p.is_dc))
-              OR (p.kind = 'plant' AND p.capacity > 300000000)
+              OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 300000000)
           )
         UNION ALL
         -- z8-z9: matches power_point_history_z8_idx
@@ -122,7 +122,7 @@ BEGIN
           AND p.geom && bounds
           AND (
               (p.kind = 'substation' AND (p.max_voltage >= 40000 OR p.is_dc))
-              OR (p.kind = 'plant' AND p.capacity > 30000000)
+              OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 30000000)
           )
         UNION ALL
         -- z10: matches power_point_history_geom_idx

@@ -137,7 +137,7 @@ BEGIN
           AND p.geom && bounds
           AND (
               (p.kind = 'substation' AND (p.max_voltage >= 200000 OR p.is_dc))
-              OR (p.kind = 'plant' AND p.capacity > 300000000)
+              OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 300000000)
           )
         UNION ALL
         -- z8-z9: matches power_point_z8_idx
@@ -147,7 +147,7 @@ BEGIN
           AND p.geom && bounds
           AND (
               (p.kind = 'substation' AND (p.max_voltage >= 40000 OR p.is_dc))
-              OR (p.kind = 'plant' AND p.capacity > 30000000)
+              OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 30000000)
           )
         UNION ALL
         -- z10-z14: matches power_point_geom_idx
@@ -259,6 +259,8 @@ BEGIN
                     (poly).kind AS outline_kind,
                     (p).max_voltage AS outline_max_voltage,
                     COALESCE((p).is_dc, false) AS outline_is_dc,
+                    (poly).disused AS outline_disused,
+                    (poly).construction AS outline_construction,
                     ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
                 FROM polys
                 WHERE (poly).kind IN ('substation', 'plant')
