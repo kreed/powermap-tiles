@@ -1,4 +1,5 @@
 mod db;
+pub mod grids;
 mod metrics;
 mod replication;
 
@@ -84,6 +85,10 @@ pub enum Command {
         #[arg(long, env = "LOWZOOM_REFRESH_INTERVAL_SECS", default_value_t = 900)]
         lowzoom_refresh_interval_secs: u64,
 
+        /// Interval between synchronous grid membership passes in seconds (0 = disabled)
+        #[arg(long, env = "GRID_REFRESH_INTERVAL_SECS", default_value_t = 21600)]
+        grid_refresh_interval_secs: u64,
+
         /// Skip replication init & loop (useful for CI/local one-shot imports)
         #[arg(long, env = "DISABLE_REPLICATION", default_value_t = false)]
         disable_replication: bool,
@@ -104,6 +109,8 @@ pub enum Command {
     ApplySql,
     /// Refresh the power_line_lowzoom materialized view concurrently
     RefreshLowzoom,
+    /// Compute synchronous AC grid membership and refresh low-zoom tiles
+    ComputeGrids,
 }
 
 pub async fn run(cli: CliArgs) -> Result<()> {
@@ -124,6 +131,18 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 "lowzoom materialized view refreshed"
             );
         }
+        Command::ComputeGrids => {
+            let client = db::connect_with_retry(&cli.database_url, 30).await?;
+            let summary = grids::compute_and_store_grids(&client).await?;
+            db::refresh_lowzoom(&client).await?;
+            info!(
+                grids = summary.grids,
+                members = summary.members,
+                collisions = summary.collisions,
+                elapsed_ms = summary.elapsed_ms,
+                "synchronous grids computed and lowzoom refreshed"
+            );
+        }
         Command::Run {
             pbf_url,
             pbf_path,
@@ -134,6 +153,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             max_diff_size_mb,
             replication_interval_secs,
             lowzoom_refresh_interval_secs,
+            grid_refresh_interval_secs,
             disable_replication,
             min_flatnodes_free_mb,
             min_scratch_free_mb,
@@ -213,11 +233,41 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 tokio::time::interval(Duration::from_secs(lowzoom_refresh_interval_secs));
             lowzoom_tick.tick().await; // skip immediate tick; SQL just created/populated the matview
 
+            let grid_enabled = grid_refresh_interval_secs > 0;
+            let mut grid_tick =
+                tokio::time::interval(Duration::from_secs(grid_refresh_interval_secs.max(1)));
+            if grid_enabled {
+                let existing_members: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM power_grid_membership")
+                        .fetch_one(&client)
+                        .await
+                        .unwrap_or(0);
+                if existing_members > 0 {
+                    // Already populated; wait a full interval before recomputing.
+                    grid_tick.tick().await;
+                }
+            }
+
             loop {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
                         info!("received shutdown signal; exiting");
                         break;
+                    }
+                    _ = grid_tick.tick(), if grid_enabled => {
+                        match grids::compute_and_store_grids(&client).await {
+                            Ok(summary) => {
+                                metrics.grid_refresh_total.fetch_add(1, Ordering::Relaxed);
+                                metrics.grid_refresh_duration_ms.store(summary.elapsed_ms, Ordering::Relaxed);
+                                metrics.grid_seed_collisions.store(summary.collisions as u64, Ordering::Relaxed);
+                                if let Err(err) = db::refresh_lowzoom(&client).await {
+                                    warn!(%err, "lowzoom refresh after grid pass failed");
+                                }
+                            }
+                            Err(err) => {
+                                warn!(%err, "synchronous grid pass failed; will retry on next tick");
+                            }
+                        }
                     }
                     _ = repl_tick.tick() => {
                         if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref()

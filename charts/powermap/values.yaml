@@ -49,6 +49,7 @@ worker:
   maxDiffSizeMb: 500
   replicationIntervalSecs: 60
   lowzoomRefreshIntervalSecs: 900
+  gridRefreshIntervalSecs: 21600
   disableReplication: false
   metricsPort: 9101
   flatnodes:

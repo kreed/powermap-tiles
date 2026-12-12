@@ -18,6 +18,9 @@ pub struct Metrics {
     pub replication_lag_seconds: AtomicI64,
     pub lowzoom_refresh_total: AtomicU64,
     pub lowzoom_refresh_duration_ms: AtomicU64,
+    pub grid_refresh_total: AtomicU64,
+    pub grid_refresh_duration_ms: AtomicU64,
+    pub grid_seed_collisions: AtomicU64,
 }
 
 impl Metrics {
@@ -29,6 +32,9 @@ impl Metrics {
         let lag_secs = self.replication_lag_seconds.load(Ordering::Relaxed);
         let lowzoom_runs = self.lowzoom_refresh_total.load(Ordering::Relaxed);
         let lowzoom_secs = self.lowzoom_refresh_duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        let grid_runs = self.grid_refresh_total.load(Ordering::Relaxed);
+        let grid_secs = self.grid_refresh_duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        let grid_collisions = self.grid_seed_collisions.load(Ordering::Relaxed);
 
         format!(
             concat!(
@@ -53,6 +59,15 @@ impl Metrics {
                 "# HELP powermap_lowzoom_refresh_duration_seconds Duration of the most recent low-zoom refresh.\n",
                 "# TYPE powermap_lowzoom_refresh_duration_seconds gauge\n",
                 "powermap_lowzoom_refresh_duration_seconds {lowzoom_secs:.3}\n",
+                "# HELP powermap_grid_refresh_total Total synchronous grid membership refreshes.\n",
+                "# TYPE powermap_grid_refresh_total counter\n",
+                "powermap_grid_refresh_total {grid_runs}\n",
+                "# HELP powermap_grid_refresh_duration_seconds Duration of the most recent synchronous grid pass.\n",
+                "# TYPE powermap_grid_refresh_duration_seconds gauge\n",
+                "powermap_grid_refresh_duration_seconds {grid_secs:.3}\n",
+                "# HELP powermap_grid_seed_collisions Number of curated grid seed collisions detected in the latest pass.\n",
+                "# TYPE powermap_grid_seed_collisions gauge\n",
+                "powermap_grid_seed_collisions {grid_collisions}\n",
             ),
             ready = ready,
             repl_runs = repl_runs,
@@ -61,6 +76,9 @@ impl Metrics {
             lag_secs = lag_secs,
             lowzoom_runs = lowzoom_runs,
             lowzoom_secs = lowzoom_secs,
+            grid_runs = grid_runs,
+            grid_secs = grid_secs,
+            grid_collisions = grid_collisions,
         )
     }
 }

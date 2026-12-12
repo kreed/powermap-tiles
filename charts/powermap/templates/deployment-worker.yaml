@@ -43,6 +43,8 @@ spec:
               value: {{ .Values.worker.replicationIntervalSecs | quote }}
             - name: LOWZOOM_REFRESH_INTERVAL_SECS
               value: {{ .Values.worker.lowzoomRefreshIntervalSecs | quote }}
+            - name: GRID_REFRESH_INTERVAL_SECS
+              value: {{ .Values.worker.gridRefreshIntervalSecs | quote }}
             - name: DISABLE_REPLICATION
               value: {{ .Values.worker.disableReplication | quote }}
             - name: METRICS_ADDR
