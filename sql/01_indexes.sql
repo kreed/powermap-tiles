@@ -43,13 +43,9 @@ CREATE INDEX IF NOT EXISTS power_point_z8_idx
     WHERE (kind = 'substation' AND (max_voltage >= 40000 OR is_dc))
        OR (kind = 'plant' AND capacity > 30000000);
 
-CREATE INDEX IF NOT EXISTS power_point_major_idx
+CREATE INDEX IF NOT EXISTS power_point_z10_idx
     ON power_point USING gist (geom)
-    WHERE kind IN ('substation', 'plant');
-
-CREATE INDEX IF NOT EXISTS power_point_gen_idx
-    ON power_point USING gist (geom)
-    WHERE kind = 'generator';
+    WHERE kind IN ('substation', 'plant', 'generator');
 
 CREATE INDEX IF NOT EXISTS power_point_geom_idx
     ON power_point USING gist (geom);
