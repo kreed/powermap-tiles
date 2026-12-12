@@ -103,6 +103,17 @@ local SITE_KINDS = {
     substation = true,
 }
 
+local function trim(s)
+    if not s then
+        return nil
+    end
+    local r = s:match('^%s*(.-)%s*$')
+    if r == '' then
+        return nil
+    end
+    return r
+end
+
 local function normalize_kind(raw)
     if not raw then
         return nil
@@ -115,37 +126,34 @@ end
 
 local function resolve_power(tags)
     local p = tags.power
+    local kind, construction, disused
     if p == 'construction' then
         local target = normalize_kind(tags['construction:power'] or tags.construction)
         if target then
-            return target, true, false
+            kind, construction, disused = target, true, false
         end
-        return nil, false, false
     elseif p == 'disused' then
         local target = normalize_kind(tags['disused:power'] or tags.disused)
         if target then
-            return target, false, true
+            kind, construction, disused = target, false, true
         end
-        return nil, false, false
     elseif p then
-        return normalize_kind(p), false, false
+        kind, construction, disused = normalize_kind(p), false, false
     elseif tags['construction:power'] then
-        return normalize_kind(tags['construction:power']), true, false
+        kind, construction, disused = normalize_kind(tags['construction:power']), true, false
     elseif tags['disused:power'] then
-        return normalize_kind(tags['disused:power']), false, true
+        kind, construction, disused = normalize_kind(tags['disused:power']), false, true
     end
-    return nil, false, false
-end
 
-local function trim(s)
-    if not s then
-        return nil
+    -- Variable-frequency transformers (VFTs) are asynchronous grid ties just like HVDC converters.
+    if kind == 'transformer' and trim(tags.transformer) == 'variable_frequency' then
+        kind = 'converter'
     end
-    local r = s:match('^%s*(.-)%s*$')
-    if r == '' then
-        return nil
+
+    if not kind then
+        return nil, false, false
     end
-    return r
+    return kind, construction, disused
 end
 
 local function format_single_voltage(volts)
@@ -389,7 +397,7 @@ function osm2pgsql.process_way(object)
         return
     end
 
-    if object.is_closed and AREA_KINDS[kind] then
+    if object.is_closed and (AREA_KINDS[kind] or kind == 'converter') then
         if is_non_electric(kind, object.tags) then
             return
         end
@@ -399,14 +407,16 @@ function osm2pgsql.process_way(object)
             return
         end
 
-        power_polygon:insert({
-            kind = kind,
-            substation = trim(object.tags.substation),
-            fuel = parse_fuel(object.tags),
-            construction = construction,
-            disused = disused,
-            geom = poly,
-        })
+        if AREA_KINDS[kind] then
+            power_polygon:insert({
+                kind = kind,
+                substation = trim(object.tags.substation),
+                fuel = parse_fuel(object.tags),
+                construction = construction,
+                disused = disused,
+                geom = poly,
+            })
+        end
 
         local label_pt = label_point_for_area(poly)
         if label_pt then
@@ -438,20 +448,22 @@ function osm2pgsql.process_relation(object)
         return
     end
 
-    if rel_type == 'multipolygon' and AREA_KINDS[kind] then
+    if rel_type == 'multipolygon' and (AREA_KINDS[kind] or kind == 'converter') then
         local mp = object:as_multipolygon()
         if not mp or mp:is_null() then
             return
         end
 
-        power_polygon:insert({
-            kind = kind,
-            substation = trim(object.tags.substation),
-            fuel = parse_fuel(object.tags),
-            construction = construction,
-            disused = disused,
-            geom = mp,
-        })
+        if AREA_KINDS[kind] then
+            power_polygon:insert({
+                kind = kind,
+                substation = trim(object.tags.substation),
+                fuel = parse_fuel(object.tags),
+                construction = construction,
+                disused = disused,
+                geom = mp,
+            })
+        end
 
         local label_pt = label_point_for_area(mp)
         if label_pt then

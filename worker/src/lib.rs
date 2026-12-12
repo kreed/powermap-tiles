@@ -2,6 +2,7 @@ mod db;
 pub mod grids;
 mod metrics;
 mod replication;
+pub mod seams;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -111,6 +112,18 @@ pub enum Command {
     RefreshLowzoom,
     /// Compute synchronous AC grid membership and refresh low-zoom tiles
     ComputeGrids,
+    /// Find exact minimum-cut OSM ways/nodes/substations bridging colliding curated grid seeds
+    TraceSeams {
+        /// Optional first curated grid seed ID (e.g. ERCOT)
+        #[arg(long)]
+        seed_a: Option<String>,
+        /// Optional second curated grid seed ID (e.g. Eastern)
+        #[arg(long)]
+        seed_b: Option<String>,
+        /// Maximum cut size to search before reporting broadly meshed
+        #[arg(long, default_value_t = 25)]
+        max_cut: usize,
+    },
 }
 
 pub async fn run(cli: CliArgs) -> Result<()> {
@@ -142,6 +155,14 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 elapsed_ms = summary.elapsed_ms,
                 "synchronous grids computed and lowzoom refreshed"
             );
+        }
+        Command::TraceSeams {
+            seed_a,
+            seed_b,
+            max_cut,
+        } => {
+            let client = db::connect_with_retry(&cli.database_url, 30).await?;
+            seams::trace_grid_seams(&client, seed_a.as_deref(), seed_b.as_deref(), max_cut).await?;
         }
         Command::Run {
             pbf_url,

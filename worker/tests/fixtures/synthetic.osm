@@ -60,6 +60,11 @@
   <node id="502" version="1" lat="49.613" lon="6.133">
     <tag k="power" v="pole"/>
   </node>
+  <!-- Variable-frequency transformer (asynchronous grid tie, normalized to converter) -->
+  <node id="503" version="1" lat="49.614" lon="6.134">
+    <tag k="power" v="transformer"/>
+    <tag k="transformer" v="variable_frequency"/>
+  </node>
 
   <!-- Ways -->
   <way id="2001" version="1">
