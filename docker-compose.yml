@@ -30,11 +30,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    volumes:
+      - ./bench:/bench:ro
     environment:
       DATABASE_URL: postgres://power:power@postgres:5432/power
-      # Default to small Luxembourg extract for fast local development;
-      # override PBF_URL for Texas or planet.
-      PBF_URL: ${PBF_URL:-https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf}
+      # Default to local Git LFS Luxembourg extract for fast local development;
+      # override PBF_PATH / PBF_URL for another region or planet.
+      PBF_PATH: ${PBF_PATH:-/bench/luxembourg.osm.pbf}
       DISABLE_REPLICATION: ${DISABLE_REPLICATION:-true}
       OSM2PGSQL_CACHE_MB: ${OSM2PGSQL_CACHE_MB:-512}
       OSM2PGSQL_PROCESSES: ${OSM2PGSQL_PROCESSES:-2}
