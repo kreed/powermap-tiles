@@ -305,6 +305,7 @@ where
     let mut gen_output: Option<&str> = None;
     let mut capacity_tag: Option<&str> = None;
     let mut substation: Option<&str> = None;
+    let mut transformer: Option<&str> = None;
     let mut name: Option<&str> = None;
     let mut ref_tag: Option<&str> = None;
     let mut refs: BTreeMap<String, String> = BTreeMap::new();
@@ -334,6 +335,7 @@ where
             "generator:output:electricity" => gen_output = Some(v),
             "capacity" => capacity_tag = Some(v),
             "substation" => substation = Some(v),
+            "transformer" => transformer = Some(v),
             "name" => name = Some(v),
             "ref" => ref_tag = Some(v),
             "operator" => operator = Some(v),
@@ -366,6 +368,10 @@ where
         None if disused_power.is_some() => (normalize_kind(disused_power)?, false, true),
         None => return None,
     };
+
+    if kind == PowerKind::Transformer && trim_non_empty(transformer) == Some("variable_frequency") {
+        kind = PowerKind::Converter;
+    }
 
     // Exclude non-electric plants/generators (heating, biogas-only, etc.)
     if kind == PowerKind::Generator && gen_output == Some("no") {
@@ -450,6 +456,13 @@ mod tests {
             assert!(parsed.include_in_history_points());
             assert!(!parsed.include_in_history_polygons());
         }
+
+        let vft = parse_power_tags([
+            ("power", "transformer"),
+            ("transformer", "variable_frequency"),
+        ])
+        .unwrap();
+        assert_eq!(vft.kind, PowerKind::Converter);
     }
 
     #[test]

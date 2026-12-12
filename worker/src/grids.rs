@@ -134,16 +134,16 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         freq: LineFreq::Hz60,
     },
     GridSeed {
-        grid_id: "Quebec",
-        name: "Quebec Interconnection",
+        grid_id: "Hydro-Quebec",
+        name: "Hydro-Québec",
         lat: 45.65,
         lon: -73.45,
         radius_km: 80.0,
         freq: LineFreq::Hz60,
     },
     GridSeed {
-        grid_id: "Mexico-SIN",
-        name: "Mexico (SIN)",
+        grid_id: "CENACE-SIN",
+        name: "Mexico SIN (CENACE)",
         lat: 19.43,
         lon: -99.13,
         radius_km: 80.0,
@@ -158,25 +158,25 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         freq: LineFreq::Hz60,
     },
     GridSeed {
-        grid_id: "Hawaii-Oahu",
-        name: "Hawaii (Oahu)",
+        grid_id: "HECO-Oahu",
+        name: "Hawaiian Electric (Oahu)",
         lat: 21.35,
         lon: -157.95,
         radius_km: 40.0,
         freq: LineFreq::Hz60,
     },
     GridSeed {
-        grid_id: "Puerto-Rico",
-        name: "Puerto Rico",
+        grid_id: "PREPA-PR",
+        name: "Puerto Rico (PREPA / LUMA)",
         lat: 18.40,
         lon: -66.10,
         radius_km: 50.0,
         freq: LineFreq::Hz60,
     },
-    // Europe (Continental Europe includes Baltics, Turkey, and Maghreb AC ties)
+    // Europe & Maghreb
     GridSeed {
         grid_id: "Continental-Europe",
-        name: "Continental Europe",
+        name: "Continental Europe (ENTSO-E)",
         lat: 50.10,
         lon: 8.68,
         radius_km: 80.0,
@@ -191,24 +191,24 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "Great-Britain",
-        name: "Great Britain",
+        grid_id: "NESO-GB",
+        name: "Great Britain (NESO)",
         lat: 52.48,
         lon: -1.89,
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "Ireland",
-        name: "All-Island Ireland",
+        grid_id: "EirGrid-SONI",
+        name: "All-Island Ireland (EirGrid / SONI)",
         lat: 53.35,
         lon: -6.45,
         radius_km: 60.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "Iceland",
-        name: "Iceland",
+        grid_id: "Landsnet",
+        name: "Iceland (Landsnet)",
         lat: 64.10,
         lon: -21.75,
         radius_km: 60.0,
@@ -222,26 +222,34 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
+    GridSeed {
+        grid_id: "COMELEC",
+        name: "COMELEC (ONEE / Sonelgaz / STEG)",
+        lat: 35.65,
+        lon: -5.66,
+        radius_km: 80.0,
+        freq: LineFreq::Hz50,
+    },
     // Asia-Pacific & Middle East
     GridSeed {
-        grid_id: "China-State-Grid",
-        name: "China State Grid",
+        grid_id: "SGCC",
+        name: "State Grid Corporation of China (SGCC)",
         lat: 34.75,
         lon: 113.65,
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "China-Southern",
-        name: "China Southern Grid",
+        grid_id: "CSG",
+        name: "China Southern Power Grid (CSG)",
         lat: 23.13,
         lon: 113.26,
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "Saudi-Arabia",
-        name: "Saudi Arabia (SEC)",
+        grid_id: "SEC",
+        name: "Saudi Electricity Company (SEC)",
         lat: 24.71,
         lon: 46.68,
         radius_km: 80.0,
@@ -264,56 +272,56 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         freq: LineFreq::Hz60,
     },
     GridSeed {
-        grid_id: "South-Korea",
-        name: "South Korea",
+        grid_id: "KEPCO",
+        name: "South Korea (KEPCO)",
         lat: 37.45,
         lon: 127.05,
         radius_km: 60.0,
         freq: LineFreq::Hz60,
     },
     GridSeed {
-        grid_id: "Taiwan",
-        name: "Taiwan",
+        grid_id: "Taipower",
+        name: "Taiwan (Taipower)",
         lat: 24.95,
         lon: 121.30,
         radius_km: 60.0,
         freq: LineFreq::Hz60,
     },
     GridSeed {
-        grid_id: "India",
-        name: "India National Grid",
+        grid_id: "Grid-India",
+        name: "India National Grid (Grid-India)",
         lat: 28.60,
         lon: 77.20,
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "Australia-NEM",
-        name: "Australia NEM",
+        grid_id: "AEMO-NEM",
+        name: "Australia NEM (AEMO)",
         lat: -33.85,
         lon: 150.90,
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "Australia-SWIS",
-        name: "Western Australia (SWIS)",
+        grid_id: "SWIS",
+        name: "Western Australia SWIS (Western Power)",
         lat: -32.00,
         lon: 115.95,
         radius_km: 60.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "New-Zealand-NI",
-        name: "New Zealand (North Island)",
+        grid_id: "Transpower-NI",
+        name: "New Zealand North Island (Transpower)",
         lat: -37.75,
         lon: 175.30,
         radius_km: 70.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "New-Zealand-SI",
-        name: "New Zealand (South Island)",
+        grid_id: "Transpower-SI",
+        name: "New Zealand South Island (Transpower)",
         lat: -43.55,
         lon: 172.55,
         radius_km: 70.0,
@@ -321,32 +329,32 @@ pub const GRID_SEEDS: &[GridSeed] = &[
     },
     // South America & Africa
     GridSeed {
-        grid_id: "Brazil-SIN",
-        name: "Brazil (SIN)",
+        grid_id: "ONS-SIN",
+        name: "Brazil SIN (ONS)",
         lat: -23.55,
         lon: -46.63,
         radius_km: 80.0,
         freq: LineFreq::Hz60,
     },
     GridSeed {
-        grid_id: "Argentina-SADI",
-        name: "Argentina / Uruguay (SADI)",
+        grid_id: "CAMMESA-SADI",
+        name: "Argentina / Uruguay SADI (CAMMESA)",
         lat: -34.65,
         lon: -58.55,
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "Chile-SEN",
-        name: "Chile (SEN)",
+        grid_id: "CEN-SEN",
+        name: "Chile SEN (CEN)",
         lat: -33.45,
         lon: -70.65,
         radius_km: 70.0,
         freq: LineFreq::Hz50,
     },
     GridSeed {
-        grid_id: "South-Africa",
-        name: "Southern African Power Pool",
+        grid_id: "SAPP",
+        name: "Southern African Power Pool (SAPP)",
         lat: -26.20,
         lon: 28.05,
         radius_km: 80.0,
@@ -354,7 +362,7 @@ pub const GRID_SEEDS: &[GridSeed] = &[
     },
 ];
 
-fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+pub(crate) fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let r = 6371.0_f64;
     let dlat = (lat2 - lat1).to_radians();
     let dlon = (lon2 - lon1).to_radians();
@@ -363,20 +371,20 @@ fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * r * a.sqrt().asin()
 }
 
-struct Dsu {
+pub(crate) struct Dsu {
     parent: Vec<usize>,
     rank: Vec<u8>,
 }
 
 impl Dsu {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self {
             parent: (0..n).collect(),
             rank: vec![0; n],
         }
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
+    pub(crate) fn find(&mut self, mut x: usize) -> usize {
         while self.parent[x] != x {
             self.parent[x] = self.parent[self.parent[x]];
             x = self.parent[x];
@@ -384,7 +392,7 @@ impl Dsu {
         x
     }
 
-    fn union(&mut self, a: usize, b: usize) -> bool {
+    pub(crate) fn union(&mut self, a: usize, b: usize) -> bool {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {
@@ -474,13 +482,31 @@ fn has_freq_conflict(line_indices: &[usize], lines: &[BulkLine]) -> bool {
     false
 }
 
-/// Core pure-Rust synchronous grid solver (easily unit-testable without Postgres).
-pub fn solve_grids(
+pub(crate) struct CompAcc {
+    pub way_count: usize,
+    pub approx_km: f64,
+    pub max_voltage: Option<i32>,
+    pub anchor_voltage: i32,
+    pub anchor_osm_id: i64,
+}
+
+pub(crate) struct GridTopology<'a> {
+    pub dsu: Dsu,
+    pub way_to_idx: HashMap<i64, usize>,
+    pub node_bridges: Vec<(i64, Vec<usize>)>,
+    pub sub_bridges: Vec<(char, i64, bool, Vec<usize>)>,
+    pub comps: HashMap<usize, CompAcc>,
+    pub root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>>,
+    pub freq_blocked_nodes: usize,
+    pub freq_blocked_subs: usize,
+}
+
+pub(crate) fn build_topology<'a>(
     lines: &[BulkLine],
     blocked_nodes: &HashSet<i64>,
     substations: &[SubstationBridge],
-    seeds: &[GridSeed],
-) -> SolveOutput {
+    seeds: &'a [GridSeed],
+) -> GridTopology<'a> {
     let n = lines.len();
     let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(n);
     for (idx, l) in lines.iter().enumerate() {
@@ -502,7 +528,7 @@ pub fn solve_grids(
     let mut freq_blocked_nodes = 0usize;
     let mut freq_blocked_subs = 0usize;
 
-    // Track applied bridges for on-demand BFS diagnostics if seeds collide
+    // Track applied bridges for on-demand BFS and min-cut diagnostics
     let mut node_bridges: Vec<(i64, Vec<usize>)> = Vec::new();
     for (nid, mut incident) in node_to_lines {
         if incident.len() < 2 {
@@ -554,13 +580,6 @@ pub fn solve_grids(
     // Aggregate per-component stats before seed matching so curated seeds anchor
     // to the largest compatible synchronous grid in their radius (rather than
     // being hijacked by a disconnected high-voltage stub or voltage typo).
-    struct CompAcc {
-        way_count: usize,
-        approx_km: f64,
-        max_voltage: Option<i32>,
-        anchor_voltage: i32,
-        anchor_osm_id: i64,
-    }
     let mut comps: HashMap<usize, CompAcc> = HashMap::new();
     for (idx, l) in lines.iter().enumerate() {
         let root = dsu.find(idx);
@@ -623,6 +642,37 @@ pub fn solve_grids(
         let root = dsu.find(idx);
         root_seeds.entry(root).or_default().push((seed, idx));
     }
+
+    GridTopology {
+        dsu,
+        way_to_idx,
+        node_bridges,
+        sub_bridges,
+        comps,
+        root_seeds,
+        freq_blocked_nodes,
+        freq_blocked_subs,
+    }
+}
+
+/// Core pure-Rust synchronous grid solver (easily unit-testable without Postgres).
+pub fn solve_grids(
+    lines: &[BulkLine],
+    blocked_nodes: &HashSet<i64>,
+    substations: &[SubstationBridge],
+    seeds: &[GridSeed],
+) -> SolveOutput {
+    let n = lines.len();
+    let GridTopology {
+        mut dsu,
+        way_to_idx,
+        node_bridges,
+        sub_bridges,
+        comps,
+        root_seeds,
+        freq_blocked_nodes,
+        freq_blocked_subs,
+    } = build_topology(lines, blocked_nodes, substations, seeds);
 
     // Detect & diagnose seed collisions via on-demand BFS shortest path
     let mut seed_collisions = 0usize;
@@ -829,20 +879,18 @@ fn copy_escape(s: &str) -> String {
     out
 }
 
-/// Compute synchronous AC grid membership from live PostGIS tables and
-/// atomically diff-upsert `power_grid_membership` and `power_grid_stats`
-/// without taking ACCESS EXCLUSIVE locks on Martin's read tables.
-pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
-    let start = Instant::now();
+pub(crate) struct GridGraph {
+    pub lines: Vec<BulkLine>,
+    pub blocked_nodes: HashSet<i64>,
+    pub substations: Vec<SubstationBridge>,
+}
 
-    let mut conn = pool
-        .acquire()
-        .await
-        .context("acquiring connection for grid computation")?;
-
+pub(crate) async fn fetch_grid_graph(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+) -> Result<GridGraph> {
     let has_slim_ways: bool =
         sqlx::query_scalar("SELECT to_regclass('public.planet_osm_ways') IS NOT NULL")
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut **conn)
             .await
             .context("checking planet_osm_ways")?;
 
@@ -894,7 +942,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          CREATE INDEX ON tmp_dc_subs (osm_type, osm_id);
          ANALYZE tmp_dc_subs;",
     )
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("materializing converter and HVDC barrier temp tables")?;
 
@@ -908,7 +956,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
          WHERE pt.osm_type = 'N'",
     )
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut **conn)
     .await
     .context("fetching converter barrier node IDs")?;
     let blocked_nodes: HashSet<i64> = blocked_node_rows.into_iter().collect();
@@ -942,7 +990,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
                )",
         )
         .bind(CORE_MIN_VOLTAGE)
-        .fetch_all(&mut *conn)
+        .fetch_all(&mut **conn)
         .await
         .context("fetching AC bulk lines with planet_osm_ways")?
     } else {
@@ -976,7 +1024,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
                )",
         )
         .bind(CORE_MIN_VOLTAGE)
-        .fetch_all(&mut *conn)
+        .fetch_all(&mut **conn)
         .await
         .context("fetching AC bulk lines with geometry endpoint fallback")?
     };
@@ -1055,7 +1103,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          FROM sub_hits s",
     )
     .bind(CORE_MIN_VOLTAGE)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut **conn)
     .await
     .context("fetching safe substation busbar bridges")?;
 
@@ -1072,6 +1120,30 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
             way_ids: r.get("way_ids"),
         });
     }
+
+    Ok(GridGraph {
+        lines,
+        blocked_nodes,
+        substations,
+    })
+}
+
+/// Compute synchronous AC grid membership from live PostGIS tables and
+/// atomically diff-upsert `power_grid_membership` and `power_grid_stats`
+/// without taking ACCESS EXCLUSIVE locks on Martin's read tables.
+pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
+    let start = Instant::now();
+
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("acquiring connection for grid computation")?;
+
+    let GridGraph {
+        lines,
+        blocked_nodes,
+        substations,
+    } = fetch_grid_graph(&mut conn).await?;
 
     let fetch_ms = start.elapsed().as_millis();
     let solve_start = Instant::now();
@@ -1474,8 +1546,8 @@ mod tests {
             .iter()
             .map(|(t, id, g)| ((*t, *id), g.as_str()))
             .collect();
-        assert_eq!(by_key.get(&('W', 200)), Some(&"Brazil-SIN"));
-        assert_eq!(by_key.get(&('W', 201)), Some(&"Brazil-SIN"));
+        assert_eq!(by_key.get(&('W', 200)), Some(&"ONS-SIN"));
+        assert_eq!(by_key.get(&('W', 201)), Some(&"ONS-SIN"));
         assert!(!by_key.contains_key(&('W', 100)));
     }
 }
