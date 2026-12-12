@@ -219,10 +219,23 @@ mod tests {
             "migrations must be strictly ascending: {versions:?}"
         );
         for m in MIGRATOR.migrations.iter() {
-            if m.sql.as_str().to_ascii_uppercase().contains("CONCURRENTLY") {
+            let sql = m.sql.as_str();
+            if sql.to_ascii_uppercase().contains("CONCURRENTLY") {
                 assert!(
                     m.no_tx,
                     "migration {} uses CONCURRENTLY and must start with `-- no-transaction`",
+                    m.version
+                );
+                let stmt_count = sql
+                    .split(';')
+                    .filter(|s| {
+                        s.lines()
+                            .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with("--"))
+                    })
+                    .count();
+                assert_eq!(
+                    stmt_count, 1,
+                    "migration {} uses CONCURRENTLY and must contain a single SQL statement (Postgres wraps multi-statement simple queries in an implicit transaction)",
                     m.version
                 );
             }
