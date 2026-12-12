@@ -26,7 +26,8 @@ DECLARE
     buf          integer;
 BEGIN
     IF z <= 7 THEN
-        simplify_tol := CASE WHEN z <= 4 THEN 2.0 * mvt_unit ELSE 1.5 * mvt_unit END;
+        simplify_tol := power_line_simplify_tol(z, mvt_unit);
+        buf          := power_line_buffer(z);
 
         WITH filtered AS (
             -- z0-z4: matches power_line_history_lowzoom_z0_idx
@@ -54,7 +55,7 @@ BEGIN
                 construction,
                 vf,
                 vt,
-                ST_AsMVTGeom(ST_Simplify(geom, simplify_tol), bounds, 4096, 16, true) AS geom
+                ST_AsMVTGeom(ST_Simplify(geom, simplify_tol), bounds, 4096, buf, true) AS geom
             FROM filtered
             ORDER BY max_voltage NULLS FIRST
         ) q
@@ -63,8 +64,8 @@ BEGIN
         RETURN mvt;
     END IF;
 
-    simplify_tol := CASE WHEN z <= 10 THEN mvt_unit ELSE 0.0 END;
-    buf          := CASE WHEN z <= 11 THEN 32 ELSE 64 END;
+    simplify_tol := power_line_simplify_tol(z, mvt_unit);
+    buf          := power_line_buffer(z);
 
     WITH filtered AS (
         -- z8-z11: matches power_line_history_40kv_idx
@@ -148,39 +149,20 @@ BEGIN
               OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 30000000)
           )
         UNION ALL
-        -- z10-z12: matches power_point_history_major_idx (skips 100M+ equipment nodes)
+        -- z10-z12: matches power_point_history_major_idx (skips 44M+ equipment nodes)
         SELECT p.*
         FROM power_point_history p
         WHERE z BETWEEN 10 AND 12
           AND p.geom && bounds
           AND p.kind IN ('substation', 'plant', 'generator')
-          AND (
-              (p.kind = 'substation' AND (z >= 12 OR COALESCE(p.substation, '') <> 'minor_distribution'))
-              OR (p.kind = 'plant' AND (
-                  z >= 12
-                  OR (z = 11 AND p.capacity IS NOT NULL)
-                  OR (z = 10 AND p.capacity > 30000000)
-              ))
-              OR (p.kind = 'generator' AND COALESCE(p.fuel, '') <> 'solar' AND (
-                  COALESCE(p.capacity, power_default_generator_capacity(p.fuel))
-                      >= CASE WHEN z < 12 THEN 1000000 ELSE 100000 END
-              ))
-          )
+          AND power_point_visible_z10(z, p.kind, p.substation, p.fuel, p.capacity)
         UNION ALL
         -- z13-z14: matches power_point_history_geom_idx (adds towers, converters, poles, substation equipment)
         SELECT p.*
         FROM power_point_history p
         WHERE z >= 13
           AND p.geom && bounds
-          AND (
-              p.kind IN ('substation', 'plant')
-              OR (p.kind = 'generator' AND COALESCE(p.fuel, '') <> 'solar' AND (
-                  z >= 14
-                  OR COALESCE(p.capacity, power_default_generator_capacity(p.fuel)) >= 100000
-              ))
-              OR p.kind IN ('tower', 'converter')
-              OR (z >= 14 AND p.kind IN ('pole', 'portal', 'switch', 'transformer', 'compensator'))
-          )
+          AND power_point_visible_z10(z, p.kind, p.substation, p.fuel, p.capacity)
     )
     SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
     FROM (
@@ -232,10 +214,7 @@ BEGIN
            AND p.vf = poly.vf
            AND p.vt = poly.vt
         WHERE poly.geom && bounds
-          AND (
-              poly.kind IN ('substation', 'plant')
-              OR (z >= 13 AND poly.kind = 'generator')
-          )
+          AND power_polygon_visible(z, poly.kind)
     )
     SELECT
         (
@@ -254,7 +233,7 @@ BEGIN
                         (poly).geom,
                         bounds,
                         4096,
-                        CASE WHEN (poly).kind = 'generator' THEN 32 ELSE 2 END,
+                        power_polygon_buffer((poly).kind),
                         true
                     ) AS geom
                 FROM polys
@@ -306,7 +285,7 @@ BEGIN
     END IF;
 
     bounds   := ST_TileEnvelope(z, x, y);
-    mvt_unit := 40075016.68557849 / (4096.0 * (1 << z));
+    mvt_unit := power_mvt_unit(z);
 
     RETURN COALESCE(power_history_tile_lines(z, bounds, mvt_unit), ''::bytea)
         || COALESCE(power_history_tile_points(z, bounds), ''::bytea)

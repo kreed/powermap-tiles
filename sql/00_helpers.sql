@@ -1,5 +1,51 @@
 -- Shared inlineable SQL helpers used by both live (03_tile_function.sql)
--- and historical (history/03_tile_function.sql) MVT tile functions.
+-- and historical (04_history_tile_function.sql) MVT tile functions.
+--
+-- All helpers are LANGUAGE sql IMMUTABLE so PostgreSQL inlines them at plan
+-- time with zero call overhead while partial-index predicates stay literal in
+-- each caller's WHERE clause.
+
+-- Web Mercator meters per MVT coordinate unit (extent = 4096).
+CREATE OR REPLACE FUNCTION power_mvt_unit(z integer)
+RETURNS double precision
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT 40075016.68557849 / (4096.0 * (1 << z));
+$$;
+
+-- Line simplification tolerance (Web Mercator meters) by zoom tier.
+CREATE OR REPLACE FUNCTION power_line_simplify_tol(
+    z integer,
+    mvt_unit double precision
+)
+RETURNS double precision
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE
+        WHEN z <= 4  THEN 2.0 * mvt_unit
+        WHEN z <= 7  THEN 1.5 * mvt_unit
+        WHEN z <= 10 THEN mvt_unit
+        ELSE 0.0
+    END;
+$$;
+
+-- Line MVT tile-clipping buffer (in 4096-extent units) by zoom tier.
+CREATE OR REPLACE FUNCTION power_line_buffer(z integer)
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE
+        WHEN z <= 7  THEN 16
+        WHEN z <= 11 THEN 32
+        ELSE 64
+    END;
+$$;
 
 -- Fallback generator capacity (Watts) when OSM omits generator:output:electricity at z10-z13.
 CREATE OR REPLACE FUNCTION power_default_generator_capacity(fuel text)
@@ -12,8 +58,8 @@ AS $$
         WHEN 'nuclear'    THEN 500000000::bigint
         WHEN 'coal'       THEN 100000000::bigint
         WHEN 'gas'        THEN  50000000::bigint
-        WHEN 'oil'        THEN  10000000::bigint
-        WHEN 'geothermal' THEN  10000000::bigint
+        WHEN 'oil'        THEN  50000000::bigint
+        WHEN 'geothermal' THEN  50000000::bigint
         WHEN 'wind'       THEN   2000000::bigint
         WHEN 'hydro'      THEN    500000::bigint
         WHEN 'biomass'    THEN    500000::bigint
@@ -22,4 +68,58 @@ AS $$
         WHEN 'battery'    THEN    100000::bigint
         ELSE 0::bigint
     END;
+$$;
+
+-- Shared z10-z14 point visibility rules across substations, plants, non-solar
+-- generators, and line/substation equipment.
+CREATE OR REPLACE FUNCTION power_point_visible_z10(
+    z integer,
+    kind text,
+    substation text,
+    fuel text,
+    capacity bigint
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT
+        (kind = 'substation' AND (z >= 12 OR COALESCE(substation, '') <> 'minor_distribution'))
+        OR (kind = 'plant' AND (
+            z >= 12
+            OR (z = 11 AND capacity IS NOT NULL)
+            OR (z = 10 AND capacity > 30000000)
+        ))
+        OR (kind = 'generator' AND COALESCE(fuel, '') <> 'solar' AND (
+            z >= 14
+            OR COALESCE(capacity, power_default_generator_capacity(fuel))
+                >= CASE WHEN z < 12 THEN 1000000 ELSE 100000 END
+        ))
+        OR (z >= 13 AND kind IN ('tower', 'converter'))
+        OR (z >= 14 AND kind IN ('pole', 'portal', 'switch', 'transformer', 'compensator'));
+$$;
+
+-- Shared z11-z14 polygon visibility rules (substations/plants at z11+, solar polygons at z13+).
+CREATE OR REPLACE FUNCTION power_polygon_visible(
+    z integer,
+    kind text
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT kind IN ('substation', 'plant')
+        OR (z >= 13 AND kind = 'generator');
+$$;
+
+-- Polygon MVT tile-clipping buffer (solar arrays keep 32 for fill-outline-color).
+CREATE OR REPLACE FUNCTION power_polygon_buffer(kind text)
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE WHEN kind = 'generator' THEN 32 ELSE 2 END;
 $$;
