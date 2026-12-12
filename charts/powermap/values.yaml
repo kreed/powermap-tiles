@@ -85,7 +85,9 @@ history:
   pbfUrl: "https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf"
   scratch:
     # Scratch volume for history-latest.osm.pbf (~155 GB) + filtered .osh.pbf + TSVs.
-    # Set storageClass (or existingClaim) to back /scratch with a PVC instead of emptyDir.
+    # Set storageClass to provision a per-Job generic ephemeral CSI volume (reclaimed when
+    # the Job exits, and never blocks Helm wait on WaitForFirstConsumer storage classes),
+    # or existingClaim to mount a pre-created PVC; otherwise falls back to emptyDir.
     existingClaim: ""
     storageClass: ""
     size: 200Gi
