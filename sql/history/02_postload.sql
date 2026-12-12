@@ -1,46 +1,116 @@
--- Post-COPY spatial indexes and low-zoom generalized materialized view for
--- historical power intervals. Mirrors sql/01_indexes.sql and sql/02_lowzoom.sql.
--- squawk-ignore-file require-concurrent-index-creation
+-- Post-COPY geometry normalization, polygon label refinement, partial spatial indexes,
+-- low-zoom materialized view, and LOGGED conversion on `*_next` staging tables.
+-- Mirrors sql/01_indexes.sql and sql/02_lowzoom.sql.
+-- squawk-ignore-file require-concurrent-index-creation,prefer-robust-stmts
 
-CREATE INDEX IF NOT EXISTS power_line_history_geom_idx
-    ON power_line_history USING gist (geom);
+CREATE OR REPLACE FUNCTION power_safe_build_area(g geometry)
+RETURNS geometry
+LANGUAGE plpgsql
+IMMUTABLE
+STRICT
+PARALLEL SAFE
+AS $$
+BEGIN
+    RETURN COALESCE(
+        ST_Multi(ST_BuildArea(ST_UnaryUnion(g))),
+        ST_GeomFromText('MULTIPOLYGON EMPTY', 3857)
+    );
+EXCEPTION WHEN OTHERS THEN
+    RETURN ST_GeomFromText('MULTIPOLYGON EMPTY', 3857);
+END;
+$$;
 
-CREATE INDEX IF NOT EXISTS power_point_history_z5_idx
-    ON power_point_history USING gist (geom)
+-- Assemble multipolygon relation member ways into MultiPolygons via ST_BuildArea,
+-- and repair any self-intersecting closed-way rings before spatial indexing.
+UPDATE power_polygon_history_next
+SET geom = power_safe_build_area(geom)
+WHERE GeometryType(geom) = 'MULTILINESTRING';
+
+UPDATE power_polygon_history_next
+SET geom = COALESCE(
+    ST_Multi(ST_CollectionExtract(ST_MakeValid(geom), 3)),
+    ST_GeomFromText('MULTIPOLYGON EMPTY', 3857)
+)
+WHERE GeometryType(geom) IN ('POLYGON', 'MULTIPOLYGON')
+  AND NOT ST_IsValid(geom);
+
+DELETE FROM power_polygon_history_next
+WHERE ST_IsEmpty(geom)
+   OR GeometryType(geom) NOT IN ('POLYGON', 'MULTIPOLYGON');
+
+-- Partial btree index for polygon->point metadata joins & label refinement
+-- (excludes high-volume tower/pole equipment rows).
+CREATE INDEX power_point_history_next_join_idx
+    ON power_point_history_next (osm_type, osm_id, vf, vt)
+    WHERE kind IN ('substation', 'plant', 'generator');
+
+-- Refine label points for substation & plant polygons using ST_PointOnSurface
+-- (single polygons) / ST_Centroid (multi-parcel MultiPolygons), matching flex/power.lua.
+UPDATE power_point_history_next p
+SET geom = CASE
+    WHEN ST_NumGeometries(poly.geom) = 1 THEN ST_PointOnSurface(poly.geom)
+    ELSE ST_Centroid(poly.geom)
+END
+FROM power_polygon_history_next poly
+WHERE p.kind IN ('substation', 'plant')
+  AND poly.kind IN ('substation', 'plant')
+  AND p.osm_type = poly.osm_type
+  AND p.osm_id = poly.osm_id
+  AND p.vf = poly.vf
+  AND p.vt = poly.vt;
+
+-- Spatial indexes matching power_history_tile's zoom-tiered queries
+CREATE INDEX power_line_history_next_40kv_idx
+    ON power_line_history_next USING gist (geom)
+    WHERE kind IN ('line', 'cable')
+      AND (max_voltage IS NULL OR max_voltage >= 40000 OR is_dc);
+
+CREATE INDEX power_line_history_next_geom_idx
+    ON power_line_history_next USING gist (geom);
+
+CREATE INDEX power_point_history_next_z5_idx
+    ON power_point_history_next USING gist (geom)
     WHERE (kind = 'substation' AND (max_voltage >= 200000 OR is_dc))
        OR (kind = 'plant' AND capacity > 300000000);
 
-CREATE INDEX IF NOT EXISTS power_point_history_z8_idx
-    ON power_point_history USING gist (geom)
+CREATE INDEX power_point_history_next_z8_idx
+    ON power_point_history_next USING gist (geom)
     WHERE (kind = 'substation' AND (max_voltage >= 40000 OR is_dc))
        OR (kind = 'plant' AND capacity > 30000000);
 
-CREATE INDEX IF NOT EXISTS power_point_history_geom_idx
-    ON power_point_history USING gist (geom);
+-- Keeps z10-z12 point queries isolated from 100M+ tower/pole equipment nodes
+CREATE INDEX power_point_history_next_major_idx
+    ON power_point_history_next USING gist (geom)
+    WHERE kind IN ('substation', 'plant', 'generator');
+
+CREATE INDEX power_point_history_next_geom_idx
+    ON power_point_history_next USING gist (geom);
+
+CREATE INDEX power_polygon_history_next_geom_idx
+    ON power_polygon_history_next USING gist (geom);
 
 -- Generalized z0-z7 transmission + unknown-voltage corridors grouped by
 -- visual attributes + [vf, vt) so adjacent ways from the same day merge via
 -- ST_LineMerge before simplification and subdivision.
-CREATE MATERIALIZED VIEW IF NOT EXISTS power_line_history_lowzoom AS
+CREATE MATERIALIZED VIEW power_line_history_lowzoom_next AS
 WITH merged AS (
     SELECT
         l.kind,
         l.max_voltage,
         l.is_dc,
         l.construction,
-        l.disused,
         l.vf,
         l.vt,
         (ST_Dump(ST_LineMerge(ST_Collect(l.geom)))).geom AS geom
-    FROM power_line_history l
+    FROM power_line_history_next l
     WHERE l.kind IN ('line', 'cable')
-      AND (l.max_voltage IS NULL OR l.max_voltage >= 40000)
+      AND (l.max_voltage IS NULL OR l.max_voltage >= 40000 OR l.is_dc)
+      AND NOT l.disused
     GROUP BY
         l.kind,
         l.max_voltage,
         l.is_dc,
         l.construction,
-        l.disused,
         l.vf,
         l.vt,
         floor(ST_X(ST_StartPoint(l.geom)) / 500000),
@@ -52,7 +122,6 @@ subdivided AS (
         max_voltage,
         is_dc,
         construction,
-        disused,
         vf,
         vt,
         ST_Length(geom) AS line_length,
@@ -69,7 +138,6 @@ SELECT
     max_voltage,
     is_dc,
     construction,
-    disused,
     vf,
     vt,
     line_length,
@@ -77,13 +145,19 @@ SELECT
 FROM subdivided
 WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom);
 
-CREATE INDEX IF NOT EXISTS power_line_history_lowzoom_z0_idx
-    ON power_line_history_lowzoom USING gist (geom)
+CREATE INDEX power_line_history_lowzoom_next_z0_idx
+    ON power_line_history_lowzoom_next USING gist (geom)
     WHERE max_voltage >= 200000 OR is_dc;
 
-CREATE INDEX IF NOT EXISTS power_line_history_lowzoom_z5_idx
-    ON power_line_history_lowzoom USING gist (geom);
+CREATE INDEX power_line_history_lowzoom_next_z5_idx
+    ON power_line_history_lowzoom_next USING gist (geom);
 
-ANALYZE power_line_history;
-ANALYZE power_point_history;
-ANALYZE power_line_history_lowzoom;
+-- Persist tables across Postgres restarts/upgrades before swapping live.
+ALTER TABLE power_line_history_next SET LOGGED;
+ALTER TABLE power_point_history_next SET LOGGED;
+ALTER TABLE power_polygon_history_next SET LOGGED;
+
+ANALYZE power_line_history_next;
+ANALYZE power_point_history_next;
+ANALYZE power_polygon_history_next;
+ANALYZE power_line_history_lowzoom_next;

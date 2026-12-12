@@ -37,7 +37,7 @@ struct MulticallCli {
 enum MulticallCommand {
     /// Bootstrap, minutely OSM replication, and low-zoom refresh daemon
     Worker(powermap_worker::CliArgs),
-    /// OSM full-history (.osh.pbf) to PostGIS + Martin PMTiles + R2 ETL
+    /// OSM full-history (.osh.pbf) to PostGIS ETL
     History(powermap_history::CliArgs),
 }
 
@@ -134,7 +134,7 @@ mod tests {
         let m_hist = MulticallCli::try_parse_from([
             "powermap",
             "history",
-            "export",
+            "load",
             "--database-url",
             "postgres://u:p@h/db",
         ])
@@ -143,14 +143,14 @@ mod tests {
 
         let direct_hist = powermap_history::Cli::try_parse_from([
             "powermap-history",
-            "export",
+            "load",
             "--database-url",
             "postgres://u:p@h/db",
         ])
         .unwrap();
         assert!(matches!(
             direct_hist.args.command,
-            powermap_history::Command::Export { .. }
+            powermap_history::Command::Load { .. }
         ));
     }
 }

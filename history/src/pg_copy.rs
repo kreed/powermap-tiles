@@ -1,29 +1,35 @@
 //! PostgreSQL `COPY` TEXT serialization with Web Mercator (EPSG:3857) hex EWKB geometries.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use crate::dedup::{EmittedInterval, Geom};
-use crate::power::PowerKind;
+use crate::power::{ParsedPower, PowerKind};
 
 /// Standard WGS84 spherical Mercator (EPSG:3857) semi-major radius in meters.
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
 /// Maximum Web Mercator latitude (~85.05112878° = atan(sinh(pi))).
 const MAX_MERCATOR_LAT: f64 = 85.051_128_779_806_59;
 
-/// Little-endian EWKB header: Point (1) | SRID flag (0x20000000), SRID 3857 (0x00000F11).
+/// Little-endian EWKB headers with SRID 3857 (0x20000000 | type, SRID 0x00000F11).
 const EWKB_POINT_3857_HEX: &str = "0101000020110F0000";
-/// Little-endian EWKB header: LineString (2) | SRID flag (0x20000000), SRID 3857 (0x00000F11).
 const EWKB_LINESTRING_3857_HEX: &str = "0102000020110F0000";
+const EWKB_POLYGON_3857_HEX: &str = "0103000020110F0000";
+const EWKB_MULTILINESTRING_3857_HEX: &str = "0105000020110F0000";
+/// Child LineString header inside MultiLineString (no SRID flag).
+const EWKB_LINESTRING_CHILD_HEX: &str = "0102000000";
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 pub const LINES_TSV_NAME: &str = "power_line_history.tsv";
 pub const POINTS_TSV_NAME: &str = "power_point_history.tsv";
+pub const POLYGONS_TSV_NAME: &str = "power_polygon_history.tsv";
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct EmitCounts {
     pub lines: u64,
     pub points: u64,
+    pub polygons: u64,
 }
 
 /// Project WGS84 `(lat_e7, lon_e7)` into EPSG:3857 Web Mercator meters `(x, y)`.
@@ -56,13 +62,43 @@ fn write_ewkb_point<W: Write>(w: &mut W, lat_e7: i32, lon_e7: i32) -> io::Result
     write_hex_bytes(w, &y.to_le_bytes())
 }
 
-fn write_ewkb_linestring<W: Write>(w: &mut W, pts: &[(i32, i32)]) -> io::Result<()> {
-    w.write_all(EWKB_LINESTRING_3857_HEX.as_bytes())?;
-    write_hex_bytes(w, &(pts.len() as u32).to_le_bytes())?;
+fn write_ewkb_points<W: Write>(w: &mut W, pts: &[(i32, i32)]) -> io::Result<()> {
     for &(lat_e7, lon_e7) in pts {
         let (x, y) = project_3857(lat_e7, lon_e7);
         write_hex_bytes(w, &x.to_le_bytes())?;
         write_hex_bytes(w, &y.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn write_ewkb_linestring<W: Write>(w: &mut W, pts: &[(i32, i32)]) -> io::Result<()> {
+    w.write_all(EWKB_LINESTRING_3857_HEX.as_bytes())?;
+    write_hex_bytes(w, &(pts.len() as u32).to_le_bytes())?;
+    write_ewkb_points(w, pts)
+}
+
+fn write_ewkb_polygon<W: Write>(w: &mut W, ring: &[(i32, i32)]) -> io::Result<()> {
+    let needs_close = ring.first() != ring.last();
+    let count = ring.len() + usize::from(needs_close);
+    w.write_all(EWKB_POLYGON_3857_HEX.as_bytes())?;
+    write_hex_bytes(w, &1u32.to_le_bytes())?;
+    write_hex_bytes(w, &(count as u32).to_le_bytes())?;
+    write_ewkb_points(w, ring)?;
+    if needs_close && let Some(&(lat_e7, lon_e7)) = ring.first() {
+        let (x, y) = project_3857(lat_e7, lon_e7);
+        write_hex_bytes(w, &x.to_le_bytes())?;
+        write_hex_bytes(w, &y.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn write_ewkb_multilinestring<W: Write>(w: &mut W, lines: &[Vec<(i32, i32)>]) -> io::Result<()> {
+    w.write_all(EWKB_MULTILINESTRING_3857_HEX.as_bytes())?;
+    write_hex_bytes(w, &(lines.len() as u32).to_le_bytes())?;
+    for pts in lines {
+        w.write_all(EWKB_LINESTRING_CHILD_HEX.as_bytes())?;
+        write_hex_bytes(w, &(pts.len() as u32).to_le_bytes())?;
+        write_ewkb_points(w, pts)?;
     }
     Ok(())
 }
@@ -85,6 +121,17 @@ fn write_pg_opt_i64<W: Write>(w: &mut W, v: Option<i64>) -> io::Result<()> {
     }
 }
 
+fn write_pg_int4_array<W: Write>(w: &mut W, vals: &[i32]) -> io::Result<()> {
+    w.write_all(b"{")?;
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            w.write_all(b",")?;
+        }
+        write!(w, "{v}")?;
+    }
+    w.write_all(b"}")
+}
+
 fn write_pg_opt_text<W: Write>(w: &mut W, v: Option<&str>) -> io::Result<()> {
     let Some(s) = v else {
         return w.write_all(b"\\N");
@@ -105,68 +152,250 @@ fn write_pg_opt_text<W: Write>(w: &mut W, v: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
-/// Pair of buffered writers emitting PostgreSQL `COPY` TSV streams for
-/// `power_line_history` and `power_point_history`.
-pub struct CopyWriters<WL: Write, WP: Write> {
-    pub lines: WL,
-    pub points: WP,
+fn json_escape(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
-impl<WL: Write, WP: Write> CopyWriters<WL, WP> {
+fn format_refs_json(refs: &BTreeMap<String, String>) -> Option<String> {
+    if refs.is_empty() {
+        return None;
+    }
+    let mut out = String::from("{");
+    for (i, (k, v)) in refs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_escape(k, &mut out);
+        out.push(':');
+        json_escape(v, &mut out);
+    }
+    out.push('}');
+    Some(out)
+}
+
+/// Triple of buffered writers emitting PostgreSQL `COPY` TSV streams for
+/// `power_line_history`, `power_point_history`, and `power_polygon_history`.
+pub struct CopyWriters<WL: Write, WP: Write, WG: Write> {
+    pub lines: WL,
+    pub points: WP,
+    pub polygons: WG,
+}
+
+impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
+    fn write_point_row(
+        &mut self,
+        osm_type: char,
+        osm_id: i64,
+        iv: &EmittedInterval,
+        coord: (i32, i32),
+    ) -> io::Result<()> {
+        let p = &iv.feature.power;
+        let sub = if p.kind == PowerKind::Substation {
+            p.substation.as_deref()
+        } else {
+            None
+        };
+        let is_gen = matches!(p.kind, PowerKind::Plant | PowerKind::Generator);
+        let fuel = if is_gen { p.fuel.as_deref() } else { None };
+        let cap = if is_gen { p.capacity } else { None };
+        let cap_pretty = if is_gen {
+            p.capacity_pretty.as_deref()
+        } else {
+            None
+        };
+        let refs_json = format_refs_json(&p.refs);
+
+        // Columns: osm_type, osm_id, kind, substation, construction, disused,
+        //          max_voltage, voltage_pretty, frequency, is_dc,
+        //          fuel, capacity, capacity_pretty,
+        //          name, ref, refs, operator, operator_wikidata, wikidata, wikipedia, website,
+        //          vf, vt, geom
+        write!(self.points, "{osm_type}\t{osm_id}\t{}\t", p.kind.as_str())?;
+        write_pg_opt_text(&mut self.points, sub)?;
+        self.points.write_all(b"\t")?;
+        write_pg_bool(&mut self.points, p.construction)?;
+        self.points.write_all(b"\t")?;
+        write_pg_bool(&mut self.points, p.disused)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_i32(&mut self.points, p.max_voltage)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.voltage_pretty.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.frequency.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_bool(&mut self.points, p.is_dc)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, fuel)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_i64(&mut self.points, cap)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, cap_pretty)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.name.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.ref_tag.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, refs_json.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.operator.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.operator_wikidata.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.wikidata.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.wikipedia.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.website.as_deref())?;
+        write!(self.points, "\t{}\t{}\t", iv.vf, iv.vt)?;
+        write_ewkb_point(&mut self.points, coord.0, coord.1)?;
+        self.points.write_all(b"\n")
+    }
+
+    fn write_polygon_prefix(
+        &mut self,
+        osm_type: char,
+        osm_id: i64,
+        p: &ParsedPower,
+        vf: u32,
+        vt: u32,
+    ) -> io::Result<()> {
+        let sub = if p.kind == PowerKind::Substation {
+            p.substation.as_deref()
+        } else {
+            None
+        };
+        let fuel = if matches!(p.kind, PowerKind::Plant | PowerKind::Generator) {
+            p.fuel.as_deref()
+        } else {
+            None
+        };
+        // Columns: osm_type, osm_id, kind, substation, fuel, construction, disused, vf, vt, geom
+        write!(self.polygons, "{osm_type}\t{osm_id}\t{}\t", p.kind.as_str())?;
+        write_pg_opt_text(&mut self.polygons, sub)?;
+        self.polygons.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.polygons, fuel)?;
+        self.polygons.write_all(b"\t")?;
+        write_pg_bool(&mut self.polygons, p.construction)?;
+        self.polygons.write_all(b"\t")?;
+        write_pg_bool(&mut self.polygons, p.disused)?;
+        write!(self.polygons, "\t{vf}\t{vt}\t")
+    }
+
     pub fn write_interval(
         &mut self,
+        osm_type: char,
+        osm_id: i64,
         iv: &EmittedInterval,
         counts: &mut EmitCounts,
     ) -> io::Result<()> {
         let p = &iv.feature.power;
         match &iv.feature.geom {
             Geom::LineString(pts) => {
-                // Columns: kind, construction, disused, max_voltage, is_dc, vf, vt, geom
-                self.lines.write_all(p.kind.as_str().as_bytes())?;
+                let refs_json = format_refs_json(&p.refs);
+                // Columns: osm_id, kind, line_subtype, location, construction, disused,
+                //          voltages, max_voltage, voltage_pretty, frequency, is_dc,
+                //          cables, circuits, name, ref, refs,
+                //          operator, operator_wikidata, wikidata, wikipedia, website,
+                //          vf, vt, geom
+                write!(self.lines, "{osm_id}\t{}\t", p.kind.as_str())?;
+                write_pg_opt_text(&mut self.lines, p.line_subtype.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.location.as_deref())?;
                 self.lines.write_all(b"\t")?;
                 write_pg_bool(&mut self.lines, p.construction)?;
                 self.lines.write_all(b"\t")?;
                 write_pg_bool(&mut self.lines, p.disused)?;
                 self.lines.write_all(b"\t")?;
+                write_pg_int4_array(&mut self.lines, &p.voltages)?;
+                self.lines.write_all(b"\t")?;
                 write_pg_opt_i32(&mut self.lines, p.max_voltage)?;
                 self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.voltage_pretty.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.frequency.as_deref())?;
+                self.lines.write_all(b"\t")?;
                 write_pg_bool(&mut self.lines, p.is_dc)?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.cables.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.circuits.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.name.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.ref_tag.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, refs_json.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.operator.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.operator_wikidata.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.wikidata.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.wikipedia.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.website.as_deref())?;
                 write!(self.lines, "\t{}\t{}\t", iv.vf, iv.vt)?;
                 write_ewkb_linestring(&mut self.lines, pts)?;
                 self.lines.write_all(b"\n")?;
                 counts.lines += 1;
             }
             Geom::Point(lat_e7, lon_e7) => {
-                // Columns: kind, substation, construction, disused, max_voltage, is_dc,
-                //          fuel, capacity, vf, vt, geom
-                let sub = if p.kind == PowerKind::Substation {
-                    p.substation.as_deref()
-                } else {
-                    None
-                };
-                let is_gen = matches!(p.kind, PowerKind::Plant | PowerKind::Generator);
-                let fuel = if is_gen { p.fuel.as_deref() } else { None };
-                let cap = if is_gen { p.capacity } else { None };
-
-                self.points.write_all(p.kind.as_str().as_bytes())?;
-                self.points.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.points, sub)?;
-                self.points.write_all(b"\t")?;
-                write_pg_bool(&mut self.points, p.construction)?;
-                self.points.write_all(b"\t")?;
-                write_pg_bool(&mut self.points, p.disused)?;
-                self.points.write_all(b"\t")?;
-                write_pg_opt_i32(&mut self.points, p.max_voltage)?;
-                self.points.write_all(b"\t")?;
-                write_pg_bool(&mut self.points, p.is_dc)?;
-                self.points.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.points, fuel)?;
-                self.points.write_all(b"\t")?;
-                write_pg_opt_i64(&mut self.points, cap)?;
-                write!(self.points, "\t{}\t{}\t", iv.vf, iv.vt)?;
-                write_ewkb_point(&mut self.points, *lat_e7, *lon_e7)?;
-                self.points.write_all(b"\n")?;
+                self.write_point_row(osm_type, osm_id, iv, (*lat_e7, *lon_e7))?;
                 counts.points += 1;
+            }
+            Geom::AreaWay {
+                label,
+                ring,
+                emit_point,
+                emit_polygon,
+            } => {
+                if *emit_point || *emit_polygon {
+                    // Always emit matching point row when polygon is emitted so polygon->point
+                    // metadata joins succeed (solar generator points are filtered out of power-point MVT).
+                    self.write_point_row(osm_type, osm_id, iv, *label)?;
+                    counts.points += 1;
+                }
+                if *emit_polygon {
+                    self.write_polygon_prefix(osm_type, osm_id, p, iv.vf, iv.vt)?;
+                    write_ewkb_polygon(&mut self.polygons, ring)?;
+                    self.polygons.write_all(b"\n")?;
+                    counts.polygons += 1;
+                }
+            }
+            Geom::AreaRelation {
+                label,
+                rings,
+                emit_point,
+                emit_polygon,
+            } => {
+                if *emit_point || *emit_polygon {
+                    self.write_point_row(osm_type, osm_id, iv, *label)?;
+                    counts.points += 1;
+                }
+                if *emit_polygon && !rings.is_empty() {
+                    self.write_polygon_prefix(osm_type, osm_id, p, iv.vf, iv.vt)?;
+                    write_ewkb_multilinestring(&mut self.polygons, rings)?;
+                    self.polygons.write_all(b"\n")?;
+                    counts.polygons += 1;
+                }
             }
         }
         Ok(())
@@ -174,7 +403,8 @@ impl<WL: Write, WP: Write> CopyWriters<WL, WP> {
 
     pub fn flush(&mut self) -> io::Result<()> {
         self.lines.flush()?;
-        self.points.flush()
+        self.points.flush()?;
+        self.polygons.flush()
     }
 }
 
@@ -182,24 +412,24 @@ impl<WL: Write, WP: Write> CopyWriters<WL, WP> {
 mod tests {
     use super::*;
     use crate::dedup::VisualFeature;
-    use crate::power::ParsedPower;
+    use crate::power::parse_power_tags;
 
     #[test]
     fn projects_origin_and_austin_to_web_mercator() {
         let (x0, y0) = project_3857(0, 0);
         assert!(x0.abs() < 1e-6 && y0.abs() < 1e-6);
 
-        // Austin, TX (30.2672, -97.7431) -> (-10880712.92, 3537942.36)
         let (x, y) = project_3857(302_672_000, -977_431_000);
         assert!((x - (-10_880_712.92)).abs() < 1.0, "x={x}");
         assert!((y - 3_537_942.36).abs() < 1.0, "y={y}");
     }
 
     #[test]
-    fn formats_line_and_point_copy_rows() {
+    fn formats_line_point_and_polygon_copy_rows() {
         let mut writers = CopyWriters {
             lines: Vec::new(),
             points: Vec::new(),
+            polygons: Vec::new(),
         };
         let mut counts = EmitCounts::default();
 
@@ -207,83 +437,96 @@ mod tests {
             vf: 1_400_000_000,
             vt: 4_102_444_800,
             feature: VisualFeature {
-                power: ParsedPower {
-                    kind: PowerKind::Line,
-                    max_voltage: Some(345_000),
-                    is_dc: false,
-                    construction: false,
-                    disused: false,
-                    substation: None,
-                    fuel: None,
-                    capacity: None,
-                },
+                power: parse_power_tags([
+                    ("power", "line"),
+                    ("voltage", "345000;138000"),
+                    ("circuits", "2"),
+                    ("cables", "6"),
+                    ("operator", "Oncor"),
+                    ("ref:US:EIA", "123"),
+                ])
+                .unwrap(),
                 geom: Geom::LineString(vec![(0, 0), (10_000_000, 10_000_000)]),
             },
         };
-        writers.write_interval(&line_iv, &mut counts).unwrap();
+        writers
+            .write_interval('W', 42, &line_iv, &mut counts)
+            .unwrap();
 
-        let plant_iv = EmittedInterval {
+        let poly_iv = EmittedInterval {
             vf: 1_500_000_000,
             vt: 1_600_000_000,
             feature: VisualFeature {
-                power: ParsedPower {
-                    kind: PowerKind::Plant,
-                    max_voltage: None,
-                    is_dc: false,
-                    construction: true,
-                    disused: false,
-                    substation: None,
-                    fuel: Some("solar".to_string()),
-                    capacity: Some(150_000_000),
+                power: parse_power_tags([
+                    ("power", "construction"),
+                    ("construction", "plant"),
+                    ("name", "Solar Park"),
+                    ("plant:source", "solar"),
+                    ("plant:output:electricity", "150 MW"),
+                ])
+                .unwrap(),
+                geom: Geom::AreaWay {
+                    label: (0, 0),
+                    ring: vec![(0, 0), (0, 1000), (1000, 1000), (0, 0)],
+                    emit_point: true,
+                    emit_polygon: true,
                 },
-                geom: Geom::Point(0, 0),
             },
         };
-        writers.write_interval(&plant_iv, &mut counts).unwrap();
+        writers
+            .write_interval('W', 99, &poly_iv, &mut counts)
+            .unwrap();
 
         assert_eq!(counts.lines, 1);
         assert_eq!(counts.points, 1);
+        assert_eq!(counts.polygons, 1);
 
         let line_row = String::from_utf8(writers.lines).unwrap();
         let lcols: Vec<&str> = line_row.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(lcols.len(), 8);
-        assert_eq!(
-            &lcols[..7],
-            ["line", "f", "f", "345000", "f", "1400000000", "4102444800"]
-        );
-        // Header (18 hex chars) + count=2 (8 hex chars) + 2 points * 32 hex chars = 90 hex chars
-        assert!(lcols[7].starts_with("0102000020110F000002000000"));
-        assert_eq!(lcols[7].len(), 18 + 8 + 2 * 32);
+        assert_eq!(lcols.len(), 24);
+        assert_eq!(lcols[0], "42");
+        assert_eq!(lcols[1], "line");
+        assert_eq!(lcols[6], "{345000,138000}");
+        assert_eq!(lcols[7], "345000");
+        assert_eq!(lcols[8], "345 kV; 138 kV");
+        assert_eq!(lcols[11], "6");
+        assert_eq!(lcols[12], "2");
+        assert_eq!(lcols[15], "{\"US:EIA\":\"123\"}");
+        assert_eq!(lcols[16], "Oncor");
+        assert!(lcols[23].starts_with("0102000020110F000002000000"));
 
         let point_row = String::from_utf8(writers.points).unwrap();
         let pcols: Vec<&str> = point_row.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(pcols.len(), 11);
-        assert_eq!(
-            &pcols[..10],
-            [
-                "plant",
-                "\\N",
-                "t",
-                "f",
-                "\\N",
-                "f",
-                "solar",
-                "150000000",
-                "1500000000",
-                "1600000000"
-            ]
-        );
-        // Origin point: header + 16 zero bytes
-        assert_eq!(
-            pcols[10],
-            "0101000020110F000000000000000000000000000000000000"
-        );
+        assert_eq!(pcols.len(), 24);
+        assert_eq!(pcols[0], "W");
+        assert_eq!(pcols[1], "99");
+        assert_eq!(pcols[2], "plant");
+        assert_eq!(pcols[4], "t");
+        assert_eq!(pcols[10], "solar");
+        assert_eq!(pcols[11], "150000000");
+        assert_eq!(pcols[12], "150 MW");
+        assert_eq!(pcols[13], "Solar Park");
+
+        let poly_row = String::from_utf8(writers.polygons).unwrap();
+        let gcols: Vec<&str> = poly_row.trim_end_matches('\n').split('\t').collect();
+        assert_eq!(gcols.len(), 10);
+        assert_eq!(gcols[0], "W");
+        assert_eq!(gcols[1], "99");
+        assert_eq!(gcols[2], "plant");
+        assert!(gcols[9].starts_with("0103000020110F00000100000004000000"));
     }
 
     #[test]
-    fn escapes_pg_copy_special_characters() {
+    fn escapes_pg_copy_and_json_special_characters() {
         let mut buf = Vec::new();
         write_pg_opt_text(&mut buf, Some("a\\b\tc\nd\re\0f")).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "a\\\\b\\tc\\nd\\ref");
+
+        let mut refs = BTreeMap::new();
+        refs.insert("a\"b".to_owned(), "c\\d\ne".to_owned());
+        assert_eq!(
+            format_refs_json(&refs).as_deref(),
+            Some("{\"a\\\"b\":\"c\\\\d\\ne\"}")
+        );
     }
 }

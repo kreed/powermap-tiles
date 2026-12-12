@@ -13,6 +13,10 @@ pub const MAX_VT_TS: u32 = 4_102_444_800;
 /// Quantization grid for visual geometry deduplication (~111 m at the equator, sub-pixel at z10).
 /// Coordinates are in `1e-7` degrees, so dividing by `10_000` rounds to `1e-3` degrees.
 const QUANTIZE_E7: i32 = 10_000;
+/// Finer quantization grid for polygon rings and high-zoom equipment (~22 m at the equator) so
+/// fence expansions and substation equipment moves show up at z11-z14 while sub-10m aerial
+/// imagery realignments still deduplicate cleanly.
+const FINE_QUANTIZE_E7: i32 = 2_000;
 /// Douglas-Peucker simplification tolerance (~150 m in `1e-7` degrees) applied only to the
 /// visual signature polyline so adding intermediate tower nodes along an unchanged corridor
 /// does not split historical intervals.
@@ -71,31 +75,82 @@ fn simplify_dp(pts: &[(i32, i32)], tol_sq: f64) -> Vec<(i32, i32)> {
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+fn hash_polyline(pts: &[(i32, i32)], q_step: i32, h: &mut DefaultHasher) {
+    let simplified = simplify_dp(pts, SIG_DP_TOL_SQ);
+    let mut prev: Option<(i32, i32)> = None;
+    for (lat, lon) in simplified {
+        let q = (lat / q_step, lon / q_step);
+        if prev != Some(q) {
+            q.hash(h);
+            prev = Some(q);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Geom {
     Point(i32, i32),             // (lat_e7, lon_e7)
     LineString(Vec<(i32, i32)>), // [(lat_e7, lon_e7), ...]
+    /// Closed way area emitting BOTH a label point and a polygon ring.
+    AreaWay {
+        label: (i32, i32),
+        ring: Vec<(i32, i32)>,
+        emit_point: bool,
+        emit_polygon: bool,
+    },
+    /// Multipolygon relation emitting BOTH a label point and raw member linestrings
+    /// (assembled into a MultiPolygon via PostGIS `ST_BuildArea`).
+    AreaRelation {
+        label: (i32, i32),
+        rings: Vec<Vec<(i32, i32)>>,
+        emit_point: bool,
+        emit_polygon: bool,
+    },
 }
 
 impl Geom {
-    fn visual_hash(&self) -> u64 {
+    fn visual_hash(&self, fine_point: bool) -> u64 {
         let mut h = DefaultHasher::new();
         match self {
             Self::Point(lat, lon) => {
+                let q = if fine_point {
+                    FINE_QUANTIZE_E7
+                } else {
+                    QUANTIZE_E7
+                };
                 0u8.hash(&mut h);
-                (lat / QUANTIZE_E7).hash(&mut h);
-                (lon / QUANTIZE_E7).hash(&mut h);
+                (lat / q).hash(&mut h);
+                (lon / q).hash(&mut h);
             }
             Self::LineString(pts) => {
                 1u8.hash(&mut h);
-                let simplified = simplify_dp(pts, SIG_DP_TOL_SQ);
-                let mut prev: Option<(i32, i32)> = None;
-                for (lat, lon) in simplified {
-                    let q = (lat / QUANTIZE_E7, lon / QUANTIZE_E7);
-                    if prev != Some(q) {
-                        q.hash(&mut h);
-                        prev = Some(q);
-                    }
+                hash_polyline(pts, QUANTIZE_E7, &mut h);
+            }
+            Self::AreaWay {
+                ring,
+                emit_point,
+                emit_polygon,
+                ..
+            } => {
+                2u8.hash(&mut h);
+                emit_point.hash(&mut h);
+                emit_polygon.hash(&mut h);
+                hash_polyline(ring, FINE_QUANTIZE_E7, &mut h);
+            }
+            Self::AreaRelation {
+                label,
+                rings,
+                emit_point,
+                emit_polygon,
+            } => {
+                3u8.hash(&mut h);
+                emit_point.hash(&mut h);
+                emit_polygon.hash(&mut h);
+                (label.0 / FINE_QUANTIZE_E7).hash(&mut h);
+                (label.1 / FINE_QUANTIZE_E7).hash(&mut h);
+                rings.len().hash(&mut h);
+                for ring in rings {
+                    hash_polyline(ring, FINE_QUANTIZE_E7, &mut h);
                 }
             }
         }
@@ -106,12 +161,16 @@ impl Geom {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VisualSig {
     kind: PowerKind,
-    max_voltage: Option<i32>,
+    voltages: Vec<i32>,
     is_dc: bool,
     construction: bool,
     disused: bool,
+    circuits: Option<String>,
+    cables: Option<String>,
+    substation: Option<String>,
     fuel: Option<String>,
     capacity: Option<i64>,
+    name: Option<String>,
     geom_hash: u64,
 }
 
@@ -129,13 +188,38 @@ pub struct VisualFeature {
 
 impl VisualFeature {
     fn sig(&self) -> VisualSig {
+        let is_line = self.power.kind.is_line();
         let is_gen = matches!(self.power.kind, PowerKind::Plant | PowerKind::Generator);
+        let is_sub = self.power.kind == PowerKind::Substation;
+        let track_name = matches!(self.power.kind, PowerKind::Plant | PowerKind::Substation);
+        let is_equip = self.power.kind.is_equipment();
         VisualSig {
             kind: self.power.kind,
-            max_voltage: self.power.max_voltage,
-            is_dc: self.power.is_dc,
+            voltages: if is_line {
+                self.power.voltages.clone()
+            } else if is_equip {
+                Vec::new()
+            } else {
+                self.power.max_voltage.into_iter().collect()
+            },
+            is_dc: !is_equip && self.power.is_dc,
             construction: self.power.construction,
             disused: self.power.disused,
+            circuits: if is_line {
+                self.power.circuits.clone()
+            } else {
+                None
+            },
+            cables: if is_line {
+                self.power.cables.clone()
+            } else {
+                None
+            },
+            substation: if is_sub {
+                self.power.substation.clone()
+            } else {
+                None
+            },
             // Fuel & capacity only affect visual styling/zoom thresholds on plants/generators.
             fuel: if is_gen {
                 self.power.fuel.clone()
@@ -143,7 +227,12 @@ impl VisualFeature {
                 None
             },
             capacity: if is_gen { self.power.capacity } else { None },
-            geom_hash: self.geom.visual_hash(),
+            name: if track_name {
+                self.power.name.clone()
+            } else {
+                None
+            },
+            geom_hash: self.geom.visual_hash(is_equip),
         }
     }
 }
@@ -182,7 +271,7 @@ pub fn build_intervals(
             && last.1 == vf
             && last.2 == sig
         {
-            // Visually identical consecutive version: extend the interval and keep the latest geom.
+            // Visually identical consecutive version: extend the interval and keep the latest geom & metadata.
             last.1 = vt;
             last.3 = feat.clone();
         } else {
@@ -225,7 +314,7 @@ mod tests {
 
     fn line_feat(tags: &[(&str, &str)], pts: &[(i32, i32)]) -> VisualFeature {
         let power = parse_power_tags(tags.iter().copied()).unwrap();
-        assert!(power.include_in_history_lines());
+        assert!(power.kind.is_line());
         VisualFeature {
             power,
             geom: Geom::LineString(pts.to_vec()),
@@ -235,7 +324,6 @@ mod tests {
     #[test]
     fn merges_non_visual_edits_splits_voltage_upgrades_and_closes_on_delete() {
         let pts_a = [(300_000_000, -980_000_000), (301_000_000, -981_000_000)];
-        // Adding an intermediate tower node along the same corridor + ~20m nudge quantizes identically
         let pts_nudge = [
             (300_000_200, -980_000_100),
             (300_500_050, -980_500_050),
@@ -243,12 +331,11 @@ mod tests {
         ];
 
         let versions = vec![
-            // Mapped in 2011 (before 2012 start) as bare power=line
             CandidateVer {
                 ts: 1_300_000_000,
                 feature: Some(line_feat(&[("power", "line")], &pts_a)),
             },
-            // Non-visual edit (operator + intermediate tower + 20m nudge) in 2014 -> should merge
+            // Non-visual edit (operator + intermediate tower + 20m nudge) -> merges & keeps operator
             CandidateVer {
                 ts: 1_400_000_000,
                 feature: Some(line_feat(
@@ -256,15 +343,18 @@ mod tests {
                     &pts_nudge,
                 )),
             },
-            // Voltage tagged as 345 kV in 2016 -> new interval (minzoom 0)
+            // Voltage tagged as 345 kV -> new interval
             CandidateVer {
                 ts: 1_460_000_000,
                 feature: Some(line_feat(
-                    &[("power", "line"), ("voltage", "345000")],
+                    &[
+                        ("power", "line"),
+                        ("voltage", "345000"),
+                        ("operator", "ERCOT"),
+                    ],
                     &pts_nudge,
                 )),
             },
-            // Deleted in 2020 -> closes second interval
             CandidateVer {
                 ts: 1_580_000_000,
                 feature: None,
@@ -276,10 +366,44 @@ mod tests {
         assert_eq!(intervals[0].vf, DEFAULT_START_TS);
         assert_eq!(intervals[0].vt, (1_460_000_000 / DAY_SECS) * DAY_SECS);
         assert_eq!(intervals[0].feature.power.max_voltage, None);
+        assert_eq!(
+            intervals[0].feature.power.operator.as_deref(),
+            Some("ERCOT")
+        );
 
         assert_eq!(intervals[1].vf, (1_460_000_000 / DAY_SECS) * DAY_SECS);
         assert_eq!(intervals[1].vt, (1_580_000_000 / DAY_SECS) * DAY_SECS);
         assert_eq!(intervals[1].feature.power.max_voltage, Some(345_000));
+    }
+
+    #[test]
+    fn splits_plant_intervals_on_rename() {
+        let versions = vec![
+            CandidateVer {
+                ts: 1_400_000_000,
+                feature: Some(VisualFeature {
+                    power: parse_power_tags([("power", "plant"), ("name", "Old Plant")]).unwrap(),
+                    geom: Geom::Point(400_000_000, -760_000_000),
+                }),
+            },
+            CandidateVer {
+                ts: 1_700_000_000,
+                feature: Some(VisualFeature {
+                    power: parse_power_tags([("power", "plant"), ("name", "New Plant")]).unwrap(),
+                    geom: Geom::Point(400_000_000, -760_000_000),
+                }),
+            },
+        ];
+        let intervals = build_intervals(&versions, DEFAULT_START_TS, 86_400);
+        assert_eq!(intervals.len(), 2);
+        assert_eq!(
+            intervals[0].feature.power.name.as_deref(),
+            Some("Old Plant")
+        );
+        assert_eq!(
+            intervals[1].feature.power.name.as_deref(),
+            Some("New Plant")
+        );
     }
 
     #[test]
@@ -290,12 +414,10 @@ mod tests {
                 ts: 1_500_000_000,
                 feature: Some(line_feat(&[("power", "line")], &pts)),
             },
-            // Deleted 10 minutes later -> blip dropped
             CandidateVer {
                 ts: 1_500_000_600,
                 feature: None,
             },
-            // Re-added and still live -> kept
             CandidateVer {
                 ts: 1_700_000_000,
                 feature: Some(line_feat(&[("power", "line")], &pts)),

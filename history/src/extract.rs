@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -8,9 +9,9 @@ use osmpbf::{Element, ElementReader, RelMemberType};
 use tracing::info;
 
 use crate::dedup::{CandidateVer, Geom, MAX_VT_TS, VisualFeature, build_intervals};
-use crate::pg_copy::{CopyWriters, EmitCounts, LINES_TSV_NAME, POINTS_TSV_NAME};
+use crate::pg_copy::{CopyWriters, EmitCounts, LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
 use crate::power::{ParsedPower, PowerKind, parse_power_tags};
-use crate::store::{CoordHistoryStore, CoordVer};
+use crate::store::{CoordHistoryStore, CoordVer, WayRingHistoryStore};
 
 /// Window for coalescing rapid node-move bursts (e.g. modified nodes uploaded
 /// seconds after a modified way in the same OSM changeset).
@@ -78,8 +79,6 @@ fn coalesce_eval_times(base_ts: u32, raw_changes: &mut [u32]) -> Vec<(u32, u32)>
     }
     raw_changes.sort_unstable();
 
-    // Group changes separated by <= CHANGESET_BURST_SECS into bursts, taking each
-    // burst's final timestamp so all nodes uploaded in the same changeset settle.
     let mut bursts: Vec<u32> = Vec::new();
     let mut burst_end = raw_changes[0];
     for &t in &raw_changes[1..] {
@@ -95,7 +94,6 @@ fn coalesce_eval_times(base_ts: u32, raw_changes: &mut [u32]) -> Vec<(u32, u32)>
     let mut evals = Vec::with_capacity(bursts.len() + 1);
     let mut idx = 0;
     if bursts[0].saturating_sub(base_ts) <= CHANGESET_BURST_SECS {
-        // Same changeset/session: emit at base_ts using settled post-burst node coords.
         evals.push((base_ts, bursts[0]));
         idx = 1;
     } else {
@@ -141,12 +139,63 @@ fn mean_point(pts: &[(i32, i32)]) -> Option<(i32, i32)> {
     Some(((sum_lat / n) as i32, (sum_lon / n) as i32))
 }
 
-struct Extractor<WL: Write, WP: Write> {
-    out: CopyWriters<WL, WP>,
+/// Fast Pass 0 over the filtered `.osh.pbf`: collect all way IDs referenced by any
+/// `type=multipolygon` power relation so Pass 1 only retains full ring geometries for those ways.
+fn collect_multipolygon_member_ways(input: &Path) -> Result<HashSet<i64>> {
+    let t0 = Instant::now();
+    let reader =
+        ElementReader::from_path(input).with_context(|| format!("opening {}", input.display()))?;
+    let mut member_ways: HashSet<i64> = HashSet::new();
+    let mut mp_rels = 0u64;
+
+    reader.for_each(|element| {
+        let Element::Relation(r) = element else {
+            return;
+        };
+        if !r.info().visible() {
+            return;
+        }
+        let mut is_mp = false;
+        for (k, v) in r.tags() {
+            if k == "type" && v == "multipolygon" {
+                is_mp = true;
+                break;
+            }
+        }
+        if !is_mp {
+            return;
+        }
+        let Some(p) = parse_power_tags(r.tags()) else {
+            return;
+        };
+        if !p.include_in_history_polygons() {
+            return;
+        }
+        mp_rels += 1;
+        for m in r.members() {
+            if m.member_type == RelMemberType::Way {
+                member_ways.insert(m.member_id);
+            }
+        }
+    })?;
+
+    info!(
+        mp_rel_versions = mp_rels,
+        member_ways = member_ways.len(),
+        elapsed_s = t0.elapsed().as_secs(),
+        "Pre-scanned multipolygon relation member ways"
+    );
+    Ok(member_ways)
+}
+
+struct Extractor<WL: Write, WP: Write, WG: Write> {
+    out: CopyWriters<WL, WP, WG>,
     opts: ExtractOpts,
     t0: Instant,
+    mp_member_ways: HashSet<i64>,
     node_store: CoordHistoryStore,
     way_store: CoordHistoryStore,
+    way_ring_store: WayRingHistoryStore,
     nodes_finalized: bool,
     ways_finalized: bool,
     cur_node_id: Option<i64>,
@@ -158,14 +207,16 @@ struct Extractor<WL: Write, WP: Write> {
     stats: ExtractStats,
 }
 
-impl<WL: Write, WP: Write> Extractor<WL, WP> {
-    fn new(out: CopyWriters<WL, WP>, opts: ExtractOpts) -> Self {
+impl<WL: Write, WP: Write, WG: Write> Extractor<WL, WP, WG> {
+    fn new(out: CopyWriters<WL, WP, WG>, opts: ExtractOpts, mp_member_ways: HashSet<i64>) -> Self {
         Self {
             out,
             opts,
             t0: Instant::now(),
+            mp_member_ways,
             node_store: CoordHistoryStore::default(),
             way_store: CoordHistoryStore::default(),
+            way_ring_store: WayRingHistoryStore::default(),
             nodes_finalized: false,
             ways_finalized: false,
             cur_node_id: None,
@@ -229,7 +280,8 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
 
             for iv in build_intervals(&candidates, self.opts.start_ts, self.opts.min_duration_secs)
             {
-                self.out.write_interval(&iv, &mut self.stats.emitted)?;
+                self.out
+                    .write_interval('N', id, &iv, &mut self.stats.emitted)?;
             }
         }
 
@@ -250,6 +302,7 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
             nodes = self.stats.nodes_seen,
             unique_nodes = self.node_store.len_ids(),
             coord_vers = self.node_store.len_vers(),
+            points_emitted_from_nodes = self.stats.emitted.points,
             elapsed_s = self.t0.elapsed().as_secs(),
             "Indexed node coordinate history"
         );
@@ -276,7 +329,14 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
         self.cur_way_vers.sort_unstable_by_key(|v| v.ts);
 
         let has_power = self.cur_way_vers.iter().any(|v| v.power.is_some());
+        let is_mp_member = self.mp_member_ways.contains(&id);
+
         let mut midpoints: Vec<CoordVer> = Vec::with_capacity(self.cur_way_vers.len());
+        let mut ring_vers: Vec<(u32, Vec<(i32, i32)>)> = if is_mp_member {
+            Vec::with_capacity(self.cur_way_vers.len())
+        } else {
+            Vec::new()
+        };
         let mut candidates: Vec<CandidateVer> = if has_power {
             Vec::with_capacity(self.cur_way_vers.len())
         } else {
@@ -314,29 +374,42 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
                         lon_e7: lon,
                     });
                 }
+                if is_mp_member && pts.len() >= 2 {
+                    ring_vers.push((emit_ts, pts.clone()));
+                }
                 if !has_power {
                     continue;
                 }
                 let feature = v.power.as_ref().and_then(|p| {
                     if p.kind.is_line() {
-                        if pts.len() < 2 || !p.include_in_history_lines() {
+                        if pts.len() < 2 {
                             return None;
                         }
                         Some(VisualFeature {
                             power: p.clone(),
                             geom: Geom::LineString(pts),
                         })
-                    } else if p.kind.is_area_point() {
+                    } else if p.kind.is_area_kind() {
                         let is_closed = v.refs.len() >= 4 && v.refs.first() == v.refs.last();
-                        if !is_closed || pts.len() < 3 || !p.include_in_history_points() {
+                        if !is_closed || pts.len() < 4 {
                             return None;
                         }
-                        // Exclude duplicate closing vertex when averaging centroid.
-                        let ring = &pts[..pts.len().saturating_sub(1)];
-                        let (lat, lon) = mean_point(ring)?;
+                        let emit_point = p.include_in_history_points();
+                        let emit_polygon = p.include_in_history_polygons();
+                        if !emit_point && !emit_polygon {
+                            return None;
+                        }
+                        // Initial centroid; refined to ST_PointOnSurface in 02_postload.sql.
+                        let ring_no_dup = &pts[..pts.len().saturating_sub(1)];
+                        let label = mean_point(ring_no_dup)?;
                         Some(VisualFeature {
                             power: p.clone(),
-                            geom: Geom::Point(lat, lon),
+                            geom: Geom::AreaWay {
+                                label,
+                                ring: pts,
+                                emit_point,
+                                emit_polygon,
+                            },
                         })
                     } else {
                         None
@@ -350,11 +423,15 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
         }
 
         self.way_store.push_group(id, &mut midpoints);
+        if is_mp_member {
+            self.way_ring_store.insert_group(id, ring_vers);
+        }
 
         if has_power {
             for iv in build_intervals(&candidates, self.opts.start_ts, self.opts.min_duration_secs)
             {
-                self.out.write_interval(&iv, &mut self.stats.emitted)?;
+                self.out
+                    .write_interval('W', id, &iv, &mut self.stats.emitted)?;
             }
         }
 
@@ -375,8 +452,10 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
         info!(
             ways = self.stats.ways_seen,
             unique_ways = self.way_store.len_ids(),
+            mp_member_ways_stored = self.way_ring_store.len(),
             lines_emitted = self.stats.emitted.lines,
             points_emitted = self.stats.emitted.points,
+            polygons_emitted = self.stats.emitted.polygons,
             elapsed_s = self.t0.elapsed().as_secs(),
             "Processed ways"
         );
@@ -387,8 +466,8 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
         self.finalize_ways()?;
         self.stats.rels_seen += 1;
         if self.cur_rel_id != Some(id) {
-            if self.cur_rel_id.is_some() {
-                self.flush_rel_group()?;
+            if let Some(prev_id) = self.cur_rel_id {
+                self.flush_rel_group(prev_id)?;
             }
             self.cur_rel_id = Some(id);
         }
@@ -396,7 +475,7 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
         Ok(())
     }
 
-    fn flush_rel_group(&mut self) -> Result<()> {
+    fn flush_rel_group(&mut self, id: i64) -> Result<()> {
         if self.cur_rel_vers.is_empty() {
             return Ok(());
         }
@@ -411,30 +490,67 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
             let feature = if v.visible {
                 v.power.as_ref().and_then(|p| {
                     let rel_type = v.rel_type.as_deref()?;
-                    let supported = match rel_type {
-                        "multipolygon" => p.kind.is_area_point(),
-                        "site" => matches!(p.kind, PowerKind::Plant | PowerKind::Substation),
-                        _ => false,
-                    };
-                    if !supported || !p.include_in_history_points() {
-                        return None;
-                    }
-                    let mut member_pts = Vec::new();
-                    for (mtype, mid) in &v.members {
-                        let pt = match mtype {
-                            RelMemberType::Way => self.way_store.get_at(*mid, v.ts),
-                            RelMemberType::Node => self.node_store.get_at(*mid, v.ts),
-                            RelMemberType::Relation => None,
-                        };
-                        if let Some(c) = pt {
-                            member_pts.push(c);
+                    match rel_type {
+                        "multipolygon" if p.kind.is_area_kind() => {
+                            let emit_point = p.include_in_history_points();
+                            let emit_polygon = p.include_in_history_polygons();
+                            if !emit_point && !emit_polygon {
+                                return None;
+                            }
+                            let mut member_pts = Vec::new();
+                            let mut rings = Vec::new();
+                            for (mtype, mid) in &v.members {
+                                match mtype {
+                                    RelMemberType::Way => {
+                                        if let Some(c) = self.way_store.get_at(*mid, v.ts) {
+                                            member_pts.push(c);
+                                        }
+                                        if emit_polygon
+                                            && let Some(pts) =
+                                                self.way_ring_store.get_at(*mid, v.ts)
+                                        {
+                                            rings.push(pts.to_vec());
+                                        }
+                                    }
+                                    RelMemberType::Node => {
+                                        if let Some(c) = self.node_store.get_at(*mid, v.ts) {
+                                            member_pts.push(c);
+                                        }
+                                    }
+                                    RelMemberType::Relation => {}
+                                }
+                            }
+                            let label = mean_point(&member_pts)?;
+                            Some(VisualFeature {
+                                power: p.clone(),
+                                geom: Geom::AreaRelation {
+                                    label,
+                                    rings,
+                                    emit_point,
+                                    emit_polygon,
+                                },
+                            })
                         }
+                        "site" if matches!(p.kind, PowerKind::Plant | PowerKind::Substation) => {
+                            let mut member_pts = Vec::new();
+                            for (mtype, mid) in &v.members {
+                                let pt = match mtype {
+                                    RelMemberType::Way => self.way_store.get_at(*mid, v.ts),
+                                    RelMemberType::Node => self.node_store.get_at(*mid, v.ts),
+                                    RelMemberType::Relation => None,
+                                };
+                                if let Some(c) = pt {
+                                    member_pts.push(c);
+                                }
+                            }
+                            let (lat, lon) = mean_point(&member_pts)?;
+                            Some(VisualFeature {
+                                power: p.clone(),
+                                geom: Geom::Point(lat, lon),
+                            })
+                        }
+                        _ => None,
                     }
-                    let (lat, lon) = mean_point(&member_pts)?;
-                    Some(VisualFeature {
-                        power: p.clone(),
-                        geom: Geom::Point(lat, lon),
-                    })
                 })
             } else {
                 None
@@ -443,7 +559,8 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
         }
 
         for iv in build_intervals(&candidates, self.opts.start_ts, self.opts.min_duration_secs) {
-            self.out.write_interval(&iv, &mut self.stats.emitted)?;
+            self.out
+                .write_interval('R', id, &iv, &mut self.stats.emitted)?;
         }
 
         self.cur_rel_vers.clear();
@@ -541,8 +658,8 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
 
     fn finish(mut self) -> Result<ExtractStats> {
         self.finalize_ways()?;
-        if self.cur_rel_id.is_some() {
-            self.flush_rel_group()?;
+        if let Some(prev_id) = self.cur_rel_id.take() {
+            self.flush_rel_group(prev_id)?;
         }
         self.out.flush()?;
         info!(
@@ -551,6 +668,7 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
             rels = self.stats.rels_seen,
             lines_emitted = self.stats.emitted.lines,
             points_emitted = self.stats.emitted.points,
+            polygons_emitted = self.stats.emitted.polygons,
             elapsed_s = self.t0.elapsed().as_secs(),
             "Completed PostGIS COPY TSV extraction"
         );
@@ -559,25 +677,28 @@ impl<WL: Write, WP: Write> Extractor<WL, WP> {
 }
 
 /// Extract temporally deduplicated interval rows from an `.osh.pbf` file into
-/// `<out_dir>/power_line_history.tsv` and `<out_dir>/power_point_history.tsv`.
+/// `power_line_history.tsv`, `power_point_history.tsv`, and `power_polygon_history.tsv`.
 pub fn run_extract(input: &Path, out_dir: &Path, opts: ExtractOpts) -> Result<ExtractStats> {
+    let mp_member_ways = collect_multipolygon_member_ways(input)?;
+
     let reader =
         ElementReader::from_path(input).with_context(|| format!("opening {}", input.display()))?;
 
     fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
-    let lines_path = out_dir.join(LINES_TSV_NAME);
-    let points_path = out_dir.join(POINTS_TSV_NAME);
-    let lines_file =
-        File::create(&lines_path).with_context(|| format!("creating {}", lines_path.display()))?;
-    let points_file = File::create(&points_path)
-        .with_context(|| format!("creating {}", points_path.display()))?;
+    let lines_file = File::create(out_dir.join(LINES_TSV_NAME))
+        .with_context(|| format!("creating {}", out_dir.join(LINES_TSV_NAME).display()))?;
+    let points_file = File::create(out_dir.join(POINTS_TSV_NAME))
+        .with_context(|| format!("creating {}", out_dir.join(POINTS_TSV_NAME).display()))?;
+    let polygons_file = File::create(out_dir.join(POLYGONS_TSV_NAME))
+        .with_context(|| format!("creating {}", out_dir.join(POLYGONS_TSV_NAME).display()))?;
 
     let writers = CopyWriters {
         lines: BufWriter::with_capacity(1024 * 1024, lines_file),
         points: BufWriter::with_capacity(1024 * 1024, points_file),
+        polygons: BufWriter::with_capacity(1024 * 1024, polygons_file),
     };
 
-    let mut extractor = Extractor::new(writers, opts);
+    let mut extractor = Extractor::new(writers, opts, mp_member_ways);
     let mut loop_err: Option<anyhow::Error> = None;
 
     reader.for_each(|element| {
@@ -602,9 +723,7 @@ mod tests {
 
     #[test]
     fn coalesces_same_changeset_node_moves_and_emits_minor_versions() {
-        let base = 1_465_759_281; // 2016-06-12T19:21:21Z
-        // Node moved 22s later in same changeset, plus another node moved 50s later,
-        // plus a later minor-version realignment 2 years later in two edits 10s apart.
+        let base = 1_465_759_281;
         let later = base + 86_400 * 730;
         let mut changes = vec![later + 10, base + 22, later, base + 50];
         let evals = coalesce_eval_times(base, &mut changes);
