@@ -2,6 +2,7 @@
 /worker/target
 /history/target
 *.osm.pbf
+!bench/luxembourg.osm.pbf
 *.osh.pbf
 *.pmtiles
 *.geojsonl

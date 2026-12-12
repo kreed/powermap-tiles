@@ -62,6 +62,8 @@ jobs:
     needs: [rust, lua-check, sql-lint]
     steps:
       - uses: actions/checkout@v7
+        with:
+          lfs: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -115,8 +117,9 @@ jobs:
       - name: Run Luxembourg bootstrap
         run: |
           docker run --rm --network powermap-ci \
+            -v "$PWD/bench:/bench:ro" \
             -e DATABASE_URL=postgres://power:power@pg:5432/power \
-            -e PBF_URL=https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf \
+            -e PBF_PATH=/bench/luxembourg.osm.pbf \
             -e DISABLE_REPLICATION=true \
             -e OSM2PGSQL_CACHE_MB=512 \
             -e OSM2PGSQL_PROCESSES=2 \
