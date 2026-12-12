@@ -211,21 +211,21 @@ mod tests {
     }
 
     #[test]
-    fn embeds_expected_sqlx_migrations() {
+    fn embedded_migrations_are_ordered_and_concurrent_safe() {
+        assert!(!MIGRATOR.migrations.is_empty());
         let versions: Vec<i64> = MIGRATOR.migrations.iter().map(|m| m.version).collect();
         assert!(
             versions.windows(2).all(|w| w[0] < w[1]),
             "migrations must be strictly ascending: {versions:?}"
         );
-        assert!(versions.contains(&1));
-        assert!(versions.contains(&2));
-        assert!(versions.contains(&3));
-        assert!(versions.contains(&4));
-        let m5 = MIGRATOR
-            .migrations
-            .iter()
-            .find(|m| m.version == 5)
-            .expect("migration 5 should be embedded");
-        assert!(m5.no_tx, "migration 5 uses CONCURRENTLY and must set no_tx");
+        for m in MIGRATOR.migrations.iter() {
+            if m.sql.as_str().to_ascii_uppercase().contains("CONCURRENTLY") {
+                assert!(
+                    m.no_tx,
+                    "migration {} uses CONCURRENTLY and must start with `-- no-transaction`",
+                    m.version
+                );
+            }
+        }
     }
 }
