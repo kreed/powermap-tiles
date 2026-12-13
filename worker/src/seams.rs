@@ -131,14 +131,14 @@ pub(crate) fn find_min_cut_seams(
     seed_b: &GridSeed,
     max_cut: usize,
 ) -> SeamCut {
-    // 1. Collect all ways in the colliding component and assign compact IDs 0..m.
+    // 1. Collect all segments in the colliding component and assign compact IDs 0..m.
     let mut comp_ways: Vec<usize> = Vec::new();
     let mut global_to_local: HashMap<usize, usize> = HashMap::new();
-    for idx in 0..lines.len() {
-        if topo.dsu.find(idx) == root {
+    for seg_idx in 0..topo.seg_to_line.len() {
+        if topo.dsu.find(seg_idx) == root {
             let local = comp_ways.len();
-            global_to_local.insert(idx, local);
-            comp_ways.push(idx);
+            global_to_local.insert(seg_idx, local);
+            comp_ways.push(seg_idx);
         }
     }
     let m = comp_ways.len();
@@ -146,14 +146,14 @@ pub(crate) fn find_min_cut_seams(
         return SeamCut::Disconnected;
     }
 
-    // 2. Identify super-source (seed_a radius) and super-sink (seed_b radius) ways.
+    // 2. Identify super-source (seed_a radius) and super-sink (seed_b radius) segments.
     let mut is_source = vec![false; m];
     let mut is_sink = vec![false; m];
     let mut source_count = 0usize;
     let mut sink_count = 0usize;
 
-    for (local, &global_idx) in comp_ways.iter().enumerate() {
-        let l = &lines[global_idx];
+    for (local, &seg_idx) in comp_ways.iter().enumerate() {
+        let l = &lines[topo.seg_to_line[seg_idx]];
         if !l.freq.conflicts_with(seed_a.freq)
             && haversine_km(seed_a.lat, seed_a.lon, l.lat, l.lon) <= seed_a.radius_km
         {
@@ -185,10 +185,12 @@ pub(crate) fn find_min_cut_seams(
             .filter_map(|g| global_to_local.get(g).copied())
             .collect();
         if local_inc.len() >= 2 {
-            let way_ids: Vec<i64> = local_inc
+            let mut way_ids: Vec<i64> = local_inc
                 .iter()
-                .map(|&l| lines[comp_ways[l]].osm_id)
+                .map(|&l| lines[topo.seg_to_line[comp_ways[l]]].osm_id)
                 .collect();
+            way_ids.sort_unstable();
+            way_ids.dedup();
             active_hubs.push((SplitKind::Node(*nid, way_ids), local_inc));
         }
     }
@@ -201,10 +203,12 @@ pub(crate) fn find_min_cut_seams(
             .filter_map(|g| global_to_local.get(g).copied())
             .collect();
         if local_inc.len() >= 2 {
-            let way_ids: Vec<i64> = local_inc
+            let mut way_ids: Vec<i64> = local_inc
                 .iter()
-                .map(|&l| lines[comp_ways[l]].osm_id)
+                .map(|&l| lines[topo.seg_to_line[comp_ways[l]]].osm_id)
                 .collect();
+            way_ids.sort_unstable();
+            way_ids.dedup();
             active_hubs.push((SplitKind::Substation(*stype, *sid, way_ids), local_inc));
         }
     }
@@ -232,7 +236,7 @@ pub(crate) fn find_min_cut_seams(
             fg.add_edge(u_out, t_node, INF_CAP);
         } else {
             fg.add_edge(u_in, u_out, 1);
-            cuttable_splits.push((u_in, SplitKind::Way(comp_ways[i])));
+            cuttable_splits.push((u_in, SplitKind::Way(topo.seg_to_line[comp_ways[i]])));
         }
     }
 
@@ -993,7 +997,7 @@ mod tests {
             osm_type: 'W',
             osm_id: 70_001,
             bridge_lines: true,
-            way_ids: vec![103, 203],
+            way_ends: vec![(103, None), (203, None)],
         }];
 
         let mut topo = build_topology(&lines, &HashSet::new(), &subs, GRID_SEEDS);
@@ -1050,7 +1054,7 @@ mod tests {
             osm_type: 'W',
             osm_id: 80_001,
             bridge_lines: true,
-            way_ids: vec![9101, 9102],
+            way_ends: vec![(9101, None), (9102, None)],
         }];
 
         let mut topo = build_topology(&lines, &HashSet::new(), &subs, GRID_SEEDS);
