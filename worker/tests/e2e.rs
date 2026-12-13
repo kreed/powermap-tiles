@@ -403,6 +403,41 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "substation 2016 with internal plain power=line 2017 must not bridge way 2018 (grid_400) and way 2019 (grid_115)"
     );
 
+    let multi_sys: Option<String> =
+        sqlx::query_scalar("SELECT transmission_system FROM power_line WHERE osm_id = 2020")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        multi_sys.as_deref(),
+        Some("ERCOT;SPP"),
+        "transmission_system should be preserved on multi-system shared-pylon way 2020"
+    );
+    let grid_multi_trunk: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2020",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        grid_multi_trunk.is_none(),
+        "multi-system shared-pylon way 2020 must not be assigned a single grid_id"
+    );
+    let grid_leg_ercot: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2021",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    let grid_leg_spp: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2022",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grid_leg_ercot.as_deref(), Some(grid_400.as_str()));
+    assert_eq!(grid_leg_spp.as_deref(), Some(grid_115.as_str()));
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )

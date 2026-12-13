@@ -86,6 +86,11 @@
   <node id="606" version="1" lat="49.711" lon="6.313"/>
   <node id="607" version="1" lat="49.712" lon="6.311"/>
   <node id="608" version="1" lat="49.712" lon="6.313"/>
+  <!-- Multi-system double-circuit trunk (way 2020) splitting at tower 702 into two grid legs -->
+  <node id="701" version="1" lat="49.640" lon="6.240"/>
+  <node id="702" version="1" lat="49.640" lon="6.210">
+    <tag k="power" v="tower"/>
+  </node>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -212,6 +217,30 @@
     <nd ref="113"/><nd ref="608"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="115000"/>
+  </way>
+
+  <!-- Double-circuit multi-system line (e.g. Spinning Spur ERCOT;SPP) splitting at tower 702 -->
+  <way id="2020" version="1">
+    <nd ref="701"/><nd ref="702"/>
+    <tag k="power" v="line"/>
+    <tag k="circuits" v="2"/>
+    <tag k="cables" v="6"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="transmission_system" v="ERCOT;SPP"/>
+  </way>
+  <way id="2021" version="1">
+    <nd ref="102"/><nd ref="702"/>
+    <tag k="power" v="line"/>
+    <tag k="cables" v="3"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="transmission_system" v="ERCOT"/>
+  </way>
+  <way id="2022" version="1">
+    <nd ref="112"/><nd ref="702"/>
+    <tag k="power" v="line"/>
+    <tag k="cables" v="3"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="transmission_system" v="SPP"/>
   </way>
 
   <!-- Relations -->
