@@ -129,10 +129,26 @@ pub fn list_sql_files(sql_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+pub const HISTORY_SQL_FILES: &[&str] = &["00_helpers.sql", "04_history_tile_function.sql"];
+
 pub async fn apply_sql_dir(pool: &PgPool, sql_dir: &Path) -> Result<()> {
     let files = list_sql_files(sql_dir)?;
     for path in files {
         info!(file = %path.display(), "applying SQL file");
+        let sql = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .with_context(|| format!("failed to execute {}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub async fn apply_history_sql(pool: &PgPool, sql_dir: &Path) -> Result<()> {
+    for name in HISTORY_SQL_FILES {
+        let path = sql_dir.join(name);
+        info!(file = %path.display(), "applying history SQL file");
         let sql = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))

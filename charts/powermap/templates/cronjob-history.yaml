@@ -37,8 +37,8 @@ spec:
                 - name: DATABASE_URL
                   valueFrom:
                     secretKeyRef:
-                      name: {{ required "database.existingSecret is required" .Values.database.existingSecret }}
-                      key: {{ .Values.database.uriKey }}
+                      name: {{ .Values.history.database.existingSecret | default (required "database.existingSecret is required" .Values.database.existingSecret) }}
+                      key: {{ if .Values.history.database.existingSecret }}{{ .Values.history.database.uriKey }}{{ else }}{{ .Values.database.uriKey }}{{ end }}
                 - name: HISTORY_PBF_URL
                   value: {{ .Values.history.pbfUrl | quote }}
                 - name: WORK_DIR
