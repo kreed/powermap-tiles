@@ -317,6 +317,20 @@ local function label_point_for_area(geom)
     return nil
 end
 
+local function is_switchable_transmission_system(raw)
+    local ts = trim(raw)
+    if not ts then
+        return false
+    end
+    local lower = ts:lower()
+    return lower == 'switchable' or lower:find(';', 1, true) ~= nil
+end
+
+local function is_non_bridging_line(tags)
+    return trim(tags.normally_open) == 'yes'
+        or is_switchable_transmission_system(tags.transmission_system)
+end
+
 local function build_point_row(kind, construction, disused, tags, geom)
     local _, max_voltage, voltage_pretty = parse_voltages(tags.voltage)
     local capacity, capacity_pretty = parse_capacity(tags)
@@ -380,7 +394,7 @@ function osm2pgsql.process_way(object)
             location = trim(object.tags.location),
             construction = construction,
             disused = disused,
-            normally_open = (trim(object.tags.normally_open) == 'yes'),
+            normally_open = is_non_bridging_line(object.tags),
             voltages = voltages_pg,
             max_voltage = max_voltage,
             voltage_pretty = voltage_pretty,

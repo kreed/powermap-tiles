@@ -370,6 +370,17 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "disused=yes line 2011 must not be assigned a grid_id"
     );
 
+    let switchable_open: Option<bool> =
+        sqlx::query_scalar("SELECT normally_open FROM power_line WHERE osm_id = 2014")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        switchable_open,
+        Some(true),
+        "transmission_system=switchable busbar 2014 should be marked normally_open"
+    );
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )
