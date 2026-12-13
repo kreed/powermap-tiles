@@ -1046,9 +1046,11 @@ pub(crate) async fn fetch_grid_graph(
     .await
     .context("materializing converter and HVDC barrier temp tables")?;
 
-    // Collect converter nodes, normally-open switch nodes, and ANY node (tagged
-    // power_point OR untagged way vertex) inside converter substation yards so AC
-    // lines never merge across DC links or open tie switches.
+    // Collect converter nodes, normally-open switch nodes, ANY node (tagged
+    // power_point OR untagged way vertex) inside converter substation yards, and
+    // nodes on multi-system (semicolon-separated transmission_system, e.g.
+    // ERCOT;SPP) shared-pylon lines so diverging single-circuit legs never merge
+    // across a split tower.
     let blocked_node_rows: Vec<i64> = if has_slim_ways {
         sqlx::query_scalar(
             "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N'
@@ -1071,7 +1073,16 @@ pub(crate) async fn fetch_grid_graph(
              JOIN planet_osm_ways w ON w.id = l.osm_id
              CROSS JOIN LATERAL ST_DumpPoints(l.geom) AS dp
              WHERE ST_Intersects(cp.geom, (dp).geom)
-               AND w.nodes[(dp).path[1]] IS NOT NULL",
+               AND w.nodes[(dp).path[1]] IS NOT NULL
+             UNION
+             SELECT unnest(w.nodes)
+             FROM power_line l
+             JOIN planet_osm_ways w ON w.id = l.osm_id
+             WHERE l.kind IN ('line', 'cable')
+               AND NOT l.disused
+               AND NOT l.construction
+               AND l.transmission_system IS NOT NULL
+               AND position(';' in l.transmission_system) > 0",
         )
         .bind(CORE_MIN_VOLTAGE)
         .fetch_all(&mut **conn)
@@ -1084,7 +1095,27 @@ pub(crate) async fn fetch_grid_graph(
              SELECT pt.osm_id
              FROM tmp_conv_polys cp
              JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
-             WHERE pt.osm_type = 'N'",
+             WHERE pt.osm_type = 'N'
+             UNION
+             SELECT ((round(ST_X(pt) / 5.0)::bigint) << 32)
+                 | (round(ST_Y(pt) / 5.0)::bigint & x'ffffffff'::bigint)
+             FROM (
+                 SELECT ST_StartPoint(l.geom) AS pt
+                 FROM power_line l
+                 WHERE l.kind IN ('line', 'cable')
+                   AND NOT l.disused
+                   AND NOT l.construction
+                   AND l.transmission_system IS NOT NULL
+                   AND position(';' in l.transmission_system) > 0
+                 UNION ALL
+                 SELECT ST_EndPoint(l.geom) AS pt
+                 FROM power_line l
+                 WHERE l.kind IN ('line', 'cable')
+                   AND NOT l.disused
+                   AND NOT l.construction
+                   AND l.transmission_system IS NOT NULL
+                   AND position(';' in l.transmission_system) > 0
+             ) ms_pts",
         )
         .fetch_all(&mut **conn)
         .await
