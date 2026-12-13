@@ -225,8 +225,8 @@ pub const GRID_SEEDS: &[GridSeed] = &[
     GridSeed {
         grid_id: "COMELEC",
         name: "COMELEC (ONEE / Sonelgaz / STEG)",
-        lat: 35.65,
-        lon: -5.66,
+        lat: 36.70,
+        lon: 3.10,
         radius_km: 80.0,
         freq: LineFreq::Hz50,
     },
@@ -946,19 +946,49 @@ pub(crate) async fn fetch_grid_graph(
     .await
     .context("materializing converter and HVDC barrier temp tables")?;
 
-    // Collect converter node IDs and any power nodes inside converter substation yards
-    // so AC lines meeting inside a converter yard never merge across the DC link.
-    let blocked_node_rows: Vec<i64> = sqlx::query_scalar(
-        "SELECT osm_id FROM tmp_conv_pts WHERE osm_type = 'N'
-         UNION
-         SELECT pt.osm_id
-         FROM tmp_conv_polys cp
-         JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
-         WHERE pt.osm_type = 'N'",
-    )
-    .fetch_all(&mut **conn)
-    .await
-    .context("fetching converter barrier node IDs")?;
+    // Collect converter node IDs and ANY node (tagged power_point OR untagged way
+    // vertex) inside converter substation yards so AC lines meeting inside a converter
+    // yard never merge across the DC link.
+    let blocked_node_rows: Vec<i64> = if has_slim_ways {
+        sqlx::query_scalar(
+            "SELECT osm_id FROM tmp_conv_pts WHERE osm_type = 'N'
+             UNION
+             SELECT pt.osm_id
+             FROM tmp_conv_polys cp
+             JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
+             WHERE pt.osm_type = 'N'
+             UNION
+             SELECT w.nodes[(dp).path[1]]
+             FROM tmp_conv_polys cp
+             JOIN power_line l
+               ON l.kind IN ('line', 'cable')
+              AND NOT l.is_dc
+              AND NOT l.disused
+              AND NOT l.construction
+              AND l.max_voltage >= $1
+              AND ST_Intersects(cp.geom, l.geom)
+             JOIN planet_osm_ways w ON w.id = l.osm_id
+             CROSS JOIN LATERAL ST_DumpPoints(l.geom) AS dp
+             WHERE ST_Intersects(cp.geom, (dp).geom)
+               AND w.nodes[(dp).path[1]] IS NOT NULL",
+        )
+        .bind(CORE_MIN_VOLTAGE)
+        .fetch_all(&mut **conn)
+        .await
+        .context("fetching converter barrier node IDs")?
+    } else {
+        sqlx::query_scalar(
+            "SELECT osm_id FROM tmp_conv_pts WHERE osm_type = 'N'
+             UNION
+             SELECT pt.osm_id
+             FROM tmp_conv_polys cp
+             JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
+             WHERE pt.osm_type = 'N'",
+        )
+        .fetch_all(&mut **conn)
+        .await
+        .context("fetching converter barrier node IDs")?
+    };
     let blocked_nodes: HashSet<i64> = blocked_node_rows.into_iter().collect();
 
     // 2. Fetch core AC bulk transmission lines (>=100 kV), excluding busbars/bays
@@ -1098,6 +1128,10 @@ pub(crate) async fn fetch_grid_graph(
                  SELECT 1 FROM power_line b
                  WHERE COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
                    AND ST_Intersects(s.geom, b.geom)
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM tmp_conv_polys cp
+                 WHERE ST_DWithin(cp.geom, s.geom, 30)
              ) AS bridge_lines,
              s.way_ids
          FROM sub_hits s",
