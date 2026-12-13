@@ -69,5 +69,4 @@ CREATE INDEX IF NOT EXISTS power_line_lowzoom_z0_idx
     WHERE max_voltage >= 200000 OR is_dc;
 
 CREATE INDEX IF NOT EXISTS power_line_lowzoom_z5_idx
-    ON power_line_lowzoom USING gist (geom)
-    WHERE max_voltage >= 40000 OR is_dc;
+    ON power_line_lowzoom USING gist (geom);

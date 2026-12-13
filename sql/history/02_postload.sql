@@ -78,10 +78,20 @@ CREATE INDEX power_point_history_next_z8_idx
     WHERE (kind = 'substation' AND (max_voltage >= 40000 OR is_dc))
        OR (kind = 'plant' AND capacity > 30000000);
 
--- Keeps z10-z12 point queries isolated from 100M+ tower/pole equipment nodes
+-- Keeps z10-z12 point queries isolated from equipment & <100 kW rooftop solar nodes
 CREATE INDEX power_point_history_next_major_idx
     ON power_point_history_next USING gist (geom)
-    WHERE kind IN ('substation', 'plant', 'generator');
+    WHERE kind IN ('substation', 'plant')
+       OR (
+           kind = 'generator'
+           AND (
+               capacity >= 100000
+               OR fuel IN (
+                   'nuclear', 'coal', 'gas', 'oil', 'geothermal',
+                   'wind', 'hydro', 'biomass', 'biogas', 'waste', 'battery'
+               )
+           )
+       );
 
 CREATE INDEX power_point_history_next_geom_idx
     ON power_point_history_next USING gist (geom);

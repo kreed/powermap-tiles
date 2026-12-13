@@ -50,7 +50,6 @@ BEGIN
             SELECT
                 kind,
                 max_voltage,
-                CASE WHEN max_voltage IS NOT NULL OR is_dc THEN 1 ELSE 0 END AS voltage_count,
                 is_dc,
                 construction,
                 vf,
@@ -149,12 +148,24 @@ BEGIN
               OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 30000000)
           )
         UNION ALL
-        -- z10-z12: matches power_point_history_major_idx (skips 44M+ equipment nodes)
+        -- z10-z12: matches power_point_history_major_idx (skips equipment & <100 kW rooftop solar)
         SELECT p.*
         FROM power_point_history p
         WHERE z BETWEEN 10 AND 12
           AND p.geom && bounds
-          AND p.kind IN ('substation', 'plant', 'generator')
+          AND (
+              p.kind IN ('substation', 'plant')
+              OR (
+                  p.kind = 'generator'
+                  AND (
+                      p.capacity >= 100000
+                      OR p.fuel IN (
+                          'nuclear', 'coal', 'gas', 'oil', 'geothermal',
+                          'wind', 'hydro', 'biomass', 'biogas', 'waste', 'battery'
+                      )
+                  )
+              )
+          )
           AND power_point_visible_z10(z, p.kind, p.substation, p.fuel, p.capacity)
         UNION ALL
         -- z13-z14: matches power_point_history_geom_idx (adds towers, converters, poles, substation equipment)

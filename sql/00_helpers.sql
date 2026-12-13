@@ -70,8 +70,8 @@ AS $$
     END;
 $$;
 
--- Shared z10-z14 point visibility rules across substations, plants, non-solar
--- generators, and line/substation equipment.
+-- Shared z10-z14 point visibility rules across substations, plants, generators,
+-- and line/substation equipment.
 CREATE OR REPLACE FUNCTION power_point_visible_z10(
     z integer,
     kind text,
@@ -91,7 +91,7 @@ AS $$
             OR (z = 11 AND capacity IS NOT NULL)
             OR (z = 10 AND capacity > 30000000)
         ))
-        OR (kind = 'generator' AND COALESCE(fuel, '') <> 'solar' AND (
+        OR (kind = 'generator' AND (
             z >= 14
             OR COALESCE(capacity, power_default_generator_capacity(fuel))
                 >= CASE WHEN z < 12 THEN 1000000 ELSE 100000 END
@@ -100,7 +100,7 @@ AS $$
         OR (z >= 14 AND kind IN ('pole', 'portal', 'switch', 'transformer', 'compensator'));
 $$;
 
--- Shared z11-z14 polygon visibility rules (substations/plants at z11+, solar polygons at z13+).
+-- Shared z11-z14 polygon visibility rules (substations/plants at z11+, generator polygons at z13+).
 CREATE OR REPLACE FUNCTION power_polygon_visible(
     z integer,
     kind text
