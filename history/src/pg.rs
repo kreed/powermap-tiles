@@ -86,6 +86,20 @@ pub struct LoadStats {
     pub polygons_loaded: u64,
 }
 
+/// Ensure PostGIS and install/update `00_helpers.sql` and `04_history_tile_function.sql`
+/// on the history database without running a full ETL load.
+pub async fn apply_history_sql(database_url: &str, sql_dir: &Path) -> Result<()> {
+    let pool = connect(database_url).await?;
+    sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS postgis;")
+        .execute(&pool)
+        .await
+        .context("ensuring postgis extension")?;
+    exec_sql_file(&pool, &sql_dir.join("00_helpers.sql")).await?;
+    exec_sql_file(&pool, &sql_dir.join("04_history_tile_function.sql")).await?;
+    pool.close().await;
+    Ok(())
+}
+
 /// Load extracted TSV streams into `*_next` staging tables, normalize geometries, build
 /// spatial indexes and `power_line_history_lowzoom_next`, convert to LOGGED tables,
 /// atomically swap into live `power_*_history` names, and ensure `power_history_tile` is installed.

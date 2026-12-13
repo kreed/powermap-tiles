@@ -209,7 +209,8 @@ async fn circuits_and_metadata_projected_into_tiles() {
 
     let circuit = sqlx::query(
         "SELECT kind, name, max_voltage, operator, transmission_system, start_date, \
-                normally_open, way_ids, members::text AS members_json \
+                normally_open, way_ids, jsonb_array_length(members) AS member_count, \
+                members->1->>'role' AS second_member_role \
          FROM power_circuit WHERE osm_id = 1003",
     )
     .fetch_one(&pool)
@@ -226,11 +227,8 @@ async fn circuits_and_metadata_projected_into_tiles() {
     assert_eq!(circuit.get::<String, _>("start_date"), "1985");
     assert!(!circuit.get::<bool, _>("normally_open"));
     assert_eq!(circuit.get::<Vec<i64>, _>("way_ids"), vec![2001, 2009]);
-    assert!(
-        circuit
-            .get::<String, _>("members_json")
-            .contains("\"role\":\"substation\"")
-    );
+    assert_eq!(circuit.get::<i32, _>("member_count"), 2);
+    assert_eq!(circuit.get::<String, _>("second_member_role"), "substation");
 
     let route = sqlx::query(
         "SELECT kind, name, max_voltage, normally_open, way_ids FROM power_circuit WHERE osm_id = 1004",

@@ -30,6 +30,12 @@ pub struct CliArgs {
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: String,
 
+    /// Optional separate PostgreSQL URI for history tables (`power_*_history`).
+    /// When set and distinct from `--database-url`, `apply-sql` and `run` also keep
+    /// `00_helpers.sql` and `04_history_tile_function.sql` up to date on this database.
+    #[arg(long, env = "HISTORY_DATABASE_URL")]
+    pub history_database_url: Option<String>,
+
     /// Path to osm2pgsql Flex Lua script
     #[arg(long, env = "FLEX_LUA_PATH", default_value = "/app/flex/power.lua")]
     pub flex_lua_path: PathBuf,
@@ -135,6 +141,25 @@ pub enum Command {
     },
 }
 
+async fn sync_history_sql_if_separate(
+    primary_url: &str,
+    history_url: Option<&str>,
+    sql_dir: &std::path::Path,
+) -> Result<()> {
+    let Some(url) = history_url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(());
+    };
+    if url == primary_url.trim() {
+        return Ok(());
+    }
+    let pool = db::connect_with_retry(url, 30).await?;
+    db::ensure_postgis(&pool).await?;
+    db::apply_history_sql(&pool, sql_dir).await?;
+    pool.close().await;
+    info!("history database SQL functions up to date");
+    Ok(())
+}
+
 pub async fn run(cli: CliArgs) -> Result<()> {
     match cli.command {
         Command::ApplySql => {
@@ -142,6 +167,12 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             db::ensure_postgis(&pool).await?;
             db::apply_migrations(&pool).await?;
             db::apply_sql_dir(&pool, &cli.sql_dir).await?;
+            sync_history_sql_if_separate(
+                &cli.database_url,
+                cli.history_database_url.as_deref(),
+                &cli.sql_dir,
+            )
+            .await?;
             info!("SQL scripts applied");
         }
         Command::RefreshLowzoom => {
@@ -272,6 +303,12 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 db::apply_migrations(&client).await?;
                 db::apply_sql_dir(&client, &cli.sql_dir).await?;
             }
+            sync_history_sql_if_separate(
+                &cli.database_url,
+                cli.history_database_url.as_deref(),
+                &cli.sql_dir,
+            )
+            .await?;
 
             metrics.ready.store(true, Ordering::Relaxed);
             info!("worker ready");

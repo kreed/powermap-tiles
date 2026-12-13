@@ -79,6 +79,13 @@ history:
   # staging tables on the shared Postgres cluster, builds indexes & low-zoom MV, and
   # atomically swaps them live for on-demand Martin serving (`power_history_tile`).
   enabled: false
+  # Optional separate PostgreSQL secret for history tables (`power_*_history`).
+  # When omitted, history shares the primary `database.existingSecret` / `database.uriKey`.
+  # Splitting history into its own database on the same Postgres cluster enables
+  # zero-downtime blue-green live planet re-imports without touching the history archive.
+  database:
+    existingSecret: ""
+    uriKey: "uri"
   schedule: "0 3 1 * *"
   successfulJobsHistoryLimit: 2
   failedJobsHistoryLimit: 2

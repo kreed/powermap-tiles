@@ -56,6 +56,7 @@ jobs:
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db > /dev/null
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set martin.styleUrl=https://ohmsm.org/power-overlay.json > /dev/null
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set history.enabled=true --set history.scratch.storageClass=standard > /dev/null
+      - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set history.enabled=true --set history.database.existingSecret=dummy-history-db > /dev/null
 
   integration-bench:
     runs-on: ubuntu-latest
