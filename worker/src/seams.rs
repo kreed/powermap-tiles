@@ -5,11 +5,107 @@ use anyhow::{Context, Result, bail};
 use sqlx::{PgPool, Row};
 
 use crate::grids::{
-    BulkLine, GRID_SEEDS, GridGraph, GridSeed, GridTopology, build_topology, fetch_grid_graph,
-    haversine_km,
+    BulkLine, GRID_SEEDS, GridGraph, GridSeed, GridTopology, LineFreq, build_topology,
+    fetch_grid_graph, haversine_km,
 };
 
 const INF_CAP: u32 = 1_000_000;
+
+/// Geographic anchor circle for seam tracing — either a curated `GridSeed` or
+/// an ad-hoc `--coord-a` / `--coord-b` `"lat,lon"` coordinate pair.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeamAnchor {
+    pub label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub radius_km: f64,
+    pub freq: LineFreq,
+}
+
+impl SeamAnchor {
+    pub fn from_seed(seed: &GridSeed) -> Self {
+        Self {
+            label: seed.grid_id.to_owned(),
+            lat: seed.lat,
+            lon: seed.lon,
+            radius_km: seed.radius_km,
+            freq: seed.freq,
+        }
+    }
+
+    pub fn parse_coord(raw: &str, radius_km: f64) -> Result<Self> {
+        if !radius_km.is_finite() || radius_km <= 0.0 {
+            bail!("radius_km must be a positive finite number, got {radius_km}");
+        }
+        let mut parts = raw.split(',');
+        let lat_str = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("expected coordinate as 'lat,lon', got '{raw}'"))?;
+        let lon_str = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("expected coordinate as 'lat,lon', got '{raw}'"))?;
+        if parts.next().is_some() {
+            bail!("expected coordinate as 'lat,lon', got '{raw}'");
+        }
+        let lat: f64 = lat_str
+            .parse()
+            .with_context(|| format!("invalid latitude '{lat_str}' in '{raw}'"))?;
+        let lon: f64 = lon_str
+            .parse()
+            .with_context(|| format!("invalid longitude '{lon_str}' in '{raw}'"))?;
+        if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            bail!("latitude out of range [-90, 90]: {lat}");
+        }
+        if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+            bail!("longitude out of range [-180, 180]: {lon}");
+        }
+        Ok(Self {
+            label: format!("({lat:.4},{lon:.4})"),
+            lat,
+            lon,
+            radius_km,
+            freq: LineFreq::Unknown,
+        })
+    }
+}
+
+/// Match an anchor circle to the largest compatible connected component within
+/// `anchor.radius_km` (mirroring curated seed matching in `build_topology`).
+pub(crate) fn match_anchor_root(
+    lines: &[BulkLine],
+    topo: &mut GridTopology<'_>,
+    anchor: &SeamAnchor,
+) -> Option<usize> {
+    let mut best: Option<(usize, f64, i32, f64)> = None;
+    for seg_idx in 0..topo.seg_to_line.len() {
+        let l = &lines[topo.seg_to_line[seg_idx]];
+        if l.freq.conflicts_with(anchor.freq) {
+            continue;
+        }
+        let dist = haversine_km(anchor.lat, anchor.lon, l.lat, l.lon);
+        if dist > anchor.radius_km {
+            continue;
+        }
+        let root = topo.dsu.find(seg_idx);
+        let comp_km = topo.comps.get(&root).map_or(0.0, |c| c.approx_km);
+        let v = l.max_voltage.unwrap_or(0);
+        let better = match best {
+            None => true,
+            Some((_, best_km, best_v, best_d)) => {
+                comp_km > best_km
+                    || (comp_km == best_km && (v > best_v || (v == best_v && dist < best_d)))
+            }
+        };
+        if better {
+            best = Some((root, comp_km, v, dist));
+        }
+    }
+    best.map(|(root, _, _, _)| root)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CutElement {
@@ -117,18 +213,19 @@ impl SplitKind {
 }
 
 /// Compute an exact vertex-capacitated multi-source / multi-sink minimum cut
-/// separating all compatible lines within `seed_a.radius_km` from all compatible
-/// lines within `seed_b.radius_km` inside a colliding connected component.
+/// separating all compatible lines within `anchor_a.radius_km` from all
+/// compatible lines within `anchor_b.radius_km` inside a colliding connected
+/// component.
 ///
-/// Every bulk way (outside the seed circles), shared OSM node, and bridging
+/// Every bulk way (outside the anchor circles), shared OSM node, and bridging
 /// substation polygon has unit cut capacity, so a single dual-grid substation
 /// or single border line has cut cost 1 regardless of how many lines enter it.
 pub(crate) fn find_min_cut_seams(
     lines: &[BulkLine],
     topo: &mut GridTopology<'_>,
     root: usize,
-    seed_a: &GridSeed,
-    seed_b: &GridSeed,
+    anchor_a: &SeamAnchor,
+    anchor_b: &SeamAnchor,
     max_cut: usize,
 ) -> SeamCut {
     // 1. Collect all segments in the colliding component and assign compact IDs 0..m.
@@ -146,7 +243,7 @@ pub(crate) fn find_min_cut_seams(
         return SeamCut::Disconnected;
     }
 
-    // 2. Identify super-source (seed_a radius) and super-sink (seed_b radius) segments.
+    // 2. Identify super-source (anchor_a radius) and super-sink (anchor_b radius) segments.
     let mut is_source = vec![false; m];
     let mut is_sink = vec![false; m];
     let mut source_count = 0usize;
@@ -154,14 +251,14 @@ pub(crate) fn find_min_cut_seams(
 
     for (local, &seg_idx) in comp_ways.iter().enumerate() {
         let l = &lines[topo.seg_to_line[seg_idx]];
-        if !l.freq.conflicts_with(seed_a.freq)
-            && haversine_km(seed_a.lat, seed_a.lon, l.lat, l.lon) <= seed_a.radius_km
+        if !l.freq.conflicts_with(anchor_a.freq)
+            && haversine_km(anchor_a.lat, anchor_a.lon, l.lat, l.lon) <= anchor_a.radius_km
         {
             is_source[local] = true;
             source_count += 1;
         }
-        if !l.freq.conflicts_with(seed_b.freq)
-            && haversine_km(seed_b.lat, seed_b.lon, l.lat, l.lon) <= seed_b.radius_km
+        if !l.freq.conflicts_with(anchor_b.freq)
+            && haversine_km(anchor_b.lat, anchor_b.lon, l.lat, l.lon) <= anchor_b.radius_km
         {
             is_sink[local] = true;
             sink_count += 1;
@@ -448,15 +545,40 @@ fn fmt_kv(v: Option<i32>) -> String {
     }
 }
 
-/// Diagnose synchronous grid seed collisions by running exact multi-source
-/// vertex min-cuts against the live PostGIS graph and printing the exact
-/// bottleneck ways, shared nodes, and bridging substations with OSM URLs.
+/// Diagnose synchronous grid collisions by running exact multi-source vertex
+/// min-cuts against the live PostGIS graph and printing the exact bottleneck
+/// ways, shared nodes, and bridging substations with OSM URLs.
+///
+/// Endpoints can be curated `GRID_SEEDS` IDs (`--seed-a` / `--seed-b`),
+/// arbitrary `"lat,lon"` coordinates (`--coord-a` / `--coord-b`), or mixed.
 pub async fn trace_grid_seams(
     pool: &PgPool,
     seed_a_filter: Option<&str>,
     seed_b_filter: Option<&str>,
+    coord_a_raw: Option<&str>,
+    coord_b_raw: Option<&str>,
+    radius_km: f64,
     max_cut: usize,
 ) -> Result<()> {
+    // Validate CLI inputs before acquiring DB or loading the planet graph.
+    if seed_a_filter.is_some() && coord_a_raw.is_some() {
+        bail!("cannot specify both --seed-a and --coord-a");
+    }
+    if seed_b_filter.is_some() && coord_b_raw.is_some() {
+        bail!("cannot specify both --seed-b and --coord-b");
+    }
+    for sid in [seed_a_filter, seed_b_filter].into_iter().flatten() {
+        if !GRID_SEEDS.iter().any(|s| s.grid_id == sid) {
+            bail!("unknown curated grid seed '{sid}'");
+        }
+    }
+    let parsed_coord_a = coord_a_raw
+        .map(|s| SeamAnchor::parse_coord(s, radius_km))
+        .transpose()?;
+    let parsed_coord_b = coord_b_raw
+        .map(|s| SeamAnchor::parse_coord(s, radius_km))
+        .transpose()?;
+
     let start = Instant::now();
     let mut conn = pool
         .acquire()
@@ -487,35 +609,52 @@ pub async fn trace_grid_seams(
         }
     }
 
-    // Decide which colliding seed pairs to analyze.
-    let mut pairs: Vec<(usize, &GridSeed, &GridSeed, f64)> = Vec::new();
-    match (seed_a_filter, seed_b_filter) {
-        (Some(a_id), Some(b_id)) => {
-            let Some(&(root_a, seed_a)) = seed_by_id.get(a_id) else {
-                bail!("seed '{a_id}' did not match any component in database");
+    let resolve_endpoint = |seed_id: Option<&str>,
+                            coord: Option<SeamAnchor>,
+                            topo: &mut GridTopology<'_>|
+     -> Result<Option<(usize, SeamAnchor)>> {
+        if let Some(id) = seed_id {
+            let Some(&(root, seed)) = seed_by_id.get(id) else {
+                bail!("seed '{id}' did not match any component in database");
             };
-            let Some(&(root_b, seed_b)) = seed_by_id.get(b_id) else {
-                bail!("seed '{b_id}' did not match any component in database");
+            Ok(Some((root, SeamAnchor::from_seed(seed))))
+        } else if let Some(anchor) = coord {
+            let Some(root) = match_anchor_root(&lines, topo, &anchor) else {
+                bail!(
+                    "coordinate {} matched no bulk AC lines within {:.1} km",
+                    anchor.label,
+                    anchor.radius_km
+                );
             };
+            Ok(Some((root, anchor)))
+        } else {
+            Ok(None)
+        }
+    };
+
+    let endpoint_a = resolve_endpoint(seed_a_filter, parsed_coord_a, &mut topo)?;
+    let endpoint_b = resolve_endpoint(seed_b_filter, parsed_coord_b, &mut topo)?;
+
+    // Decide which colliding anchor pairs to analyze.
+    let mut pairs: Vec<(usize, SeamAnchor, SeamAnchor, f64)> = Vec::new();
+    match (endpoint_a, endpoint_b) {
+        (Some((root_a, anchor_a)), Some((root_b, anchor_b))) => {
             if root_a != root_b {
                 println!(
-                    "Seeds {} and {} are already isolated (different components).",
-                    seed_a.grid_id, seed_b.grid_id
+                    "Anchors {} and {} are already isolated (different components).",
+                    anchor_a.label, anchor_b.label
                 );
                 return Ok(());
             }
-            let dist = haversine_km(seed_a.lat, seed_a.lon, seed_b.lat, seed_b.lon);
-            pairs.push((root_a, seed_a, seed_b, dist));
+            let dist = haversine_km(anchor_a.lat, anchor_a.lon, anchor_b.lat, anchor_b.lon);
+            pairs.push((root_a, anchor_a, anchor_b, dist));
         }
-        (Some(only), None) | (None, Some(only)) => {
-            let Some(&(root, seed)) = seed_by_id.get(only) else {
-                bail!("seed '{only}' did not match any component in database");
-            };
+        (Some((root, only)), None) | (None, Some((root, only))) => {
             if let Some(list) = topo.root_seeds.get(&root) {
                 for &(other, _) in list {
-                    if other.grid_id != seed.grid_id {
-                        let dist = haversine_km(seed.lat, seed.lon, other.lat, other.lon);
-                        pairs.push((root, seed, other, dist));
+                    if other.grid_id != only.label {
+                        let dist = haversine_km(only.lat, only.lon, other.lat, other.lon);
+                        pairs.push((root, only.clone(), SeamAnchor::from_seed(other), dist));
                     }
                 }
             }
@@ -530,7 +669,12 @@ pub async fn trace_grid_seams(
                         let a = list[i].0;
                         let b = list[j].0;
                         let dist = haversine_km(a.lat, a.lon, b.lat, b.lon);
-                        pairs.push((root, a, b, dist));
+                        pairs.push((
+                            root,
+                            SeamAnchor::from_seed(a),
+                            SeamAnchor::from_seed(b),
+                            dist,
+                        ));
                     }
                 }
             }
@@ -547,16 +691,16 @@ pub async fn trace_grid_seams(
     );
 
     if pairs.is_empty() {
-        println!("No colliding curated seed pairs found.");
+        println!("No colliding grid anchor pairs found.");
         return Ok(());
     }
 
-    let mut results: Vec<(&GridSeed, &GridSeed, f64, SeamCut)> = Vec::with_capacity(pairs.len());
+    let mut results: Vec<(SeamAnchor, SeamAnchor, f64, SeamCut)> = Vec::with_capacity(pairs.len());
     let mut way_ids_needed: HashSet<i64> = HashSet::new();
     let mut sub_keys_needed: HashSet<(char, i64)> = HashSet::new();
 
-    for (root, seed_a, seed_b, dist_km) in pairs {
-        let cut = find_min_cut_seams(&lines, &mut topo, root, seed_a, seed_b, max_cut);
+    for (root, anchor_a, anchor_b, dist_km) in pairs {
+        let cut = find_min_cut_seams(&lines, &mut topo, root, &anchor_a, &anchor_b, max_cut);
         if let SeamCut::MinCut(ref corridors) = cut {
             for corridor in corridors {
                 for elem in &corridor.hops {
@@ -583,7 +727,7 @@ pub async fn trace_grid_seams(
                 }
             }
         }
-        results.push((seed_a, seed_b, dist_km, cut));
+        results.push((anchor_a, anchor_b, dist_km, cut));
     }
 
     // Fetch metadata for only the cut elements (~tens of rows).
@@ -670,10 +814,10 @@ pub async fn trace_grid_seams(
         .await
         .ok();
 
-    for (seed_a, seed_b, dist_km, cut) in results {
+    for (anchor_a, anchor_b, dist_km, cut) in results {
         println!(
             "\n=== {} <-> {} ({:.0} km apart) ===",
-            seed_a.grid_id, seed_b.grid_id, dist_km
+            anchor_a.label, anchor_b.label, dist_km
         );
         match cut {
             SeamCut::Disconnected => println!("  (disconnected)"),
@@ -1009,10 +1153,12 @@ mod tests {
 
         let mut topo = build_topology(&lines, &HashSet::new(), &HashSet::new(), &subs, GRID_SEEDS);
         let root = topo.dsu.find(0);
-        let ercot = GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap();
-        let eastern = GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap();
+        let ercot =
+            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap());
+        let eastern =
+            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
 
-        let cut = find_min_cut_seams(&lines, &mut topo, root, ercot, eastern, 10);
+        let cut = find_min_cut_seams(&lines, &mut topo, root, &ercot, &eastern, 10);
         match cut {
             SeamCut::MinCut(corridors) => {
                 assert_eq!(
@@ -1066,10 +1212,12 @@ mod tests {
 
         let mut topo = build_topology(&lines, &HashSet::new(), &HashSet::new(), &subs, GRID_SEEDS);
         let root = topo.dsu.find(0);
-        let ercot = GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap();
-        let eastern = GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap();
+        let ercot =
+            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap());
+        let eastern =
+            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
 
-        let cut = find_min_cut_seams(&lines, &mut topo, root, ercot, eastern, 10);
+        let cut = find_min_cut_seams(&lines, &mut topo, root, &ercot, &eastern, 10);
         match cut {
             SeamCut::MinCut(corridors) => {
                 assert_eq!(corridors.len(), 1);
@@ -1095,6 +1243,80 @@ mod tests {
                         .any(|e| matches!(e, CutElement::Way { osm_id: 9102, .. })),
                     "corridor missing downstream way 9102: {hops:?}"
                 );
+            }
+            other => panic!("expected MinCut, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_coord_validates_format_bounds_and_radius() {
+        let a = SeamAnchor::parse_coord("39.74,-104.99", 80.0).unwrap();
+        assert_eq!(a.label, "(39.7400,-104.9900)");
+        assert!((a.lat - 39.74).abs() < 1e-9);
+        assert!((a.lon - (-104.99)).abs() < 1e-9);
+        assert_eq!(a.radius_km, 80.0);
+        assert_eq!(a.freq, LineFreq::Unknown);
+
+        let b = SeamAnchor::parse_coord(" -33.85 , 150.90 ", 50.0).unwrap();
+        assert_eq!(b.label, "(-33.8500,150.9000)");
+
+        assert!(SeamAnchor::parse_coord("39.74", 80.0).is_err());
+        assert!(SeamAnchor::parse_coord("39.74,-104.99,0", 80.0).is_err());
+        assert!(SeamAnchor::parse_coord("91.0,0.0", 80.0).is_err());
+        assert!(SeamAnchor::parse_coord("0.0,-181.0", 80.0).is_err());
+        assert!(SeamAnchor::parse_coord("NaN,0.0", 80.0).is_err());
+        assert!(SeamAnchor::parse_coord("39.74,-104.99", 0.0).is_err());
+        assert!(SeamAnchor::parse_coord("39.74,-104.99", -10.0).is_err());
+    }
+
+    #[test]
+    fn custom_coord_anchors_bypass_interior_bottleneck() {
+        // West cluster (Hoover Dam) -> 1-line interior bottleneck (Rockies, way 5001)
+        // -> Front Range cluster (Denver, 39.74, -104.99) -> 2 border seams (ways 6001, 6002)
+        // -> Plains cluster (Wichita, 37.69, -97.34).
+        // Curated WECC <-> Eastern would cut the 1-line Rockies bottleneck;
+        // custom Denver <-> Wichita coordinates cut the actual 2-line Plains border.
+        let lines = vec![
+            // Hoover Dam (WECC seed)
+            make_line(101, 35.95, -114.95, &[10, 11]),
+            // 1-line interior Rockies bottleneck
+            make_line(5001, 38.00, -110.00, &[11, 20]),
+            // Denver cluster (3 ways)
+            make_line(201, 39.74, -104.99, &[20, 21]),
+            make_line(202, 39.75, -104.98, &[21, 22]),
+            make_line(203, 39.73, -105.00, &[20, 23]),
+            // 2 border seams across the Plains
+            make_line(6001, 38.50, -102.50, &[22, 30]),
+            make_line(6002, 37.50, -102.50, &[23, 31]),
+            // Wichita cluster (3 ways)
+            make_line(301, 37.69, -97.34, &[30, 32]),
+            make_line(302, 37.70, -97.33, &[31, 32]),
+            make_line(303, 37.68, -97.35, &[30, 31]),
+        ];
+
+        let mut topo = build_topology(&lines, &HashSet::new(), &HashSet::new(), &[], GRID_SEEDS);
+        let denver = SeamAnchor::parse_coord("39.74,-104.99", 80.0).unwrap();
+        let wichita = SeamAnchor::parse_coord("37.69,-97.34", 80.0).unwrap();
+
+        let root_a = match_anchor_root(&lines, &mut topo, &denver).unwrap();
+        let root_b = match_anchor_root(&lines, &mut topo, &wichita).unwrap();
+        assert_eq!(root_a, root_b);
+
+        let cut = find_min_cut_seams(&lines, &mut topo, root_a, &denver, &wichita, 10);
+        match cut {
+            SeamCut::MinCut(corridors) => {
+                assert_eq!(corridors.len(), 2, "expected 2 Plains seams: {corridors:?}");
+                let cut_ways: HashSet<i64> = corridors
+                    .iter()
+                    .flat_map(|c| c.hops.iter())
+                    .filter_map(|e| match e {
+                        CutElement::Way { osm_id, .. } => Some(*osm_id),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(cut_ways.contains(&6001), "missing seam 6001: {cut_ways:?}");
+                assert!(cut_ways.contains(&6002), "missing seam 6002: {cut_ways:?}");
+                assert!(!cut_ways.contains(&5001), "should not cut Rockies way 5001");
             }
             other => panic!("expected MinCut, got {other:?}"),
         }
