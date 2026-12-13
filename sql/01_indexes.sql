@@ -52,3 +52,9 @@ CREATE INDEX IF NOT EXISTS power_point_geom_idx
 
 CREATE INDEX IF NOT EXISTS power_poly_geom_idx
     ON power_polygon USING gist (geom);
+
+CREATE INDEX IF NOT EXISTS power_circuit_osm_id_idx
+    ON power_circuit (osm_id);
+
+CREATE INDEX IF NOT EXISTS power_circuit_way_ids_idx
+    ON power_circuit USING gin (way_ids);

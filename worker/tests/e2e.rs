@@ -146,7 +146,7 @@ async fn every_polygon_has_matching_label_point() {
 async fn multipolygon_plant_has_centroid_and_metadata() {
     let pool = connect().await;
     let row = sqlx::query(
-        "SELECT kind, name, capacity, capacity_pretty, fuel, operator, \
+        "SELECT kind, name, capacity, capacity_pretty, fuel, operator, start_date, \
                 refs->>'US:EIA' AS eia_ref, \
                 ST_X(ST_Transform(geom, 4326)) AS lon, \
                 ST_Y(ST_Transform(geom, 4326)) AS lat \
@@ -163,6 +163,7 @@ async fn multipolygon_plant_has_centroid_and_metadata() {
     assert_eq!(row.get::<String, _>("capacity_pretty"), "200 MW");
     assert_eq!(row.get::<String, _>("fuel"), "solar");
     assert_eq!(row.get::<String, _>("operator"), "Test Power LLC");
+    assert_eq!(row.get::<String, _>("start_date"), "2021");
     assert_eq!(row.get::<String, _>("eia_ref"), "65308");
 
     let lon: f64 = row.get("lon");
@@ -189,7 +190,8 @@ async fn site_relation_and_closed_way_substation_imported() {
     assert_eq!(site.get::<String, _>("fuel"), "wind");
 
     let sub = sqlx::query(
-        "SELECT kind, name, max_voltage FROM power_point WHERE osm_type = 'W' AND osm_id = 2009",
+        "SELECT kind, name, max_voltage, location, start_date \
+         FROM power_point WHERE osm_type = 'W' AND osm_id = 2009",
     )
     .fetch_one(&pool)
     .await
@@ -197,6 +199,77 @@ async fn site_relation_and_closed_way_substation_imported() {
     assert_eq!(sub.get::<String, _>("kind"), "substation");
     assert_eq!(sub.get::<String, _>("name"), "Test 230kV Substation");
     assert_eq!(sub.get::<i32, _>("max_voltage"), 230_000);
+    assert_eq!(sub.get::<String, _>("location"), "indoor");
+    assert_eq!(sub.get::<String, _>("start_date"), "2012-06");
+}
+
+#[tokio::test]
+async fn circuits_and_metadata_projected_into_tiles() {
+    let pool = connect().await;
+
+    let circuit = sqlx::query(
+        "SELECT kind, name, max_voltage, operator, transmission_system, start_date, \
+                normally_open, way_ids, members::text AS members_json \
+         FROM power_circuit WHERE osm_id = 1003",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("modern power=circuit relation 1003 must exist in power_circuit");
+    assert_eq!(circuit.get::<String, _>("kind"), "circuit");
+    assert_eq!(circuit.get::<String, _>("name"), "Test 400kV Circuit 1");
+    assert_eq!(circuit.get::<i32, _>("max_voltage"), 400_000);
+    assert_eq!(circuit.get::<String, _>("operator"), "Test Grid Co");
+    assert_eq!(
+        circuit.get::<String, _>("transmission_system"),
+        "Continental-Europe"
+    );
+    assert_eq!(circuit.get::<String, _>("start_date"), "1985");
+    assert!(!circuit.get::<bool, _>("normally_open"));
+    assert_eq!(circuit.get::<Vec<i64>, _>("way_ids"), vec![2001, 2009]);
+    assert!(
+        circuit
+            .get::<String, _>("members_json")
+            .contains("\"role\":\"substation\"")
+    );
+
+    let route = sqlx::query(
+        "SELECT kind, name, max_voltage, normally_open, way_ids FROM power_circuit WHERE osm_id = 1004",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("legacy route=power relation 1004 must exist in power_circuit");
+    assert_eq!(route.get::<String, _>("kind"), "route");
+    assert_eq!(route.get::<String, _>("name"), "Legacy 115kV Route");
+    assert_eq!(route.get::<i32, _>("max_voltage"), 115_000);
+    assert!(route.get::<bool, _>("normally_open"));
+    assert_eq!(route.get::<Vec<i64>, _>("way_ids"), vec![2002]);
+
+    // Verify start_date & point location flow through MVT tiles
+    let (x12, y12) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 12);
+    let mvt = fetch_tile(&pool, 12, x12, y12).await;
+    let lines = layer_features(&mvt, "power-line");
+    let points = layer_features(&mvt, "power-point");
+    let polys = layer_features(&mvt, "power-polygon");
+    assert!(
+        has_str(&lines, "start_date", "1985"),
+        "z12 power-line missing start_date"
+    );
+    assert!(
+        has_str(&points, "location", "indoor"),
+        "z12 power-point missing location"
+    );
+    assert!(
+        has_str(&points, "start_date", "2012-06"),
+        "z12 power-point missing start_date"
+    );
+    assert!(
+        has_str(&polys, "location", "indoor"),
+        "z12 power-polygon missing location"
+    );
+    assert!(
+        has_str(&polys, "start_date", "2021"),
+        "z12 power-polygon missing start_date"
+    );
 }
 
 #[tokio::test]

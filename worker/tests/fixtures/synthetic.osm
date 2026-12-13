@@ -115,6 +115,7 @@
     <tag k="voltage" v="400000"/>
     <tag k="name" v="Test 400kV Line"/>
     <tag k="ref:US:EIA" v="123"/>
+    <tag k="start_date" v="1985"/>
   </way>
 
   <way id="2002" version="1">
@@ -162,6 +163,8 @@
     <nd ref="301"/><nd ref="302"/><nd ref="303"/><nd ref="304"/><nd ref="301"/>
     <tag k="power" v="substation"/>
     <tag k="voltage" v="230000"/>
+    <tag k="location" v="indoor"/>
+    <tag k="start_date" v="2012-06"/>
     <tag k="name" v="Test 230kV Substation"/>
   </way>
 
@@ -306,6 +309,7 @@
     <tag k="name" v="Horizon Solar Fixture"/>
     <tag k="operator" v="Test Power LLC"/>
     <tag k="ref:US:EIA" v="65308"/>
+    <tag k="start_date" v="2021"/>
   </relation>
 
   <relation id="1002" version="1">
@@ -315,5 +319,29 @@
     <tag k="plant:source" v="wind"/>
     <tag k="plant:output:electricity" v="500 MW"/>
     <tag k="name" v="Test Site Plant"/>
+  </relation>
+
+  <!-- Modern power=circuit relation -->
+  <relation id="1003" version="1">
+    <member type="way" ref="2001" role="line"/>
+    <member type="way" ref="2009" role="substation"/>
+    <tag k="type" v="power"/>
+    <tag k="power" v="circuit"/>
+    <tag k="voltage" v="400000"/>
+    <tag k="frequency" v="50"/>
+    <tag k="name" v="Test 400kV Circuit 1"/>
+    <tag k="operator" v="Test Grid Co"/>
+    <tag k="transmission_system" v="Continental-Europe"/>
+    <tag k="start_date" v="1985"/>
+  </relation>
+
+  <!-- Legacy route=power relation -->
+  <relation id="1004" version="1">
+    <member type="way" ref="2002" role=""/>
+    <tag k="type" v="route"/>
+    <tag k="route" v="power"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="normally_open" v="yes"/>
+    <tag k="name" v="Legacy 115kV Route"/>
   </relation>
 </osm>

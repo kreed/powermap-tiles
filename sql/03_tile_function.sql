@@ -89,7 +89,7 @@ BEGIN
             l.voltages[3] AS voltage3, cardinality(l.voltages) AS voltage_count,
             l.voltage_pretty, l.frequency, l.is_dc, l.cables, l.circuits,
             l.name, l.ref, l.refs::text AS refs,
-            l.operator, l.operator_wikidata, l.wikidata, l.wikipedia, l.website,
+            l.operator, l.operator_wikidata, l.start_date, l.wikidata, l.wikipedia, l.website,
             g.grid_id,
             ST_AsMVTGeom(
                 CASE WHEN simplify_tol > 0 THEN ST_Simplify(l.geom, simplify_tol) ELSE l.geom END,
@@ -171,11 +171,11 @@ BEGIN
     SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
     FROM (
         SELECT
-            p.osm_type, p.osm_id, p.kind, p.substation, p.construction, p.disused,
+            p.osm_type, p.osm_id, p.kind, p.substation, p.location, p.construction, p.disused,
             p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
             p.fuel, p.capacity, p.capacity_pretty,
             p.name, p.ref, p.refs::text AS refs,
-            p.operator, p.operator_wikidata, p.wikidata, p.wikipedia, p.website,
+            p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
             g.grid_id,
             ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
         FROM filtered p
@@ -228,12 +228,13 @@ BEGIN
             FROM (
                 SELECT
                     (poly).osm_type, (poly).osm_id, (poly).kind, (poly).substation,
+                    (p).location,
                     (poly).fuel, (poly).construction, (poly).disused,
                     (p).max_voltage, (p).voltage_pretty, (p).frequency,
                     COALESCE((p).is_dc, false) AS is_dc,
                     (p).capacity, (p).capacity_pretty,
                     (p).name, (p).ref, (p).refs::text AS refs,
-                    (p).operator, (p).operator_wikidata, (p).wikidata, (p).wikipedia, (p).website,
+                    (p).operator, (p).operator_wikidata, (p).start_date, (p).wikidata, (p).wikipedia, (p).website,
                     grid_id,
                     ST_AsMVTGeom(
                         (poly).geom,
