@@ -159,6 +159,15 @@
     <tag k="voltage" v="115000"/>
   </way>
 
+  <!-- Switchable busbar (e.g. Tenaska Frontier/Kiamichi) between way 2001 and way 2002 -->
+  <way id="2014" version="1">
+    <nd ref="102"/><nd ref="112"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="transmission_system" v="switchable"/>
+  </way>
+
   <!-- Relations -->
   <relation id="1001" version="1">
     <member type="way" ref="2006" role="outer"/>
