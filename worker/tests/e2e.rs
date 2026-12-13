@@ -381,6 +381,28 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "transmission_system=switchable busbar 2014 should be marked normally_open"
     );
 
+    let grid_split_way: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2015",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        grid_split_way.is_none(),
+        "way 2015 split across interior normally_open switch 505 between two grids must have no single grid_id"
+    );
+
+    let grid_unlabeled_sub: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2016",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        grid_unlabeled_sub.is_none(),
+        "substation 2016 with internal plain power=line 2017 must not bridge way 2018 (grid_400) and way 2019 (grid_115)"
+    );
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )

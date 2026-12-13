@@ -71,6 +71,21 @@
     <tag k="switch" v="disconnector"/>
     <tag k="normally_open" v="yes"/>
   </node>
+  <!-- Mid-way normally-open switch node on single unsplit way 2015 -->
+  <node id="505" version="1" lat="49.505" lon="6.015">
+    <tag k="power" v="switch"/>
+    <tag k="switch" v="disconnector"/>
+    <tag k="normally_open" v="yes"/>
+  </node>
+  <!-- Detailed substation polygon (way 2016) with unlabeled internal line (way 2017) -->
+  <node id="601" version="1" lat="49.710" lon="6.310"/>
+  <node id="602" version="1" lat="49.710" lon="6.314"/>
+  <node id="603" version="1" lat="49.714" lon="6.314"/>
+  <node id="604" version="1" lat="49.714" lon="6.310"/>
+  <node id="605" version="1" lat="49.711" lon="6.311"/>
+  <node id="606" version="1" lat="49.711" lon="6.313"/>
+  <node id="607" version="1" lat="49.712" lon="6.311"/>
+  <node id="608" version="1" lat="49.712" lon="6.313"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -166,6 +181,37 @@
     <tag k="line" v="busbar"/>
     <tag k="voltage" v="115000"/>
     <tag k="transmission_system" v="switchable"/>
+  </way>
+
+  <!-- Single unsplit way connecting way 2001 (101) and way 2002 (111) across interior open switch 505 -->
+  <way id="2015" version="1">
+    <nd ref="101"/><nd ref="505"/><nd ref="111"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+
+  <!-- Substation with internal plain power=line (no line=busbar/bay): must not coarsely bridge 2018 & 2019 -->
+  <way id="2016" version="1">
+    <nd ref="601"/><nd ref="602"/><nd ref="603"/><nd ref="604"/><nd ref="601"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="transmission"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="name" v="Test Unlabeled Internal Yard"/>
+  </way>
+  <way id="2017" version="1">
+    <nd ref="605"/><nd ref="606"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+  <way id="2018" version="1">
+    <nd ref="103"/><nd ref="607"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+  <way id="2019" version="1">
+    <nd ref="113"/><nd ref="608"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
   </way>
 
   <!-- Relations -->
