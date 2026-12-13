@@ -92,6 +92,7 @@ pub struct ParsedPower {
     pub refs: BTreeMap<String, String>,
     pub operator: Option<String>,
     pub operator_wikidata: Option<String>,
+    pub start_date: Option<String>,
     pub wikidata: Option<String>,
     pub wikipedia: Option<String>,
     pub website: Option<String>,
@@ -312,6 +313,7 @@ where
     let mut operator: Option<&str> = None;
     let mut operator_short: Option<&str> = None;
     let mut operator_wikidata: Option<&str> = None;
+    let mut start_date: Option<&str> = None;
     let mut wikidata: Option<&str> = None;
     let mut wikipedia: Option<&str> = None;
     let mut website: Option<&str> = None;
@@ -341,6 +343,7 @@ where
             "operator" => operator = Some(v),
             "operator:short" => operator_short = Some(v),
             "operator:wikidata" => operator_wikidata = Some(v),
+            "start_date" => start_date = Some(v),
             "wikidata" => wikidata = Some(v),
             "wikipedia" => wikipedia = Some(v),
             "website" => website = Some(v),
@@ -420,6 +423,7 @@ where
         refs,
         operator: parse_operator(operator, operator_short),
         operator_wikidata: trim_non_empty(operator_wikidata).map(str::to_owned),
+        start_date: trim_non_empty(start_date).map(str::to_owned),
         wikidata: trim_non_empty(wikidata).map(str::to_owned),
         wikipedia: trim_non_empty(wikipedia).map(str::to_owned),
         website: trim_non_empty(website).map(str::to_owned),

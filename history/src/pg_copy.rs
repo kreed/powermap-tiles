@@ -222,13 +222,15 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         };
         let refs_json = format_refs_json(&p.refs);
 
-        // Columns: osm_type, osm_id, kind, substation, construction, disused,
+        // Columns: osm_type, osm_id, kind, substation, location, construction, disused,
         //          max_voltage, voltage_pretty, frequency, is_dc,
         //          fuel, capacity, capacity_pretty,
-        //          name, ref, refs, operator, operator_wikidata, wikidata, wikipedia, website,
+        //          name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website,
         //          vf, vt, geom
         write!(self.points, "{osm_type}\t{osm_id}\t{}\t", p.kind.as_str())?;
         write_pg_opt_text(&mut self.points, sub)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.location.as_deref())?;
         self.points.write_all(b"\t")?;
         write_pg_bool(&mut self.points, p.construction)?;
         self.points.write_all(b"\t")?;
@@ -257,6 +259,8 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         write_pg_opt_text(&mut self.points, p.operator.as_deref())?;
         self.points.write_all(b"\t")?;
         write_pg_opt_text(&mut self.points, p.operator_wikidata.as_deref())?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, p.start_date.as_deref())?;
         self.points.write_all(b"\t")?;
         write_pg_opt_text(&mut self.points, p.wikidata.as_deref())?;
         self.points.write_all(b"\t")?;
@@ -312,7 +316,7 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
                 // Columns: osm_id, kind, line_subtype, location, construction, disused,
                 //          voltages, max_voltage, voltage_pretty, frequency, is_dc,
                 //          cables, circuits, name, ref, refs,
-                //          operator, operator_wikidata, wikidata, wikipedia, website,
+                //          operator, operator_wikidata, start_date, wikidata, wikipedia, website,
                 //          vf, vt, geom
                 write!(self.lines, "{osm_id}\t{}\t", p.kind.as_str())?;
                 write_pg_opt_text(&mut self.lines, p.line_subtype.as_deref())?;
@@ -346,6 +350,8 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
                 write_pg_opt_text(&mut self.lines, p.operator.as_deref())?;
                 self.lines.write_all(b"\t")?;
                 write_pg_opt_text(&mut self.lines, p.operator_wikidata.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_text(&mut self.lines, p.start_date.as_deref())?;
                 self.lines.write_all(b"\t")?;
                 write_pg_opt_text(&mut self.lines, p.wikidata.as_deref())?;
                 self.lines.write_all(b"\t")?;
@@ -444,6 +450,7 @@ mod tests {
                     ("cables", "6"),
                     ("operator", "Oncor"),
                     ("ref:US:EIA", "123"),
+                    ("start_date", "1985"),
                 ])
                 .unwrap(),
                 geom: Geom::LineString(vec![(0, 0), (10_000_000, 10_000_000)]),
@@ -461,6 +468,8 @@ mod tests {
                     ("power", "construction"),
                     ("construction", "plant"),
                     ("name", "Solar Park"),
+                    ("location", "outdoor"),
+                    ("start_date", "2024-06"),
                     ("plant:source", "solar"),
                     ("plant:output:electricity", "150 MW"),
                 ])
@@ -483,7 +492,7 @@ mod tests {
 
         let line_row = String::from_utf8(writers.lines).unwrap();
         let lcols: Vec<&str> = line_row.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(lcols.len(), 24);
+        assert_eq!(lcols.len(), 25);
         assert_eq!(lcols[0], "42");
         assert_eq!(lcols[1], "line");
         assert_eq!(lcols[6], "{345000,138000}");
@@ -493,19 +502,22 @@ mod tests {
         assert_eq!(lcols[12], "2");
         assert_eq!(lcols[15], "{\"US:EIA\":\"123\"}");
         assert_eq!(lcols[16], "Oncor");
-        assert!(lcols[23].starts_with("0102000020110F000002000000"));
+        assert_eq!(lcols[18], "1985");
+        assert!(lcols[24].starts_with("0102000020110F000002000000"));
 
         let point_row = String::from_utf8(writers.points).unwrap();
         let pcols: Vec<&str> = point_row.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(pcols.len(), 24);
+        assert_eq!(pcols.len(), 26);
         assert_eq!(pcols[0], "W");
         assert_eq!(pcols[1], "99");
         assert_eq!(pcols[2], "plant");
-        assert_eq!(pcols[4], "t");
-        assert_eq!(pcols[10], "solar");
-        assert_eq!(pcols[11], "150000000");
-        assert_eq!(pcols[12], "150 MW");
-        assert_eq!(pcols[13], "Solar Park");
+        assert_eq!(pcols[4], "outdoor");
+        assert_eq!(pcols[5], "t");
+        assert_eq!(pcols[11], "solar");
+        assert_eq!(pcols[12], "150000000");
+        assert_eq!(pcols[13], "150 MW");
+        assert_eq!(pcols[14], "Solar Park");
+        assert_eq!(pcols[19], "2024-06");
 
         let poly_row = String::from_utf8(writers.polygons).unwrap();
         let gcols: Vec<&str> = poly_row.trim_end_matches('\n').split('\t').collect();

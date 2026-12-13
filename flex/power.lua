@@ -1,8 +1,9 @@
 -- osm2pgsql v2 Flex configuration for powermap
--- Produces three unified tables in EPSG:3857:
+-- Produces four tables in EPSG:3857 (plus relation-only power_circuit):
 --   - power_line    (ways: transmission/distribution lines & cables)
 --   - power_point   (nodes + polygon pole_of_inaccessibility labels + site centroids)
 --   - power_polygon (closed ways & multipolygons: minimal fill attributes)
+--   - power_circuit (relations: power=circuit and legacy route=power)
 
 local power_line = osm2pgsql.define_table({
     name = 'power_line',
@@ -27,6 +28,7 @@ local power_line = osm2pgsql.define_table({
         { column = 'refs',           type = 'jsonb' },
         { column = 'operator',       type = 'text' },
         { column = 'operator_wikidata', type = 'text' },
+        { column = 'start_date',     type = 'text' },
         { column = 'wikidata',       type = 'text' },
         { column = 'wikipedia',      type = 'text' },
         { column = 'website',        type = 'text' },
@@ -40,6 +42,7 @@ local power_point = osm2pgsql.define_table({
     columns = {
         { column = 'kind',            type = 'text', not_null = true },
         { column = 'substation',      type = 'text' },
+        { column = 'location',        type = 'text' },
         { column = 'construction',    type = 'bool', not_null = true },
         { column = 'disused',         type = 'bool', not_null = true },
         { column = 'normally_open',   type = 'bool', not_null = true },
@@ -56,6 +59,7 @@ local power_point = osm2pgsql.define_table({
         { column = 'refs',            type = 'jsonb' },
         { column = 'operator',        type = 'text' },
         { column = 'operator_wikidata', type = 'text' },
+        { column = 'start_date',      type = 'text' },
         { column = 'wikidata',        type = 'text' },
         { column = 'wikipedia',       type = 'text' },
         { column = 'website',         type = 'text' },
@@ -73,6 +77,34 @@ local power_polygon = osm2pgsql.define_table({
         { column = 'construction', type = 'bool', not_null = true },
         { column = 'disused',      type = 'bool', not_null = true },
         { column = 'geom',         type = 'multipolygon', projection = 3857, not_null = true },
+    },
+})
+
+local power_circuit = osm2pgsql.define_table({
+    name = 'power_circuit',
+    ids = { type = 'relation', id_column = 'osm_id' },
+    columns = {
+        { column = 'kind',                type = 'text', not_null = true },
+        { column = 'construction',        type = 'bool', not_null = true },
+        { column = 'disused',             type = 'bool', not_null = true },
+        { column = 'voltages',            sql_type = 'int4[]', not_null = true },
+        { column = 'max_voltage',         type = 'int4' },
+        { column = 'voltage_pretty',      type = 'text' },
+        { column = 'frequency',           type = 'text' },
+        { column = 'is_dc',               type = 'bool', not_null = true },
+        { column = 'cables',              type = 'text' },
+        { column = 'transmission_system', type = 'text' },
+        { column = 'name',                type = 'text' },
+        { column = 'ref',                 type = 'text' },
+        { column = 'refs',                type = 'jsonb' },
+        { column = 'operator',            type = 'text' },
+        { column = 'operator_wikidata',   type = 'text' },
+        { column = 'start_date',          type = 'text' },
+        { column = 'wikidata',            type = 'text' },
+        { column = 'wikipedia',           type = 'text' },
+        { column = 'website',             type = 'text' },
+        { column = 'way_ids',             sql_type = 'int8[]', not_null = true },
+        { column = 'members',             type = 'jsonb' },
     },
 })
 
@@ -341,6 +373,7 @@ local function build_point_row(kind, construction, disused, tags, geom)
     return {
         kind = kind,
         substation = trim(tags.substation),
+        location = trim(tags.location),
         construction = construction,
         disused = disused,
         normally_open = (trim(tags.normally_open) == 'yes'),
@@ -357,11 +390,36 @@ local function build_point_row(kind, construction, disused, tags, geom)
         refs = extract_refs(tags),
         operator = parse_operator(tags),
         operator_wikidata = trim(tags['operator:wikidata']),
+        start_date = trim(tags.start_date),
         wikidata = trim(tags.wikidata),
         wikipedia = trim(tags.wikipedia),
         website = trim(tags.website),
         geom = geom,
     }
+end
+
+local function resolve_circuit(tags)
+    local rel_type = trim(tags.type)
+    if rel_type == 'power' then
+        local kind, construction, disused = resolve_power(tags)
+        if kind == 'circuit' then
+            return 'circuit', construction, disused
+        end
+    elseif rel_type == 'route' then
+        local r = trim(tags.route)
+        if r == 'power' then
+            return 'route', false, (trim(tags.disused) == 'yes')
+        elseif r == 'construction' and trim(tags['construction:route'] or tags.construction) == 'power' then
+            return 'route', true, false
+        elseif r == 'disused' and trim(tags['disused:route'] or tags.disused) == 'power' then
+            return 'route', false, true
+        elseif trim(tags['construction:route']) == 'power' then
+            return 'route', true, false
+        elseif trim(tags['disused:route']) == 'power' then
+            return 'route', false, true
+        end
+    end
+    return nil, false, false
 end
 
 function osm2pgsql.process_node(object)
@@ -411,6 +469,7 @@ function osm2pgsql.process_way(object)
             refs = extract_refs(object.tags),
             operator = parse_operator(object.tags),
             operator_wikidata = trim(object.tags['operator:wikidata']),
+            start_date = trim(object.tags.start_date),
             wikidata = trim(object.tags.wikidata),
             wikipedia = trim(object.tags.wikipedia),
             website = trim(object.tags.website),
@@ -461,6 +520,50 @@ function osm2pgsql.select_relation_members(relation)
 end
 
 function osm2pgsql.process_relation(object)
+    local circuit_kind, circuit_construction, circuit_disused = resolve_circuit(object.tags)
+    if circuit_kind then
+        local voltages_pg, max_voltage, voltage_pretty = parse_voltages(object.tags.voltage)
+        local frequency = trim(object.tags.frequency)
+        local way_id_parts = {}
+        local members = {}
+        for _, m in ipairs(object.members) do
+            if m.type == 'w' then
+                way_id_parts[#way_id_parts + 1] = tostring(m.ref)
+            end
+            local entry = { type = m.type, id = m.ref }
+            local role = trim(m.role)
+            if role then
+                entry.role = role
+            end
+            members[#members + 1] = entry
+        end
+
+        power_circuit:insert({
+            kind = circuit_kind,
+            construction = circuit_construction,
+            disused = circuit_disused,
+            voltages = voltages_pg,
+            max_voltage = max_voltage,
+            voltage_pretty = voltage_pretty,
+            frequency = frequency,
+            is_dc = (frequency == '0'),
+            cables = trim(object.tags.cables),
+            transmission_system = trim(object.tags.transmission_system),
+            name = trim(object.tags.name),
+            ref = trim(object.tags.ref),
+            refs = extract_refs(object.tags),
+            operator = parse_operator(object.tags),
+            operator_wikidata = trim(object.tags['operator:wikidata']),
+            start_date = trim(object.tags.start_date),
+            wikidata = trim(object.tags.wikidata),
+            wikipedia = trim(object.tags.wikipedia),
+            website = trim(object.tags.website),
+            way_ids = '{' .. table.concat(way_id_parts, ',') .. '}',
+            members = (#members > 0) and members or nil,
+        })
+        return
+    end
+
     local rel_type = object.tags.type
     local kind, construction, disused = resolve_power(object.tags)
     if not kind then
