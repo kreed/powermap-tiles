@@ -489,6 +489,7 @@ pub(crate) struct CompAcc {
     pub way_count: usize,
     pub approx_km: f64,
     pub max_voltage: Option<i32>,
+    pub anchor_is_split: bool,
     pub anchor_voltage: i32,
     pub anchor_osm_id: i64,
 }
@@ -661,12 +662,14 @@ pub(crate) fn build_topology<'a>(
     for (seg_idx, &line_idx) in seg_to_line.iter().enumerate() {
         let l = &lines[line_idx];
         let seg_count = split_way_segs.get(&line_idx).map_or(1, Vec::len);
+        let is_split = seg_count > 1;
         let root = dsu.find(seg_idx);
         let v = l.max_voltage.unwrap_or(0);
         let acc = comps.entry(root).or_insert(CompAcc {
             way_count: 0,
             approx_km: 0.0,
             max_voltage: l.max_voltage,
+            anchor_is_split: is_split,
             anchor_voltage: v,
             anchor_osm_id: l.osm_id,
         });
@@ -676,7 +679,12 @@ pub(crate) fn build_topology<'a>(
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        if v > acc.anchor_voltage || (v == acc.anchor_voltage && l.osm_id < acc.anchor_osm_id) {
+        let better_anchor = (!is_split && acc.anchor_is_split)
+            || (is_split == acc.anchor_is_split
+                && (v > acc.anchor_voltage
+                    || (v == acc.anchor_voltage && l.osm_id < acc.anchor_osm_id)));
+        if better_anchor {
+            acc.anchor_is_split = is_split;
             acc.anchor_voltage = v;
             acc.anchor_osm_id = l.osm_id;
         }
@@ -818,18 +826,43 @@ pub fn solve_grids(
         }
     }
 
-    // Assign final (grid_id, display_name) to qualifying components
+    // Assign final (grid_id, display_name) to qualifying components in deterministic
+    // order, disambiguating unnamed IDs if a split way anchors multiple components.
+    let mut ordered_comps: Vec<(usize, CompAcc)> = comps.into_iter().collect();
+    ordered_comps.sort_by(|(root_a, a), (root_b, b)| {
+        b.approx_km
+            .partial_cmp(&a.approx_km)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.anchor_osm_id.cmp(&b.anchor_osm_id))
+            .then_with(|| root_a.cmp(root_b))
+    });
+
+    let mut used_ids: HashSet<String> = HashSet::with_capacity(ordered_comps.len());
     let mut root_label: HashMap<usize, (String, Option<String>)> = HashMap::new();
     let mut stats: Vec<GridStatRow> = Vec::new();
-    for (root, acc) in comps {
+    for (root, acc) in ordered_comps {
         let (grid_id, name) = if let Some(seeds_here) = root_seeds.get(&root) {
             let s = seeds_here[0].0;
             (s.grid_id.to_owned(), Some(s.name.to_owned()))
         } else if acc.approx_km >= MIN_UNNAMED_KM {
-            (format!("#{}", acc.anchor_osm_id), None)
+            let base = format!("#{}", acc.anchor_osm_id);
+            let id = if used_ids.contains(&base) {
+                let mut suffix = 2usize;
+                loop {
+                    let cand = format!("{base}-{suffix}");
+                    if !used_ids.contains(&cand) {
+                        break cand;
+                    }
+                    suffix += 1;
+                }
+            } else {
+                base
+            };
+            (id, None)
         } else {
             continue;
         };
+        used_ids.insert(grid_id.clone());
 
         stats.push(GridStatRow {
             grid_id: grid_id.clone(),
@@ -1844,5 +1877,33 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn split_unnamed_way_never_emits_duplicate_grid_stat_ids() {
+        // A single 20 km unnamed way (999) split across an interior blocked node (555)
+        // creates two >= 5 km unnamed components that both have way 999 as their sole way.
+        // Verify stats has two distinct grid_ids (no duplicate primary key in power_grid_stats).
+        let lines = vec![make_line(
+            999,
+            Some(138_000),
+            LineFreq::Hz50,
+            -17.7,
+            177.9,
+            &[1, 2, 555, 3, 4],
+        )];
+        let blocked = HashSet::from([555]);
+
+        let out = solve_grids(&lines, &blocked, &[], GRID_SEEDS);
+        assert_eq!(out.stats.len(), 2);
+        let unique_ids: HashSet<&str> = out.stats.iter().map(|s| s.grid_id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            2,
+            "duplicate grid_ids in stats: {:?}",
+            out.stats
+        );
+        assert!(unique_ids.contains("#999"));
+        assert!(unique_ids.contains("#999-2"));
     }
 }
