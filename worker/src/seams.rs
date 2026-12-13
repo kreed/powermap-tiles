@@ -466,11 +466,18 @@ pub async fn trace_grid_seams(
     let GridGraph {
         lines,
         blocked_nodes,
+        crossing_nodes,
         substations,
     } = fetch_grid_graph(&mut conn).await?;
     let fetch_ms = start.elapsed().as_millis();
 
-    let mut topo = build_topology(&lines, &blocked_nodes, &substations, GRID_SEEDS);
+    let mut topo = build_topology(
+        &lines,
+        &blocked_nodes,
+        &crossing_nodes,
+        &substations,
+        GRID_SEEDS,
+    );
 
     // Map grid_id -> (root, &GridSeed)
     let mut seed_by_id: HashMap<&str, (usize, &GridSeed)> = HashMap::new();
@@ -1000,7 +1007,7 @@ mod tests {
             way_ends: vec![(103, None), (203, None)],
         }];
 
-        let mut topo = build_topology(&lines, &HashSet::new(), &subs, GRID_SEEDS);
+        let mut topo = build_topology(&lines, &HashSet::new(), &HashSet::new(), &subs, GRID_SEEDS);
         let root = topo.dsu.find(0);
         let ercot = GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap();
         let eastern = GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap();
@@ -1057,7 +1064,7 @@ mod tests {
             way_ends: vec![(9101, None), (9102, None)],
         }];
 
-        let mut topo = build_topology(&lines, &HashSet::new(), &subs, GRID_SEEDS);
+        let mut topo = build_topology(&lines, &HashSet::new(), &HashSet::new(), &subs, GRID_SEEDS);
         let root = topo.dsu.find(0);
         let ercot = GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap();
         let eastern = GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap();

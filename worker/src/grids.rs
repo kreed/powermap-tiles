@@ -511,6 +511,7 @@ pub(crate) struct GridTopology<'a> {
 pub(crate) fn build_topology<'a>(
     lines: &[BulkLine],
     blocked_nodes: &HashSet<i64>,
+    crossing_nodes: &HashSet<i64>,
     substations: &[SubstationBridge],
     seeds: &'a [GridSeed],
 ) -> GridTopology<'a> {
@@ -574,7 +575,9 @@ pub(crate) fn build_topology<'a>(
                 line_end_seg[idx] = Some(seg_idx);
             }
             for &nid in &l.nodes[start..end] {
-                node_to_lines.entry(nid).or_default().push(seg_idx);
+                if !crossing_nodes.contains(&nid) {
+                    node_to_lines.entry(nid).or_default().push(seg_idx);
+                }
             }
         }
 
@@ -750,6 +753,7 @@ pub(crate) fn build_topology<'a>(
 pub fn solve_grids(
     lines: &[BulkLine],
     blocked_nodes: &HashSet<i64>,
+    crossing_nodes: &HashSet<i64>,
     substations: &[SubstationBridge],
     seeds: &[GridSeed],
 ) -> SolveOutput {
@@ -765,7 +769,7 @@ pub fn solve_grids(
         root_seeds,
         freq_blocked_nodes,
         freq_blocked_subs,
-    } = build_topology(lines, blocked_nodes, substations, seeds);
+    } = build_topology(lines, blocked_nodes, crossing_nodes, substations, seeds);
 
     // Detect & diagnose seed collisions via on-demand BFS shortest path
     let mut seed_collisions = 0usize;
@@ -1013,6 +1017,7 @@ fn copy_escape(s: &str) -> String {
 pub(crate) struct GridGraph {
     pub lines: Vec<BulkLine>,
     pub blocked_nodes: HashSet<i64>,
+    pub crossing_nodes: HashSet<i64>,
     pub substations: Vec<SubstationBridge>,
 }
 
@@ -1025,18 +1030,36 @@ pub(crate) async fn fetch_grid_graph(
             .await
             .context("checking planet_osm_ways")?;
 
-    // 1. Materialize converter points, normally-open switches, converter substation
-    //    yards, and HVDC-adjacent substations once in a single scan of power_point
-    //    using tiny point/endpoint-driven spatial probes.
+    // 1. Materialize converter points, normally-open switches, line_management=cross
+    //    towers, converter substation yards, and HVDC-adjacent substations once in a
+    //    single scan of power_point using tiny point/endpoint-driven spatial probes.
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs,
                               power_grid_membership_stage, power_grid_stats_stage;
 
          CREATE TEMP TABLE tmp_barrier_pts AS
-         SELECT osm_type, osm_id, kind, geom
+         SELECT
+             osm_type,
+             osm_id,
+             kind,
+             (
+                 kind = 'converter'
+                 OR (osm_type = 'N' AND kind = 'switch' AND normally_open)
+             ) AS is_barrier,
+             (
+                 osm_type = 'N'
+                 AND line_management IS NOT NULL
+                 AND 'cross' = ANY(string_to_array(lower(replace(line_management, ' ', '')), ';'))
+             ) AS is_crossing,
+             geom
          FROM power_point
          WHERE kind = 'converter'
-            OR (osm_type = 'N' AND kind = 'switch' AND normally_open);
+            OR (osm_type = 'N' AND kind = 'switch' AND normally_open)
+            OR (
+                osm_type = 'N'
+                AND line_management IS NOT NULL
+                AND 'cross' = ANY(string_to_array(lower(replace(line_management, ' ', '')), ';'))
+            );
          CREATE INDEX ON tmp_barrier_pts USING gist (geom);
          ANALYZE tmp_barrier_pts;
 
@@ -1087,7 +1110,7 @@ pub(crate) async fn fetch_grid_graph(
     // across a split tower.
     let blocked_node_rows: Vec<i64> = if has_slim_ways {
         sqlx::query_scalar(
-            "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N'
+            "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier
              UNION
              SELECT pt.osm_id
              FROM tmp_conv_polys cp
@@ -1124,7 +1147,7 @@ pub(crate) async fn fetch_grid_graph(
         .context("fetching converter barrier node IDs")?
     } else {
         sqlx::query_scalar(
-            "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N'
+            "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier
              UNION
              SELECT pt.osm_id
              FROM tmp_conv_polys cp
@@ -1156,6 +1179,24 @@ pub(crate) async fn fetch_grid_graph(
         .context("fetching converter barrier node IDs")?
     };
     let blocked_nodes: HashSet<i64> = blocked_node_rows.into_iter().collect();
+
+    let crossing_node_rows: Vec<i64> = if has_slim_ways {
+        sqlx::query_scalar("SELECT osm_id FROM tmp_barrier_pts WHERE is_crossing")
+            .fetch_all(&mut **conn)
+            .await
+            .context("fetching line_management=cross node IDs")?
+    } else {
+        sqlx::query_scalar(
+            "SELECT ((round(ST_X(geom) / 5.0)::bigint) << 32)
+                 | (round(ST_Y(geom) / 5.0)::bigint & x'ffffffff'::bigint)
+             FROM tmp_barrier_pts
+             WHERE is_crossing",
+        )
+        .fetch_all(&mut **conn)
+        .await
+        .context("fetching line_management=cross node IDs")?
+    };
+    let crossing_nodes: HashSet<i64> = crossing_node_rows.into_iter().collect();
 
     // 2. Fetch core AC transmission lines (>=40 kV), excluding normally-open
     //    tie lines, busbars/bays, and short internal jumpers inside converter yards.
@@ -1315,6 +1356,7 @@ pub(crate) async fn fetch_grid_graph(
              AND NOT EXISTS (
                  SELECT 1 FROM tmp_barrier_pts sw
                  WHERE sw.kind = 'switch'
+                   AND sw.is_barrier
                    AND ST_Intersects(s.geom, sw.geom)
              ) AS bridge_lines,
              s.way_ids,
@@ -1350,6 +1392,7 @@ pub(crate) async fn fetch_grid_graph(
     Ok(GridGraph {
         lines,
         blocked_nodes,
+        crossing_nodes,
         substations,
     })
 }
@@ -1368,12 +1411,19 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     let GridGraph {
         lines,
         blocked_nodes,
+        crossing_nodes,
         substations,
     } = fetch_grid_graph(&mut conn).await?;
 
     let fetch_ms = start.elapsed().as_millis();
     let solve_start = Instant::now();
-    let mut solved = solve_grids(&lines, &blocked_nodes, &substations, GRID_SEEDS);
+    let mut solved = solve_grids(
+        &lines,
+        &blocked_nodes,
+        &crossing_nodes,
+        &substations,
+        GRID_SEEDS,
+    );
     let solve_ms = solve_start.elapsed().as_millis();
 
     // 4. Stage memberships & stats, attach secondary features (<40 kV / untagged
@@ -1705,7 +1755,7 @@ mod tests {
             },
         ];
 
-        let out = solve_grids(&lines, &converter_nodes, &subs, GRID_SEEDS);
+        let out = solve_grids(&lines, &converter_nodes, &HashSet::new(), &subs, GRID_SEEDS);
         assert_eq!(out.seed_collisions, 0);
         assert_eq!(out.freq_blocked_subs, 1);
 
@@ -1733,7 +1783,7 @@ mod tests {
             make_line(850, Some(132_000), LineFreq::Hz50, -17.8, 178.0, &[71, 72]),
             make_line(840, Some(132_000), LineFreq::Hz50, -17.8, 178.1, &[72, 73]),
         ];
-        let out = solve_grids(&lines, &HashSet::new(), &[], GRID_SEEDS);
+        let out = solve_grids(&lines, &HashSet::new(), &HashSet::new(), &[], GRID_SEEDS);
         assert_eq!(out.seed_collisions, 1);
 
         let by_key: HashMap<(char, i64), &str> = out
@@ -1766,7 +1816,13 @@ mod tests {
             -47.00,
             &[11, 12],
         );
-        let out = solve_grids(&[stub, main_a, main_b], &HashSet::new(), &[], GRID_SEEDS);
+        let out = solve_grids(
+            &[stub, main_a, main_b],
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+            GRID_SEEDS,
+        );
         assert_eq!(out.seed_collisions, 0);
 
         let by_key: HashMap<(char, i64), &str> = out
@@ -1854,7 +1910,7 @@ mod tests {
             },
         ];
 
-        let out = solve_grids(&lines, &blocked, &subs, GRID_SEEDS);
+        let out = solve_grids(&lines, &blocked, &HashSet::new(), &subs, GRID_SEEDS);
         assert_eq!(out.seed_collisions, 0);
 
         let by_key: HashMap<(char, i64), &str> = out
@@ -1896,7 +1952,7 @@ mod tests {
         )];
         let blocked = HashSet::from([555]);
 
-        let out = solve_grids(&lines, &blocked, &[], GRID_SEEDS);
+        let out = solve_grids(&lines, &blocked, &HashSet::new(), &[], GRID_SEEDS);
         assert_eq!(out.stats.len(), 2);
         let unique_ids: HashSet<&str> = out.stats.iter().map(|s| s.grid_id.as_str()).collect();
         assert_eq!(
@@ -1907,5 +1963,53 @@ mod tests {
         );
         assert!(unique_ids.contains("#999"));
         assert!(unique_ids.contains("#999-2"));
+    }
+
+    #[test]
+    fn crossing_node_keeps_each_way_continuous_without_merging_crossing_ways() {
+        // Two separate lines (ERCOT way 10 -> way 11, and Eastern way 20 -> way 21)
+        // share a line_management=cross tower (node 777) as an interior vertex.
+        // Neither way should split across node 777, nor should ERCOT merge with Eastern.
+        let lines = vec![
+            make_line(
+                10,
+                Some(69_000),
+                LineFreq::Hz60,
+                30.65,
+                -97.70,
+                &[100, 777, 101],
+            ),
+            make_line(11, Some(69_000), LineFreq::Hz60, 30.70, -97.60, &[101, 102]),
+            make_line(
+                20,
+                Some(115_000),
+                LineFreq::Hz60,
+                39.95,
+                -82.99,
+                &[200, 777, 201],
+            ),
+            make_line(
+                21,
+                Some(115_000),
+                LineFreq::Hz60,
+                40.00,
+                -82.90,
+                &[201, 202],
+            ),
+        ];
+        let crossing = HashSet::from([777]);
+
+        let out = solve_grids(&lines, &HashSet::new(), &crossing, &[], GRID_SEEDS);
+        assert_eq!(out.seed_collisions, 0);
+
+        let by_key: HashMap<(char, i64), &str> = out
+            .memberships
+            .iter()
+            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .collect();
+        assert_eq!(by_key.get(&('W', 10)), Some(&"ERCOT"));
+        assert_eq!(by_key.get(&('W', 11)), Some(&"ERCOT"));
+        assert_eq!(by_key.get(&('W', 20)), Some(&"Eastern"));
+        assert_eq!(by_key.get(&('W', 21)), Some(&"Eastern"));
     }
 }

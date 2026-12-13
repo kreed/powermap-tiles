@@ -99,6 +99,14 @@
   <node id="805" version="1" lat="49.421" lon="5.911"/>
   <node id="806" version="1" lat="49.421" lon="5.912"/>
   <node id="807" version="1" lat="49.400" lon="5.880"/>
+  <!-- Shared crossing tower (line_management=cross) crossed by way 2026 (grid_400) and way 2027 (grid_115) -->
+  <node id="901" version="1" lat="49.630" lon="6.175">
+    <tag k="power" v="tower"/>
+    <tag k="line_management" v="cross"/>
+  </node>
+  <node id="902" version="1" lat="49.635" lon="6.200"/>
+  <node id="903" version="1" lat="49.640" lon="6.165"/>
+  <node id="904" version="1" lat="49.640" lon="6.225"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -265,6 +273,23 @@
   </way>
   <way id="2025" version="1">
     <nd ref="806"/><nd ref="807"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="69000"/>
+  </way>
+
+  <!-- Two lines crossing at line_management=cross tower 901 without connecting electrically -->
+  <way id="2026" version="1">
+    <nd ref="102"/><nd ref="901"/><nd ref="902"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="69000"/>
+  </way>
+  <way id="2027" version="1">
+    <nd ref="112"/><nd ref="901"/><nd ref="903"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+  <way id="2028" version="1">
+    <nd ref="902"/><nd ref="904"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="69000"/>
   </way>
