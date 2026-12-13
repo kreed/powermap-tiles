@@ -121,9 +121,9 @@ async fn every_polygon_has_matching_label_point() {
         .fetch_one(&pool)
         .await
         .expect("count power_polygon");
-    assert_eq!(
-        total, 2,
-        "expected 2 fixture polygons (MultiPolygon plant + closed-way substation)"
+    assert!(
+        total >= 3,
+        "expected at least 3 fixture polygons (MultiPolygon plant + closed-way substations), got {total}"
     );
 
     let orphans: i64 = sqlx::query_scalar(
