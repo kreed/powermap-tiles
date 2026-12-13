@@ -438,6 +438,18 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     assert_eq!(grid_leg_ercot.as_deref(), Some(grid_400.as_str()));
     assert_eq!(grid_leg_spp.as_deref(), Some(grid_115.as_str()));
 
+    let grid_69_hop2: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2025",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        grid_69_hop2.as_deref(),
+        Some(grid_400.as_str()),
+        "69 kV line 2025 bridged across 69 kV-only substation 2024 should inherit grid_400"
+    );
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )

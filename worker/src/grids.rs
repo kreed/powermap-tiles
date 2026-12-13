@@ -5,11 +5,12 @@ use anyhow::{Context, Result};
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
-/// Minimum bulk-transmission voltage (Volts) for edges in the core synchronous
-/// Union-Find graph. Keeping <100 kV (e.g. 69 kV rural co-op subtransmission)
-/// in the non-bridging secondary pass prevents normally-open radial block-load
-/// transfer ties from merging distinct interconnections (e.g. Eastern <-> WECC).
-const CORE_MIN_VOLTAGE: i32 = 100_000;
+/// Minimum transmission voltage (Volts) for edges in the core synchronous
+/// Union-Find graph — matches the 40 kV `line` / `minor_line` threshold in
+/// `flex/power.lua` and `power_line_40kv_idx`. Keeping <40 kV and untagged
+/// lines in the non-bridging secondary pass avoids distribution feeders
+/// bridging distinct interconnections.
+const CORE_MIN_VOLTAGE: i32 = 40_000;
 
 /// Minimum corridor length (km) for an unseeded connected component to receive
 /// a deterministic `#<osm_id>` grid identifier (drops isolated substation busbar stubs).
@@ -1156,7 +1157,7 @@ pub(crate) async fn fetch_grid_graph(
     };
     let blocked_nodes: HashSet<i64> = blocked_node_rows.into_iter().collect();
 
-    // 2. Fetch core AC bulk transmission lines (>=100 kV), excluding normally-open
+    // 2. Fetch core AC transmission lines (>=40 kV), excluding normally-open
     //    tie lines, busbars/bays, and short internal jumpers inside converter yards.
     let line_rows = if has_slim_ways {
         sqlx::query(
@@ -1244,7 +1245,7 @@ pub(crate) async fn fetch_grid_graph(
         });
     }
 
-    // 3. Fetch safe AC substation polygons touching >=100 kV AC endpoints.
+    // 3. Fetch safe AC substation polygons touching >=40 kV AC endpoints.
     //    Probe power_polygon from line start/end points (tiny 30m bboxes instead of
     //    full line bboxes), and disable coarse polygon bridging whenever a yard has
     //    mapped internal wiring (any active line/cable with both endpoints inside the
@@ -1375,9 +1376,9 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     let mut solved = solve_grids(&lines, &blocked_nodes, &substations, GRID_SEEDS);
     let solve_ms = solve_start.elapsed().as_millis();
 
-    // 4. Stage memberships & stats, attach secondary features (subtransmission <100 kV
+    // 4. Stage memberships & stats, attach secondary features (<40 kV / untagged
     //    lines, plants, point substations/generators) in SQL without letting them bridge
-    //    distinct bulk grids, then diff-upsert.
+    //    distinct transmission grids, then diff-upsert.
     sqlx::raw_sql(
         "CREATE TEMP TABLE power_grid_membership_stage (
              osm_type char(1) NOT NULL,
@@ -1448,7 +1449,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     drop(stats_tsv);
 
     // Non-bridging secondary attachment:
-    // (a) <100 kV / untagged AC lines terminating at an unambiguous labeled substation,
+    // (a) <40 kV / untagged AC lines terminating at an unambiguous labeled substation,
     // (b) plant polygons adjacent to an unambiguous labeled line endpoint,
     // (c) point substations/plants/generators adjacent to an unambiguous labeled line endpoint.
     sqlx::raw_sql("ANALYZE power_grid_membership_stage; ANALYZE power_grid_stats_stage;")
@@ -1472,7 +1473,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
           AND NOT l.disused
           AND NOT l.construction
           AND NOT l.normally_open
-          AND (l.max_voltage IS NULL OR l.max_voltage < 100000)
+          AND (l.max_voltage IS NULL OR l.max_voltage < $1)
           AND ST_DWithin(s.geom, l.geom, 15)
           AND (
               ST_DWithin(s.geom, ST_StartPoint(l.geom), 15)
@@ -1486,9 +1487,10 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          HAVING count(DISTINCT m.grid_id) = 1
          ON CONFLICT (osm_type, osm_id) DO NOTHING",
     )
+    .bind(CORE_MIN_VOLTAGE)
     .execute(&mut *conn)
     .await
-    .context("attaching secondary subtransmission lines to grids")?;
+    .context("attaching secondary <40 kV lines to grids")?;
 
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_labeled_line_endpoints;
