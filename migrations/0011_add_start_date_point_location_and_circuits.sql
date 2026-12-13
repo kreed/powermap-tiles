@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS power_circuit (
     kind                text NOT NULL,
     construction        boolean NOT NULL,
     disused             boolean NOT NULL,
+    normally_open       boolean NOT NULL,
     voltages            integer[] NOT NULL,
     max_voltage         integer,
     voltage_pretty      text,

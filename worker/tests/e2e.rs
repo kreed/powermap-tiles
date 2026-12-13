@@ -208,8 +208,8 @@ async fn circuits_and_metadata_projected_into_tiles() {
     let pool = connect().await;
 
     let circuit = sqlx::query(
-        "SELECT kind, name, max_voltage, operator, transmission_system, start_date, way_ids, \
-                members::text AS members_json \
+        "SELECT kind, name, max_voltage, operator, transmission_system, start_date, \
+                normally_open, way_ids, members::text AS members_json \
          FROM power_circuit WHERE osm_id = 1003",
     )
     .fetch_one(&pool)
@@ -224,6 +224,7 @@ async fn circuits_and_metadata_projected_into_tiles() {
         "Continental-Europe"
     );
     assert_eq!(circuit.get::<String, _>("start_date"), "1985");
+    assert!(!circuit.get::<bool, _>("normally_open"));
     assert_eq!(circuit.get::<Vec<i64>, _>("way_ids"), vec![2001, 2009]);
     assert!(
         circuit
@@ -232,7 +233,7 @@ async fn circuits_and_metadata_projected_into_tiles() {
     );
 
     let route = sqlx::query(
-        "SELECT kind, name, max_voltage, way_ids FROM power_circuit WHERE osm_id = 1004",
+        "SELECT kind, name, max_voltage, normally_open, way_ids FROM power_circuit WHERE osm_id = 1004",
     )
     .fetch_one(&pool)
     .await
@@ -240,6 +241,7 @@ async fn circuits_and_metadata_projected_into_tiles() {
     assert_eq!(route.get::<String, _>("kind"), "route");
     assert_eq!(route.get::<String, _>("name"), "Legacy 115kV Route");
     assert_eq!(route.get::<i32, _>("max_voltage"), 115_000);
+    assert!(route.get::<bool, _>("normally_open"));
     assert_eq!(route.get::<Vec<i64>, _>("way_ids"), vec![2002]);
 
     // Verify start_date & point location flow through MVT tiles

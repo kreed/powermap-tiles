@@ -341,6 +341,7 @@
     <tag k="type" v="route"/>
     <tag k="route" v="power"/>
     <tag k="voltage" v="115000"/>
+    <tag k="normally_open" v="yes"/>
     <tag k="name" v="Legacy 115kV Route"/>
   </relation>
 </osm>
