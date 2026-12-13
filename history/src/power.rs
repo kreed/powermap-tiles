@@ -100,22 +100,13 @@ pub struct ParsedPower {
 
 impl ParsedPower {
     /// Whether this feature belongs in `power_point_history` as a rendered point.
-    /// Solar generator points are skipped (utility solar farms are `power=plant`;
-    /// rooftop/array solar polygons are emitted via `power_polygon_history`).
     pub fn include_in_history_points(&self) -> bool {
-        if !self.kind.is_point_kind() {
-            return false;
-        }
-        !(self.kind == PowerKind::Generator && self.fuel.as_deref() == Some("solar"))
+        self.kind.is_point_kind()
     }
 
     /// Whether a closed way or multipolygon relation belongs in `power_polygon_history`.
     pub fn include_in_history_polygons(&self) -> bool {
-        match self.kind {
-            PowerKind::Substation | PowerKind::Plant => true,
-            PowerKind::Generator => self.fuel.as_deref() == Some("solar"),
-            _ => false,
-        }
+        self.kind.is_area_kind()
     }
 }
 
@@ -499,15 +490,12 @@ mod tests {
     }
 
     #[test]
-    fn solar_generator_routes_to_polygon_only() {
-        let solar_gen =
-            parse_power_tags([("power", "generator"), ("generator:source", "solar")]).unwrap();
-        assert!(!solar_gen.include_in_history_points());
-        assert!(solar_gen.include_in_history_polygons());
-
-        let wind_gen =
-            parse_power_tags([("power", "generator"), ("generator:source", "wind")]).unwrap();
-        assert!(wind_gen.include_in_history_points());
-        assert!(!wind_gen.include_in_history_polygons());
+    fn all_generators_include_points_and_polygons() {
+        for fuel in ["solar", "wind", "gas"] {
+            let parsed =
+                parse_power_tags([("power", "generator"), ("generator:source", fuel)]).unwrap();
+            assert!(parsed.include_in_history_points(), "fuel={fuel}");
+            assert!(parsed.include_in_history_polygons(), "fuel={fuel}");
+        }
     }
 }

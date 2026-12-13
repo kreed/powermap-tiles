@@ -227,6 +227,18 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             if !db::is_bootstrapped(&client).await? {
                 let (effective_pbf, should_delete) = if !db::is_import_completed(&client).await? {
                     info!("database not bootstrapped; starting initial bootstrap");
+                    if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref() {
+                        replication::ensure_disk_headroom(
+                            "flatnodes",
+                            flatnodes,
+                            min_flatnodes_free_mb,
+                        )?;
+                    }
+                    replication::ensure_disk_headroom(
+                        "scratch",
+                        &scratch_dir,
+                        min_scratch_free_mb,
+                    )?;
                     db::drop_dependent_views(&client).await?;
                     let (pbf, del) = match pbf_path {
                         Some(path) => (path, false),

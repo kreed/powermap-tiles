@@ -44,7 +44,8 @@ worker:
     tag: "latest"
     pullPolicy: IfNotPresent
   pbfUrl: "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
-  cacheMb: 2048
+  # Keep modest when flatnodes is enabled so RAM goes to OS page cache for nodes.bin.
+  cacheMb: 512
   processes: 4
   maxDiffSizeMb: 500
   replicationIntervalSecs: 60
