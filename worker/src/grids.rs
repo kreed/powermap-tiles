@@ -894,18 +894,19 @@ pub(crate) async fn fetch_grid_graph(
             .await
             .context("checking planet_osm_ways")?;
 
-    // 1. Materialize converter points, converter substation yards, and HVDC-adjacent
-    //    substations once using tiny point/endpoint-driven spatial probes instead of
-    //    correlating across all ~600k substation polygons.
+    // 1. Materialize converter points, normally-open switches, converter substation
+    //    yards, and HVDC-adjacent substations once in a single scan of power_point
+    //    using tiny point/endpoint-driven spatial probes.
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_conv_pts, tmp_conv_polys, tmp_dc_subs,
+        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs,
                               power_grid_membership_stage, power_grid_stats_stage;
 
-         CREATE TEMP TABLE tmp_conv_pts AS
-         SELECT osm_type, osm_id, geom
+         CREATE TEMP TABLE tmp_barrier_pts AS
+         SELECT osm_type, osm_id, kind, geom
          FROM power_point
-         WHERE kind = 'converter';
-         ANALYZE tmp_conv_pts;
+         WHERE kind = 'converter'
+            OR (osm_type = 'N' AND kind = 'switch' AND normally_open);
+         ANALYZE tmp_barrier_pts;
 
          CREATE TEMP TABLE tmp_conv_polys AS
          SELECT poly.osm_type, poly.osm_id, poly.geom
@@ -914,10 +915,11 @@ pub(crate) async fn fetch_grid_graph(
            AND COALESCE(poly.substation, '') = 'converter'
          UNION
          SELECT poly.osm_type, poly.osm_id, poly.geom
-         FROM tmp_conv_pts c
+         FROM tmp_barrier_pts c
          JOIN power_polygon poly
            ON poly.kind = 'substation'
-          AND ST_DWithin(poly.geom, c.geom, 30);
+          AND ST_DWithin(poly.geom, c.geom, 30)
+         WHERE c.kind = 'converter';
          CREATE INDEX ON tmp_conv_polys USING gist (geom);
          CREATE INDEX ON tmp_conv_polys (osm_type, osm_id);
          ANALYZE tmp_conv_polys;
@@ -946,12 +948,12 @@ pub(crate) async fn fetch_grid_graph(
     .await
     .context("materializing converter and HVDC barrier temp tables")?;
 
-    // Collect converter node IDs and ANY node (tagged power_point OR untagged way
-    // vertex) inside converter substation yards so AC lines meeting inside a converter
-    // yard never merge across the DC link.
+    // Collect converter nodes, normally-open switch nodes, and ANY node (tagged
+    // power_point OR untagged way vertex) inside converter substation yards so AC
+    // lines never merge across DC links or open tie switches.
     let blocked_node_rows: Vec<i64> = if has_slim_ways {
         sqlx::query_scalar(
-            "SELECT osm_id FROM tmp_conv_pts WHERE osm_type = 'N'
+            "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N'
              UNION
              SELECT pt.osm_id
              FROM tmp_conv_polys cp
@@ -965,6 +967,7 @@ pub(crate) async fn fetch_grid_graph(
               AND NOT l.is_dc
               AND NOT l.disused
               AND NOT l.construction
+              AND NOT l.normally_open
               AND l.max_voltage >= $1
               AND ST_Intersects(cp.geom, l.geom)
              JOIN planet_osm_ways w ON w.id = l.osm_id
@@ -978,7 +981,7 @@ pub(crate) async fn fetch_grid_graph(
         .context("fetching converter barrier node IDs")?
     } else {
         sqlx::query_scalar(
-            "SELECT osm_id FROM tmp_conv_pts WHERE osm_type = 'N'
+            "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N'
              UNION
              SELECT pt.osm_id
              FROM tmp_conv_polys cp
@@ -991,8 +994,8 @@ pub(crate) async fn fetch_grid_graph(
     };
     let blocked_nodes: HashSet<i64> = blocked_node_rows.into_iter().collect();
 
-    // 2. Fetch core AC bulk transmission lines (>=100 kV), excluding busbars/bays
-    //    and short internal jumpers inside converter substation yards.
+    // 2. Fetch core AC bulk transmission lines (>=100 kV), excluding normally-open
+    //    tie lines, busbars/bays, and short internal jumpers inside converter yards.
     let line_rows = if has_slim_ways {
         sqlx::query(
             "SELECT
@@ -1009,6 +1012,7 @@ pub(crate) async fn fetch_grid_graph(
                AND NOT l.is_dc
                AND NOT l.disused
                AND NOT l.construction
+               AND NOT l.normally_open
                AND l.max_voltage >= $1
                AND NOT EXISTS (
                    SELECT 1 FROM tmp_conv_polys cp
@@ -1043,6 +1047,7 @@ pub(crate) async fn fetch_grid_graph(
                AND NOT l.is_dc
                AND NOT l.disused
                AND NOT l.construction
+               AND NOT l.normally_open
                AND l.max_voltage >= $1
                AND NOT EXISTS (
                    SELECT 1 FROM tmp_conv_polys cp
@@ -1088,6 +1093,7 @@ pub(crate) async fn fetch_grid_graph(
                AND NOT l.is_dc
                AND NOT l.disused
                AND NOT l.construction
+               AND NOT l.normally_open
                AND l.max_voltage >= $1
              UNION ALL
              SELECT l.osm_id, ST_EndPoint(l.geom) AS pt
@@ -1096,6 +1102,7 @@ pub(crate) async fn fetch_grid_graph(
                AND NOT l.is_dc
                AND NOT l.disused
                AND NOT l.construction
+               AND NOT l.normally_open
                AND l.max_voltage >= $1
          ),
          sub_hits AS (
@@ -1128,10 +1135,6 @@ pub(crate) async fn fetch_grid_graph(
                  SELECT 1 FROM power_line b
                  WHERE COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
                    AND ST_Intersects(s.geom, b.geom)
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM tmp_conv_polys cp
-                 WHERE ST_DWithin(cp.geom, s.geom, 30)
              ) AS bridge_lines,
              s.way_ids
          FROM sub_hits s",
@@ -1280,6 +1283,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
           AND NOT l.is_dc
           AND NOT l.disused
           AND NOT l.construction
+          AND NOT l.normally_open
           AND (l.max_voltage IS NULL OR l.max_voltage < 100000)
           AND ST_DWithin(s.geom, l.geom, 15)
           AND (
@@ -1306,14 +1310,14 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          JOIN power_line l
            ON m.osm_type = 'W' AND l.osm_id = m.osm_id
          WHERE l.kind IN ('line', 'cable')
-           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction
+           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
          UNION ALL
          SELECT m.grid_id, ST_EndPoint(l.geom) AS pt
          FROM power_grid_membership_stage m
          JOIN power_line l
            ON m.osm_type = 'W' AND l.osm_id = m.osm_id
          WHERE l.kind IN ('line', 'cable')
-           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction;
+           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open;
          ANALYZE tmp_labeled_line_endpoints;",
     )
     .execute(&mut *conn)
@@ -1399,7 +1403,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     .context("swapping grid membership and stats")?;
 
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_conv_pts, tmp_conv_polys, tmp_dc_subs,
+        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs,
                               tmp_labeled_line_endpoints,
                               power_grid_membership_stage, power_grid_stats_stage;
          ANALYZE power_grid_membership;

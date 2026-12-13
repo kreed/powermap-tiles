@@ -13,6 +13,7 @@ local power_line = osm2pgsql.define_table({
         { column = 'location',       type = 'text' },
         { column = 'construction',   type = 'bool', not_null = true },
         { column = 'disused',        type = 'bool', not_null = true },
+        { column = 'normally_open',  type = 'bool', not_null = true },
         { column = 'voltages',       sql_type = 'int4[]', not_null = true },
         { column = 'max_voltage',    type = 'int4' },
         { column = 'voltage_pretty', type = 'text' },
@@ -40,6 +41,7 @@ local power_point = osm2pgsql.define_table({
         { column = 'substation',      type = 'text' },
         { column = 'construction',    type = 'bool', not_null = true },
         { column = 'disused',         type = 'bool', not_null = true },
+        { column = 'normally_open',   type = 'bool', not_null = true },
         { column = 'max_voltage',     type = 'int4' },
         { column = 'voltage_pretty',  type = 'text' },
         { column = 'frequency',       type = 'text' },
@@ -138,7 +140,7 @@ local function resolve_power(tags)
             kind, construction, disused = target, false, true
         end
     elseif p then
-        kind, construction, disused = normalize_kind(p), false, false
+        kind, construction, disused = normalize_kind(p), false, (trim(tags.disused) == 'yes')
     elseif tags['construction:power'] then
         kind, construction, disused = normalize_kind(tags['construction:power']), true, false
     elseif tags['disused:power'] then
@@ -325,6 +327,7 @@ local function build_point_row(kind, construction, disused, tags, geom)
         substation = trim(tags.substation),
         construction = construction,
         disused = disused,
+        normally_open = (trim(tags.normally_open) == 'yes'),
         max_voltage = max_voltage,
         voltage_pretty = voltage_pretty,
         frequency = frequency,
@@ -377,6 +380,7 @@ function osm2pgsql.process_way(object)
             location = trim(object.tags.location),
             construction = construction,
             disused = disused,
+            normally_open = (trim(object.tags.normally_open) == 'yes'),
             voltages = voltages_pg,
             max_voltage = max_voltage,
             voltage_pretty = voltage_pretty,

@@ -65,6 +65,12 @@
     <tag k="power" v="transformer"/>
     <tag k="transformer" v="variable_frequency"/>
   </node>
+  <!-- Normally-open switch node (IEC 61970 normalOpen) isolating way 2012 from way 2013 -->
+  <node id="504" version="1" lat="49.740" lon="6.285">
+    <tag k="power" v="switch"/>
+    <tag k="switch" v="disconnector"/>
+    <tag k="normally_open" v="yes"/>
+  </node>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -121,6 +127,36 @@
     <tag k="power" v="substation"/>
     <tag k="voltage" v="230000"/>
     <tag k="name" v="Test 230kV Substation"/>
+  </way>
+
+  <!-- Normally-open tie line between way 2001 (node 103) and way 2002 (node 113) -->
+  <way id="2010" version="1">
+    <nd ref="103"/><nd ref="113"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="normally_open" v="yes"/>
+    <tag k="name" v="Test Normally Open Tie"/>
+  </way>
+
+  <!-- Disused tie line using disused=yes between way 2001 (node 101) and way 2002 (node 111) -->
+  <way id="2011" version="1">
+    <nd ref="101"/><nd ref="111"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="disused" v="yes"/>
+    <tag k="name" v="Test Disused Tie"/>
+  </way>
+
+  <!-- Two active lines meeting ONLY at normally-open switch node 504 -->
+  <way id="2012" version="1">
+    <nd ref="103"/><nd ref="504"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+  <way id="2013" version="1">
+    <nd ref="504"/><nd ref="113"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
   </way>
 
   <!-- Relations -->
