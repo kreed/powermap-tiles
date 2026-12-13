@@ -324,6 +324,52 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     .expect("query power_grid_membership for way 2001");
     let grid_400 = grid_400.expect("400kV AC way 2001 should have a grid_id");
 
+    let grid_115: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2002",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("query power_grid_membership for way 2002");
+    let grid_115 = grid_115.expect("115kV AC way 2002 should have a grid_id");
+    assert_ne!(
+        grid_400, grid_115,
+        "normally_open switch/line and disused=yes line must keep way 2001 and way 2002 isolated"
+    );
+
+    let switch_open: Option<bool> = sqlx::query_scalar(
+        "SELECT normally_open FROM power_point WHERE osm_type = 'N' AND osm_id = 504",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        switch_open,
+        Some(true),
+        "node 504 switch should be normally_open"
+    );
+
+    let grid_open_tie: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2010",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        grid_open_tie.is_none(),
+        "normally_open=yes line 2010 must not be assigned a grid_id"
+    );
+
+    let grid_disused_tie: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2011",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        grid_disused_tie.is_none(),
+        "disused=yes line 2011 must not be assigned a grid_id"
+    );
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )

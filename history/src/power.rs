@@ -363,7 +363,11 @@ where
             false,
         ),
         Some("disused") => (normalize_kind(disused_power.or(disused_tag))?, false, true),
-        Some(p) => (normalize_kind(Some(p))?, false, false),
+        Some(p) => (
+            normalize_kind(Some(p))?,
+            false,
+            trim_non_empty(disused_tag) == Some("yes"),
+        ),
         None if construction_power.is_some() => (normalize_kind(construction_power)?, true, false),
         None if disused_power.is_some() => (normalize_kind(disused_power)?, false, true),
         None => return None,
@@ -463,6 +467,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(vft.kind, PowerKind::Converter);
+
+        let disused_flag = parse_power_tags([("power", "line"), ("disused", "yes")]).unwrap();
+        assert_eq!(disused_flag.kind, PowerKind::Line);
+        assert!(disused_flag.disused);
     }
 
     #[test]

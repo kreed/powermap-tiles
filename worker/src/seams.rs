@@ -562,7 +562,7 @@ pub async fn trace_grid_seams(
         }
     }
 
-    sqlx::raw_sql("DROP TABLE IF EXISTS tmp_conv_pts, tmp_conv_polys, tmp_dc_subs;")
+    sqlx::raw_sql("DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs;")
         .execute(&mut *conn)
         .await
         .ok();
