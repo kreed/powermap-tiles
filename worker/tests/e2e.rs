@@ -450,6 +450,47 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "69 kV line 2025 bridged across 69 kV-only substation 2024 should inherit grid_400"
     );
 
+    let cross_lm: Option<String> = sqlx::query_scalar(
+        "SELECT line_management FROM power_point WHERE osm_type = 'N' AND osm_id = 901",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        cross_lm.as_deref(),
+        Some("cross"),
+        "node 901 should preserve line_management=cross"
+    );
+    let grid_cross_a: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2026",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    let grid_cross_a_cont: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2028",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    let grid_cross_b: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2027",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grid_cross_a.as_deref(), Some(grid_400.as_str()));
+    assert_eq!(
+        grid_cross_a_cont.as_deref(),
+        Some(grid_400.as_str()),
+        "line_management=cross tower 901 must keep way 2026 continuous to way 2028"
+    );
+    assert_eq!(
+        grid_cross_b.as_deref(),
+        Some(grid_115.as_str()),
+        "line_management=cross tower 901 must not merge crossing way 2027 into grid_400"
+    );
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )
