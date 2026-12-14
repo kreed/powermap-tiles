@@ -77,27 +77,74 @@ pub fn run_download(url: &str, dest: &Path) -> Result<()> {
 }
 
 /// Stage 1: pre-filter a full OSM history file down to power infrastructure objects
-/// while preserving deletion tombstones and tag-removal versions.
+/// while preserving ALL versions (including deletion tombstones `visible=false` and
+/// tag-removal versions) of every object that ever matched a power tag, plus all
+/// versions of their referenced nodes and ways.
+///
+/// `osmium tags-filter` evaluates expressions per version, so running it alone drops
+/// untagged deletion tombstones and tag-removal versions — leaving deleted features open
+/// forever (`vt = MAX_VT_TS`). Running `tags-filter --omit-referenced` to collect matching
+/// object IDs followed by `osmium getid --add-referenced --with-history` preserves the
+/// complete lifecycle of every power object.
 pub fn run_osmium_filter(input: &Path, output: &Path) -> Result<()> {
     let t0 = Instant::now();
+    let ids_file = output.with_file_name(format!(
+        "{}.ids.osh.pbf",
+        output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("power-history")
+    ));
+    let _ = fs::remove_file(&ids_file);
+
+    info!(
+        input = %input.display(),
+        ids_file = %ids_file.display(),
+        "Stage 1a: collecting power object IDs via osmium tags-filter --omit-referenced"
+    );
+    let mut filter_cmd = Command::new("osmium");
+    filter_cmd
+        .args([
+            "tags-filter",
+            "--no-progress",
+            "--omit-referenced",
+            "--overwrite",
+        ])
+        .arg(input)
+        .args(OSMIUM_TAG_FILTERS)
+        .args(["-f", "osh.pbf"])
+        .arg("-o")
+        .arg(&ids_file);
+    run_command(filter_cmd, "osmium tags-filter")?;
+
     info!(
         input = %input.display(),
         output = %output.display(),
-        "Stage 1: filtering power objects via osmium tags-filter"
+        "Stage 1b: extracting complete object histories via osmium getid --add-referenced --with-history"
     );
-    let mut cmd = Command::new("osmium");
-    cmd.arg("tags-filter")
-        .arg("--no-progress")
-        .arg("--overwrite")
+    let mut getid_cmd = Command::new("osmium");
+    getid_cmd
+        .args([
+            "getid",
+            "--no-progress",
+            "--add-referenced",
+            "--with-history",
+            "--overwrite",
+            "--id-osm-file",
+        ])
+        .arg(&ids_file)
         .arg(input)
-        .args(OSMIUM_TAG_FILTERS)
+        .args(["-f", "osh.pbf"])
         .arg("-o")
         .arg(output);
-    run_command(cmd, "osmium tags-filter")?;
+    let res = run_command(getid_cmd, "osmium getid");
+    let _ = fs::remove_file(&ids_file);
+    res?;
+
     info!(
         output = %output.display(),
         elapsed_s = t0.elapsed().as_secs(),
-        "Completed osmium tags-filter"
+        "Completed osmium history filter"
     );
     Ok(())
 }
