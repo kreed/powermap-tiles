@@ -8,7 +8,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
-static MIGRATOR: Migrator = sqlx::migrate!("../migrations");
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 pub async fn connect_with_retry(database_url: &str, max_attempts: u32) -> Result<PgPool> {
     let mut attempt = 0;
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn lists_sql_files_in_sorted_order() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sql");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sql");
         let files = list_sql_files(&dir).expect("sql dir should exist");
         let names: Vec<String> = files
             .iter()

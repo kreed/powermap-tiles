@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use powermap::{history, worker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Applet {
@@ -36,9 +37,9 @@ struct MulticallCli {
 #[derive(Subcommand, Debug)]
 enum MulticallCommand {
     /// Bootstrap, minutely OSM replication, and low-zoom refresh daemon
-    Worker(powermap_worker::CliArgs),
+    Worker(worker::CliArgs),
     /// OSM full-history (.osh.pbf) to PostGIS ETL
-    History(powermap_history::CliArgs),
+    History(history::CliArgs),
 }
 
 fn init_tracing(default_filter: &str, to_stderr: bool) {
@@ -59,23 +60,23 @@ async fn main() -> Result<()> {
     let args: Vec<OsString> = std::env::args_os().collect();
     match resolve_applet(args.first()) {
         Applet::Worker => {
-            init_tracing("powermap_worker=info", false);
-            let cli = powermap_worker::Cli::parse_from(args);
-            powermap_worker::run(cli.args).await
+            init_tracing("powermap=info", false);
+            let cli = worker::Cli::parse_from(args);
+            worker::run(cli.args).await
         }
         Applet::History => {
-            init_tracing("powermap_history=info", true);
-            let cli = powermap_history::Cli::parse_from(args);
-            powermap_history::run(cli.args).await
+            init_tracing("powermap=info", true);
+            let cli = history::Cli::parse_from(args);
+            history::run(cli.args).await
         }
         Applet::Multicall => match MulticallCli::parse_from(args).command {
             MulticallCommand::Worker(worker_args) => {
-                init_tracing("powermap_worker=info", false);
-                powermap_worker::run(worker_args).await
+                init_tracing("powermap=info", false);
+                worker::run(worker_args).await
             }
             MulticallCommand::History(history_args) => {
-                init_tracing("powermap_history=info", true);
-                powermap_history::run(history_args).await
+                init_tracing("powermap=info", true);
+                history::run(history_args).await
             }
         },
     }
@@ -122,7 +123,7 @@ mod tests {
         .unwrap();
         assert!(matches!(m_worker.command, MulticallCommand::Worker(_)));
 
-        let direct_worker = powermap_worker::Cli::try_parse_from([
+        let direct_worker = worker::Cli::try_parse_from([
             "powermap-worker",
             "--database-url",
             "postgres://u:p@h/db",
@@ -141,7 +142,7 @@ mod tests {
         .unwrap();
         assert!(matches!(m_hist.command, MulticallCommand::History(_)));
 
-        let direct_hist = powermap_history::Cli::try_parse_from([
+        let direct_hist = history::Cli::try_parse_from([
             "powermap-history",
             "load",
             "--database-url",
@@ -150,7 +151,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             direct_hist.args.command,
-            powermap_history::Command::Load { .. }
+            history::Command::Load { .. }
         ));
     }
 }

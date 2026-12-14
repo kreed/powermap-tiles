@@ -8,7 +8,7 @@ use mvt_reader::feature::Value;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
-// Center of worker/tests/fixtures/synthetic.osm
+// Center of tests/fixtures/synthetic.osm
 const FIXTURE_LAT: f64 = 49.612;
 const FIXTURE_LON: f64 = 6.132;
 

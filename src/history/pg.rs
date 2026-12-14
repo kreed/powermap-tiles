@@ -10,7 +10,7 @@ use sqlx::postgres::{PgPoolCopyExt, PgPoolOptions};
 use tokio::io::AsyncReadExt;
 use tracing::info;
 
-use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
+use super::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 

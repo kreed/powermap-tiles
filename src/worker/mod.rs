@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
-use powermap_history::extract::ExtractOpts;
-use powermap_history::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL};
 use tracing::{error, info, warn};
 
-use crate::metrics::Metrics;
-use crate::replication::Osm2pgsqlConfig;
+use self::metrics::Metrics;
+use self::replication::Osm2pgsqlConfig;
+use crate::history::extract::ExtractOpts;
+use crate::history::pipeline::{self as history_pipeline, BuildOpts, DEFAULT_HISTORY_PBF_URL};
 
 #[derive(Parser, Debug)]
 #[command(name = "powermap-worker", version, about)]
@@ -268,7 +268,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                             let src = pbf.clone();
                             let dst = part_osh.clone();
                             tokio::task::spawn_blocking(move || {
-                                powermap_history::pipeline::run_osmium_filter(&src, &dst)
+                                history_pipeline::run_osmium_filter(&src, &dst)
                             })
                             .await
                             .context("osmium tags-filter task panicked")??;
@@ -302,7 +302,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         osh = %filtered_osh.display(),
                         "loading historical power archive from filtered .osh.pbf"
                     );
-                    powermap_history::pipeline::run_build(&BuildOpts {
+                    history_pipeline::run_build(&BuildOpts {
                         input: Some(filtered_osh.clone()),
                         input_url: String::new(),
                         work_dir: work_dir.clone(),

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
-use crate::dedup::{EmittedInterval, Geom};
-use crate::power::{ParsedPower, PowerKind};
+use super::dedup::{EmittedInterval, Geom};
+use super::power::{ParsedPower, PowerKind};
 
 /// Standard WGS84 spherical Mercator (EPSG:3857) semi-major radius in meters.
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
@@ -416,9 +416,9 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dedup::VisualFeature;
+    use super::super::power::parse_power_tags;
     use super::*;
-    use crate::dedup::VisualFeature;
-    use crate::power::parse_power_tags;
 
     #[test]
     fn projects_origin_and_austin_to_web_mercator() {

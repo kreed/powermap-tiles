@@ -4,13 +4,9 @@ ARG OSM2PGSQL_VERSION=2.3.1
 
 FROM rust:1-trixie AS rust-builder
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY migrations ./migrations
 COPY src ./src
-COPY worker/Cargo.toml worker/build.rs ./worker/
-COPY worker/src ./worker/src
-COPY history/Cargo.toml ./history/
-COPY history/src ./history/src
 RUN cargo build --release --bin powermap
 
 FROM debian:trixie-slim AS osm2pgsql-builder

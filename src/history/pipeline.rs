@@ -6,9 +6,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
-use crate::extract::{ExtractOpts, run_extract};
-use crate::pg::load_into_postgis;
-use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
+use super::extract::{ExtractOpts, run_extract};
+use super::pg::load_into_postgis;
+use super::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
 
 pub const DEFAULT_HISTORY_PBF_URL: &str =
     "https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf";

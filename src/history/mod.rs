@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
-use crate::dedup::DEFAULT_START_TS;
-use crate::extract::{ExtractOpts, run_extract};
-use crate::pg::load_into_postgis;
-use crate::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL, run_build};
+use self::dedup::DEFAULT_START_TS;
+use self::extract::{ExtractOpts, run_extract};
+use self::pg::load_into_postgis;
+use self::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL, run_build};
 
 #[derive(Parser, Debug)]
 #[command(name = "powermap-history", version, about)]

@@ -8,10 +8,10 @@ use anyhow::{Context, Result};
 use osmpbf::{Element, ElementReader, RelMemberType};
 use tracing::info;
 
-use crate::dedup::{CandidateVer, Geom, MAX_VT_TS, VisualFeature, build_intervals};
-use crate::pg_copy::{CopyWriters, EmitCounts, LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
-use crate::power::{ParsedPower, PowerKind, parse_power_tags};
-use crate::store::{CoordHistoryStore, CoordVer, WayRingHistoryStore};
+use super::dedup::{CandidateVer, Geom, MAX_VT_TS, VisualFeature, build_intervals};
+use super::pg_copy::{CopyWriters, EmitCounts, LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
+use super::power::{ParsedPower, PowerKind, parse_power_tags};
+use super::store::{CoordHistoryStore, CoordVer, WayRingHistoryStore};
 
 /// Window for coalescing rapid node-move bursts (e.g. modified nodes uploaded
 /// seconds after a modified way in the same OSM changeset).
@@ -26,7 +26,7 @@ pub struct ExtractOpts {
 impl Default for ExtractOpts {
     fn default() -> Self {
         Self {
-            start_ts: crate::dedup::DEFAULT_START_TS,
+            start_ts: super::dedup::DEFAULT_START_TS,
             min_duration_secs: 604_800,
         }
     }

@@ -100,7 +100,7 @@ jobs:
         run: |
           docker exec pg createdb -U power power_e2e
           docker run --rm --network powermap-ci \
-            -v "$PWD/worker/tests/fixtures:/fixtures:ro" \
+            -v "$PWD/tests/fixtures:/fixtures:ro" \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             -e PBF_PATH=/fixtures/synthetic.osm \
             -e DISABLE_REPLICATION=true \
@@ -117,13 +117,13 @@ jobs:
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             powermap-worker:ci refresh-lowzoom
           E2E_DATABASE_URL=postgres://power:power@127.0.0.1:5432/power_e2e \
-            cargo test -p powermap-worker --features e2e --test e2e -- --nocapture
+            cargo test --features e2e --test e2e -- --nocapture
       - name: Run unified .osh.pbf bootstrap E2E test
         run: |
           docker exec pg createdb -U power power_osh_e2e
           mkdir -p /tmp/osh-e2e
           docker run --rm --entrypoint osmium \
-            -v "$PWD/worker/tests/fixtures:/fixtures:ro" \
+            -v "$PWD/tests/fixtures:/fixtures:ro" \
             -v /tmp/osh-e2e:/out \
             powermap-worker:ci cat --no-progress -F osh -f osh.pbf --overwrite \
             --output-header=osmosis_replication_timestamp=2026-01-01T00:00:00Z \
