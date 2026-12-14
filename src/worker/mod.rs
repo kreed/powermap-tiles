@@ -341,13 +341,16 @@ pub async fn run(cli: CliArgs) -> Result<()> {
 
             let mut repl_tick =
                 tokio::time::interval(Duration::from_secs(replication_interval_secs));
+            repl_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut lowzoom_tick =
                 tokio::time::interval(Duration::from_secs(lowzoom_refresh_interval_secs));
+            lowzoom_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             lowzoom_tick.tick().await; // skip immediate tick; SQL just created/populated the matview
 
             let grid_enabled = grid_refresh_interval_secs > 0;
             let mut grid_tick =
                 tokio::time::interval(Duration::from_secs(grid_refresh_interval_secs.max(1)));
+            grid_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             if grid_enabled {
                 let existing_members: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM power_grid_membership")
@@ -360,13 +363,21 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 }
             }
 
+            let mut replication_caught_up = match db::replication_state(&client).await {
+                Ok(Some(state)) => state.lag_seconds < replication::HOUR_CATCHUP_THRESHOLD_SECS,
+                _ => true,
+            };
+            if grid_enabled && !replication_caught_up {
+                info!("replication backlog detected; deferring grid pass until caught up");
+            }
+
             loop {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
                         info!("received shutdown signal; exiting");
                         break;
                     }
-                    _ = grid_tick.tick(), if grid_enabled => {
+                    _ = grid_tick.tick(), if grid_enabled && replication_caught_up => {
                         match grids::compute_and_store_grids(&client).await {
                             Ok(summary) => {
                                 metrics.grid_refresh_total.fetch_add(1, Ordering::Relaxed);
@@ -436,6 +447,8 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                                 }
                                 if let Ok(Some(state)) = db::replication_state(&client).await {
                                     metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
+                                    replication_caught_up = state.lag_seconds
+                                        < replication::HOUR_CATCHUP_THRESHOLD_SECS;
                                     if let Some(target_server) = replication::desired_replication_server(
                                         &state.base_url,
                                         state.lag_seconds,
