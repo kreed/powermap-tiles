@@ -43,7 +43,17 @@ worker:
     repository: ghcr.io/kreed/powermap-worker
     tag: "latest"
     pullPolicy: IfNotPresent
-  pbfUrl: "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
+  # Optional PostgreSQL secret override for the worker (falls back to `database.existingSecret`).
+  # Enables zero-downtime blue-green planet re-imports or Postgres major upgrades: point
+  # `worker.database.existingSecret` and `worker.flatnodes.name` at the new cluster while
+  # `martin` keeps serving from `database.existingSecret`, then switch `database.existingSecret`
+  # once bootstrap catches up.
+  database:
+    existingSecret: ""
+    uriKey: "uri"
+  # Defaults to OSM full-history planet PBF so a fresh cluster bootstraps both live tables
+  # (via `osmium time-filter | osm2pgsql`) and `power_*_history` tables from a single download.
+  pbfUrl: "https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf"
   # Keep modest when flatnodes is enabled so RAM goes to OS page cache for nodes.bin.
   cacheMb: 512
   processes: 4
@@ -55,37 +65,33 @@ worker:
   metricsPort: 9101
   flatnodes:
     enabled: true
+    # Optional name override for the chart-managed flatnodes PVC (defaults to `<fullname>-flatnodes`).
+    # Bump (e.g. `ohmsm-flatnodes-v2`) alongside `worker.database.existingSecret` for a fresh blue-green import.
+    name: ""
     existingClaim: ""
     storageClass: ""
     size: 120Gi
   scratch:
-    # Scratch volume for initial planet-latest.osm.pbf download (~85 GB for planet).
+    # Scratch volume for initial history-latest.osm.pbf download (~165 GB) + filtered .osh.pbf (~5 GB).
     # Set storageClass (or existingClaim) to back /scratch with a PVC instead of emptyDir
     # so large PBF downloads don't share I/O with node root/etcd disks.
     enabled: true
     existingClaim: ""
     storageClass: ""
-    size: 100Gi
-    sizeLimit: 100Gi
+    size: 250Gi
+    sizeLimit: 250Gi
   resources:
     requests:
       cpu: 500m
       memory: 2Gi
     limits:
-      memory: 6Gi
+      memory: 16Gi
 
 history:
-  # Monthly CronJob that downloads OSM full history, extracts [vf, vt) intervals into
-  # staging tables on the shared Postgres cluster, builds indexes & low-zoom MV, and
-  # atomically swaps them live for on-demand Martin serving (`power_history_tile`).
+  # Optional periodic CronJob that rebuilds `power_*_history` from OSM full history.
+  # Fresh clusters already bootstrap history automatically from `worker.pbfUrl` when it
+  # points to a full-history `.osh.pbf`.
   enabled: false
-  # Optional separate PostgreSQL secret for history tables (`power_*_history`).
-  # When omitted, history shares the primary `database.existingSecret` / `database.uriKey`.
-  # Splitting history into its own database on the same Postgres cluster enables
-  # zero-downtime blue-green live planet re-imports without touching the history archive.
-  database:
-    existingSecret: ""
-    uriKey: "uri"
   schedule: "0 3 1 * *"
   successfulJobsHistoryLimit: 2
   failedJobsHistoryLimit: 2

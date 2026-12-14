@@ -8,7 +8,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
-static MIGRATOR: Migrator = sqlx::migrate!("../migrations");
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 pub async fn connect_with_retry(database_url: &str, max_attempts: u32) -> Result<PgPool> {
     let mut attempt = 0;
@@ -89,6 +89,14 @@ pub async fn mark_import_completed(pool: &PgPool) -> Result<()> {
     set_meta_timestamp(pool, "import_completed_at").await
 }
 
+pub async fn is_history_completed(pool: &PgPool) -> Result<bool> {
+    has_meta_key(pool, "history_completed_at").await
+}
+
+pub async fn mark_history_completed(pool: &PgPool) -> Result<()> {
+    set_meta_timestamp(pool, "history_completed_at").await
+}
+
 pub async fn is_bootstrapped(pool: &PgPool) -> Result<bool> {
     has_meta_key(pool, "bootstrap_completed_at").await
 }
@@ -129,26 +137,10 @@ pub fn list_sql_files(sql_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub const HISTORY_SQL_FILES: &[&str] = &["00_helpers.sql", "04_history_tile_function.sql"];
-
 pub async fn apply_sql_dir(pool: &PgPool, sql_dir: &Path) -> Result<()> {
     let files = list_sql_files(sql_dir)?;
     for path in files {
         info!(file = %path.display(), "applying SQL file");
-        let sql = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-            .execute(pool)
-            .await
-            .with_context(|| format!("failed to execute {}", path.display()))?;
-    }
-    Ok(())
-}
-
-pub async fn apply_history_sql(pool: &PgPool, sql_dir: &Path) -> Result<()> {
-    for name in HISTORY_SQL_FILES {
-        let path = sql_dir.join(name);
-        info!(file = %path.display(), "applying history SQL file");
         let sql = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
@@ -208,7 +200,7 @@ mod tests {
 
     #[test]
     fn lists_sql_files_in_sorted_order() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sql");
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("sql");
         let files = list_sql_files(&dir).expect("sql dir should exist");
         let names: Vec<String> = files
             .iter()

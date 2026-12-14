@@ -29,15 +29,8 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "database.existingSecret is required" .Values.database.existingSecret }}
-                  key: {{ .Values.database.uriKey }}
-            {{- if .Values.history.database.existingSecret }}
-            - name: HISTORY_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.history.database.existingSecret }}
-                  key: {{ .Values.history.database.uriKey }}
-            {{- end }}
+                  name: {{ .Values.worker.database.existingSecret | default (required "database.existingSecret is required" .Values.database.existingSecret) }}
+                  key: {{ if .Values.worker.database.existingSecret }}{{ .Values.worker.database.uriKey }}{{ else }}{{ .Values.database.uriKey }}{{ end }}
             - name: PBF_URL
               value: {{ .Values.worker.pbfUrl | quote }}
             - name: OSM2PGSQL_CACHE_MB
@@ -96,7 +89,7 @@ spec:
         {{- if .Values.worker.flatnodes.enabled }}
         - name: flatnodes
           persistentVolumeClaim:
-            claimName: {{ .Values.worker.flatnodes.existingClaim | default (printf "%s-flatnodes" (include "powermap.fullname" .)) }}
+            claimName: {{ .Values.worker.flatnodes.existingClaim | default .Values.worker.flatnodes.name | default (printf "%s-flatnodes" (include "powermap.fullname" .)) }}
         {{- end }}
         {{- if .Values.worker.scratch.enabled }}
         - name: scratch

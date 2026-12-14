@@ -1175,37 +1175,15 @@ name = "powermap"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap",
- "powermap-history",
- "powermap-worker",
- "tokio",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "powermap-history"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "osmpbf",
- "sqlx",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "powermap-worker"
-version = "0.1.0"
-dependencies = [
- "anyhow",
  "axum",
  "clap",
  "fs4",
  "mvt-reader",
+ "osmpbf",
  "sqlx",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

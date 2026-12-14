@@ -4,7 +4,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use sqlx::{PgPool, Row};
 
-use crate::grids::{
+use super::grids::{
     BulkLine, GRID_SEEDS, GridGraph, GridSeed, GridTopology, LineFreq, build_topology,
     fetch_grid_graph, haversine_km,
 };
@@ -1110,8 +1110,8 @@ fn print_corridor(
 
 #[cfg(test)]
 mod tests {
+    use super::super::grids::{LineFreq, SubstationBridge};
     use super::*;
-    use crate::grids::{LineFreq, SubstationBridge};
 
     fn make_line(osm_id: i64, lat: f64, lon: f64, nodes: &[i64]) -> BulkLine {
         BulkLine {

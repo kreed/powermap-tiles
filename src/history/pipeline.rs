@@ -6,9 +6,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
-use crate::extract::{ExtractOpts, run_extract};
-use crate::pg::load_into_postgis;
-use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
+use super::extract::{ExtractOpts, run_extract};
+use super::pg::load_into_postgis;
+use super::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
 
 pub const DEFAULT_HISTORY_PBF_URL: &str =
     "https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf";
@@ -87,6 +87,7 @@ pub fn run_osmium_filter(input: &Path, output: &Path) -> Result<()> {
     );
     let mut cmd = Command::new("osmium");
     cmd.arg("tags-filter")
+        .arg("--no-progress")
         .arg("--overwrite")
         .arg(input)
         .args(OSMIUM_TAG_FILTERS)
@@ -136,7 +137,14 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
         out_dir = %opts.work_dir.display(),
         "Stage 2: reconstructing [vf, vt) intervals into PostGIS COPY TSVs"
     );
-    let stats = run_extract(&osh_input, &opts.work_dir, opts.extract)?;
+    let extract_input = osh_input.clone();
+    let extract_out = opts.work_dir.clone();
+    let extract_opts = opts.extract;
+    let stats = tokio::task::spawn_blocking(move || {
+        run_extract(&extract_input, &extract_out, extract_opts)
+    })
+    .await
+    .context("history extract task panicked")??;
 
     info!(
         sql_dir = %opts.sql_dir.display(),

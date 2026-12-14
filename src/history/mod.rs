@@ -1,8 +1,8 @@
 mod dedup;
-mod extract;
-mod pg;
+pub mod extract;
+pub mod pg;
 mod pg_copy;
-mod pipeline;
+pub mod pipeline;
 mod power;
 mod store;
 
@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
-use crate::dedup::DEFAULT_START_TS;
-use crate::extract::{ExtractOpts, run_extract};
-use crate::pg::{apply_history_sql, load_into_postgis};
-use crate::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL, run_build};
+use self::dedup::DEFAULT_START_TS;
+use self::extract::{ExtractOpts, run_extract};
+use self::pg::load_into_postgis;
+use self::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL, run_build};
 
 #[derive(Parser, Debug)]
 #[command(name = "powermap-history", version, about)]
@@ -109,17 +109,6 @@ pub enum Command {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
     },
-
-    /// Idempotently apply history SQL helpers and `power_history_tile` function
-    ApplySql {
-        /// Path to SQL directory containing `00_helpers.sql` and `04_history_tile_function.sql`
-        #[arg(long, env = "SQL_DIR", default_value = "/app/sql")]
-        sql_dir: PathBuf,
-
-        /// PostgreSQL/PostGIS connection URL
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-    },
 }
 
 pub async fn run(cli: CliArgs) -> Result<()> {
@@ -158,13 +147,6 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             database_url,
         } => {
             load_into_postgis(&database_url, &sql_dir, &in_dir).await?;
-            Ok(())
-        }
-        Command::ApplySql {
-            sql_dir,
-            database_url,
-        } => {
-            apply_history_sql(&database_url, &sql_dir).await?;
             Ok(())
         }
     }

@@ -10,12 +10,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use tracing::{error, info, warn};
 
-use crate::metrics::Metrics;
-use crate::replication::Osm2pgsqlConfig;
+use self::metrics::Metrics;
+use self::replication::Osm2pgsqlConfig;
+use crate::history::extract::ExtractOpts;
+use crate::history::pipeline::{self as history_pipeline, BuildOpts, DEFAULT_HISTORY_PBF_URL};
 
 #[derive(Parser, Debug)]
 #[command(name = "powermap-worker", version, about)]
@@ -29,12 +31,6 @@ pub struct CliArgs {
     /// PostgreSQL connection URI
     #[arg(long, env = "DATABASE_URL")]
     pub database_url: String,
-
-    /// Optional separate PostgreSQL URI for history tables (`power_*_history`).
-    /// When set and distinct from `--database-url`, `apply-sql` and `run` also keep
-    /// `00_helpers.sql` and `04_history_tile_function.sql` up to date on this database.
-    #[arg(long, env = "HISTORY_DATABASE_URL")]
-    pub history_database_url: Option<String>,
 
     /// Path to osm2pgsql Flex Lua script
     #[arg(long, env = "FLEX_LUA_PATH", default_value = "/app/flex/power.lua")]
@@ -52,12 +48,8 @@ pub struct CliArgs {
 pub enum Command {
     /// Run bootstrap (if needed), apply SQL, and enter the minutely replication loop
     Run {
-        /// URL to download initial .osm.pbf if database is empty and --pbf-path is not set
-        #[arg(
-            long,
-            env = "PBF_URL",
-            default_value = "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf"
-        )]
+        /// URL to download initial .osm.pbf (or full-history .osh.pbf) if database is empty and --pbf-path is not set
+        #[arg(long, env = "PBF_URL", default_value = DEFAULT_HISTORY_PBF_URL)]
         pbf_url: String,
 
         /// Local .osm.pbf path to use for initial bootstrap (skips download)
@@ -141,25 +133,6 @@ pub enum Command {
     },
 }
 
-async fn sync_history_sql_if_separate(
-    primary_url: &str,
-    history_url: Option<&str>,
-    sql_dir: &std::path::Path,
-) -> Result<()> {
-    let Some(url) = history_url.map(str::trim).filter(|u| !u.is_empty()) else {
-        return Ok(());
-    };
-    if url == primary_url.trim() {
-        return Ok(());
-    }
-    let pool = db::connect_with_retry(url, 30).await?;
-    db::ensure_postgis(&pool).await?;
-    db::apply_history_sql(&pool, sql_dir).await?;
-    pool.close().await;
-    info!("history database SQL functions up to date");
-    Ok(())
-}
-
 pub async fn run(cli: CliArgs) -> Result<()> {
     match cli.command {
         Command::ApplySql => {
@@ -167,12 +140,6 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             db::ensure_postgis(&pool).await?;
             db::apply_migrations(&pool).await?;
             db::apply_sql_dir(&pool, &cli.sql_dir).await?;
-            sync_history_sql_if_separate(
-                &cli.database_url,
-                cli.history_database_url.as_deref(),
-                &cli.sql_dir,
-            )
-            .await?;
             info!("SQL scripts applied");
         }
         Command::RefreshLowzoom => {
@@ -256,6 +223,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             };
 
             if !db::is_bootstrapped(&client).await? {
+                let filtered_osh = work_dir.join("power-history.osh.pbf");
                 let (effective_pbf, should_delete) = if !db::is_import_completed(&client).await? {
                     info!("database not bootstrapped; starting initial bootstrap");
                     if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref() {
@@ -276,18 +244,77 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         None => {
                             tokio::fs::create_dir_all(&work_dir).await?;
                             let dest = work_dir.join("bootstrap.osm.pbf");
-                            replication::download_pbf(&pbf_url, &dest).await?;
+                            if dest.exists() {
+                                info!(
+                                    path = %dest.display(),
+                                    "reusing previously downloaded bootstrap PBF"
+                                );
+                            } else {
+                                replication::download_pbf(&pbf_url, &dest).await?;
+                            }
                             (dest, true)
                         }
                     };
 
-                    replication::run_initial_import(&osm_cfg, &pbf).await?;
-                    db::mark_import_completed(&client).await?;
-                    (Some(pbf), del)
+                    if replication::is_history_osm_file(&pbf).await? {
+                        info!(
+                            pbf = %pbf.display(),
+                            "detected full-history OSM input; bootstrapping both live and history tables"
+                        );
+                        tokio::fs::create_dir_all(&work_dir).await?;
+                        if !db::is_history_completed(&client).await? && !filtered_osh.exists() {
+                            let part_osh = work_dir.join("power-history.part.osh.pbf");
+                            let _ = tokio::fs::remove_file(&part_osh).await;
+                            let src = pbf.clone();
+                            let dst = part_osh.clone();
+                            tokio::task::spawn_blocking(move || {
+                                history_pipeline::run_osmium_filter(&src, &dst)
+                            })
+                            .await
+                            .context("osmium tags-filter task panicked")??;
+                            tokio::fs::rename(&part_osh, &filtered_osh)
+                                .await
+                                .with_context(|| {
+                                    format!("failed to finalize {}", filtered_osh.display())
+                                })?;
+                        }
+                        replication::run_initial_import_from_history(&osm_cfg, &pbf).await?;
+                        db::mark_import_completed(&client).await?;
+                        if del {
+                            let _ = tokio::fs::remove_file(&pbf).await;
+                        }
+                        // History PBFs do not carry `osmosis_replication_base_url`;
+                        // `init_replication` falls back to MINUTE_REPLICATION_SERVER using
+                        // `osm2pgsql_properties.current_timestamp` minus a 3-hour safety window.
+                        (None, false)
+                    } else {
+                        replication::run_initial_import(&osm_cfg, &pbf).await?;
+                        db::mark_import_completed(&client).await?;
+                        (Some(pbf), del)
+                    }
                 } else {
                     info!("completed osm2pgsql import marker detected; resuming post-import setup");
                     (pbf_path, false)
                 };
+
+                if !db::is_history_completed(&client).await? && filtered_osh.exists() {
+                    info!(
+                        osh = %filtered_osh.display(),
+                        "loading historical power archive from filtered .osh.pbf"
+                    );
+                    history_pipeline::run_build(&BuildOpts {
+                        input: Some(filtered_osh.clone()),
+                        input_url: String::new(),
+                        work_dir: work_dir.clone(),
+                        sql_dir: cli.sql_dir.clone(),
+                        database_url: cli.database_url.clone(),
+                        filter: false,
+                        extract: ExtractOpts::default(),
+                    })
+                    .await?;
+                    let _ = tokio::fs::remove_file(&filtered_osh).await;
+                    db::mark_history_completed(&client).await?;
+                }
 
                 if !disable_replication {
                     replication::init_replication(&osm_cfg, effective_pbf.as_deref()).await?;
@@ -303,12 +330,6 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 db::apply_migrations(&client).await?;
                 db::apply_sql_dir(&client, &cli.sql_dir).await?;
             }
-            sync_history_sql_if_separate(
-                &cli.database_url,
-                cli.history_database_url.as_deref(),
-                &cli.sql_dir,
-            )
-            .await?;
 
             metrics.ready.store(true, Ordering::Relaxed);
             info!("worker ready");

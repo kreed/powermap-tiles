@@ -10,7 +10,7 @@ use sqlx::postgres::{PgPoolCopyExt, PgPoolOptions};
 use tokio::io::AsyncReadExt;
 use tracing::info;
 
-use crate::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
+use super::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 
@@ -84,20 +84,6 @@ pub struct LoadStats {
     pub lines_loaded: u64,
     pub points_loaded: u64,
     pub polygons_loaded: u64,
-}
-
-/// Ensure PostGIS and install/update `00_helpers.sql` and `04_history_tile_function.sql`
-/// on the history database without running a full ETL load.
-pub async fn apply_history_sql(database_url: &str, sql_dir: &Path) -> Result<()> {
-    let pool = connect(database_url).await?;
-    sqlx::raw_sql("CREATE EXTENSION IF NOT EXISTS postgis;")
-        .execute(&pool)
-        .await
-        .context("ensuring postgis extension")?;
-    exec_sql_file(&pool, &sql_dir.join("00_helpers.sql")).await?;
-    exec_sql_file(&pool, &sql_dir.join("04_history_tile_function.sql")).await?;
-    pool.close().await;
-    Ok(())
 }
 
 /// Load extracted TSV streams into `*_next` staging tables, normalize geometries, build

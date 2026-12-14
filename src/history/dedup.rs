@@ -3,7 +3,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use crate::power::{ParsedPower, PowerKind};
+use super::power::{ParsedPower, PowerKind};
 
 /// Default history archive start: 2012-01-01T00:00:00Z.
 pub const DEFAULT_START_TS: u32 = 1_325_376_000;
@@ -309,8 +309,8 @@ pub fn build_intervals(
 
 #[cfg(test)]
 mod tests {
+    use super::super::power::parse_power_tags;
     use super::*;
-    use crate::power::parse_power_tags;
 
     fn line_feat(tags: &[(&str, &str)], pts: &[(i32, i32)]) -> VisualFeature {
         let power = parse_power_tags(tags.iter().copied()).unwrap();

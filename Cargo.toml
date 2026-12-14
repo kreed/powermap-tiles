@@ -1,15 +1,26 @@
-[workspace]
-members = [".", "worker", "history"]
-resolver = "3"
-
-[workspace.package]
+[package]
+name = "powermap"
 version = "0.1.0"
 edition = "2024"
+description = "Bootstrap, minutely OSM replication, synchronous grid solver, and historical archive ETL for powermap"
 
-[workspace.dependencies]
+[features]
+e2e = ["dep:mvt-reader"]
+
+[[bin]]
+name = "powermap"
+path = "src/main.rs"
+
+[dependencies]
 anyhow = "1"
+axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+fs4 = "1"
+mvt-reader = { version = "2.5", optional = true }
+osmpbf = "0.3"
 sqlx = { version = "0.9", default-features = false, features = [
+    "macros",
+    "migrate",
     "postgres",
     "runtime-tokio",
     "tls-rustls-ring-webpki",
@@ -17,21 +28,3 @@ sqlx = { version = "0.9", default-features = false, features = [
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-[package]
-name = "powermap"
-version.workspace = true
-edition.workspace = true
-description = "BusyBox-style multicall CLI for powermap tile worker and historical archive ETL"
-
-[[bin]]
-name = "powermap"
-path = "src/main.rs"
-
-[dependencies]
-anyhow.workspace = true
-clap.workspace = true
-powermap-history = { path = "history" }
-powermap-worker = { path = "worker" }
-tokio.workspace = true
-tracing-subscriber.workspace = true

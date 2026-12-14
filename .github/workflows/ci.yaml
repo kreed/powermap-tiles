@@ -56,7 +56,7 @@ jobs:
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db > /dev/null
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set martin.styleUrl=https://ohmsm.org/power-overlay.json > /dev/null
       - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set history.enabled=true --set history.scratch.storageClass=standard > /dev/null
-      - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set history.enabled=true --set history.database.existingSecret=dummy-history-db > /dev/null
+      - run: helm template powermap charts/powermap --set database.existingSecret=dummy-db --set worker.database.existingSecret=dummy-db-v2 --set worker.flatnodes.name=powermap-flatnodes-v2 > /dev/null
 
   integration-bench:
     runs-on: ubuntu-latest
@@ -100,7 +100,7 @@ jobs:
         run: |
           docker exec pg createdb -U power power_e2e
           docker run --rm --network powermap-ci \
-            -v "$PWD/worker/tests/fixtures:/fixtures:ro" \
+            -v "$PWD/tests/fixtures:/fixtures:ro" \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             -e PBF_PATH=/fixtures/synthetic.osm \
             -e DISABLE_REPLICATION=true \
@@ -117,7 +117,61 @@ jobs:
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             powermap-worker:ci refresh-lowzoom
           E2E_DATABASE_URL=postgres://power:power@127.0.0.1:5432/power_e2e \
-            cargo test -p powermap-worker --features e2e --test e2e -- --nocapture
+            cargo test --features e2e --test e2e -- --nocapture
+      - name: Run unified .osh.pbf bootstrap E2E test
+        run: |
+          docker exec pg createdb -U power power_osh_e2e
+          mkdir -p /tmp/osh-e2e
+          docker run --rm --entrypoint osmium \
+            -v "$PWD/tests/fixtures:/fixtures:ro" \
+            -v /tmp/osh-e2e:/out \
+            powermap-worker:ci cat --no-progress -F osh -f osh.pbf --overwrite \
+            --output-header=osmosis_replication_timestamp=2026-01-01T00:00:00Z \
+            /fixtures/synthetic.osh -o /out/synthetic.osh.pbf
+          docker run --rm --network powermap-ci \
+            -v /tmp/osh-e2e:/fixtures:ro \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
+            -e PBF_PATH=/fixtures/synthetic.osh.pbf \
+            -e DISABLE_REPLICATION=true \
+            -e OSM2PGSQL_CACHE_MB=128 \
+            -e OSM2PGSQL_PROCESSES=2 \
+            powermap-worker:ci run
+          docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            DECLARE
+              live_volt integer;
+              retired_live integer;
+              hist_line_vers integer;
+              hist_sub_cnt integer;
+              hist_poly_cnt integer;
+              hist_tile_bytes integer;
+            BEGIN
+              SELECT max_voltage INTO live_volt FROM power_line WHERE osm_id = 100;
+              IF live_volt IS DISTINCT FROM 400000 THEN
+                RAISE EXCEPTION 'expected live way 100 max_voltage=400000, got %', live_volt;
+              END IF;
+              SELECT count(*) INTO retired_live FROM power_point WHERE osm_id = 3;
+              IF retired_live <> 0 THEN
+                RAISE EXCEPTION 'expected deleted node 3 absent from live power_point, got %', retired_live;
+              END IF;
+              SELECT count(*) INTO hist_line_vers FROM power_line_history WHERE osm_id = 100;
+              IF hist_line_vers <> 2 THEN
+                RAISE EXCEPTION 'expected 2 historical versions of way 100 (220kV + 400kV), got %', hist_line_vers;
+              END IF;
+              SELECT count(*) INTO hist_sub_cnt FROM power_point_history WHERE osm_id = 3 AND vt < 4102444800;
+              IF hist_sub_cnt <> 1 THEN
+                RAISE EXCEPTION 'expected 1 closed historical interval for deleted substation 3, got %', hist_sub_cnt;
+              END IF;
+              SELECT count(*) INTO hist_poly_cnt FROM power_polygon_history WHERE osm_id = 200;
+              IF hist_poly_cnt <> 1 THEN
+                RAISE EXCEPTION 'expected 1 historical polygon for solar plant 200, got %', hist_poly_cnt;
+              END IF;
+              SELECT octet_length(power_history_tile(10, 529, 349, json_build_object('ts', 1514764800))) INTO hist_tile_bytes;
+              IF coalesce(hist_tile_bytes, 0) = 0 THEN
+                RAISE EXCEPTION 'expected non-empty power_history_tile MVT at 2018-01-01';
+              END IF;
+            END \$\$;
+          "
       - name: Run Luxembourg bootstrap
         run: |
           docker run --rm --network powermap-ci \

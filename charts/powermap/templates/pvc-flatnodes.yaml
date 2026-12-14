@@ -2,7 +2,7 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "powermap.fullname" . }}-flatnodes
+  name: {{ .Values.worker.flatnodes.name | default (printf "%s-flatnodes" (include "powermap.fullname" .)) }}
   labels:
     {{- include "powermap.labels" . | nindent 4 }}
     app.kubernetes.io/component: worker

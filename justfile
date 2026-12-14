@@ -27,7 +27,7 @@ sql-lint:
 
 # Run synthetic E2E integration tests against a bootstrapped database (set E2E_DATABASE_URL)
 test-e2e:
-    cargo test -p powermap-worker --features e2e --test e2e -- --nocapture
+    cargo test --features e2e --test e2e -- --nocapture
 
 # Boot local PostGIS 18 + worker (Luxembourg extract) + Martin on :3000
 up:

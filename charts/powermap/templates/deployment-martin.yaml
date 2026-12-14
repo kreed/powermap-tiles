@@ -50,13 +50,6 @@ spec:
                 secretKeyRef:
                   name: {{ required "database.existingSecret is required" .Values.database.existingSecret }}
                   key: {{ .Values.database.uriKey }}
-            {{- if .Values.history.database.existingSecret }}
-            - name: HISTORY_DATABASE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.history.database.existingSecret }}
-                  key: {{ .Values.history.database.uriKey }}
-            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.martin.service.port }}
