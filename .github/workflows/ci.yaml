@@ -166,9 +166,9 @@ jobs:
               IF hist_poly_cnt <> 1 THEN
                 RAISE EXCEPTION 'expected 1 historical polygon for solar plant 200, got %', hist_poly_cnt;
               END IF;
-              SELECT octet_length(power_history_tile(10, 529, 349, json_build_object('ts', 1514764800))) INTO hist_tile_bytes;
+              SELECT octet_length(power_history_tile(10, 529, 349)) INTO hist_tile_bytes;
               IF coalesce(hist_tile_bytes, 0) = 0 THEN
-                RAISE EXCEPTION 'expected non-empty power_history_tile MVT at 2018-01-01';
+                RAISE EXCEPTION 'expected non-empty power_history_tile MVT';
               END IF;
             END \$\$;
           "
