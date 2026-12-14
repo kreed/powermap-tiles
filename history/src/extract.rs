@@ -23,6 +23,15 @@ pub struct ExtractOpts {
     pub min_duration_secs: u32,
 }
 
+impl Default for ExtractOpts {
+    fn default() -> Self {
+        Self {
+            start_ts: crate::dedup::DEFAULT_START_TS,
+            min_duration_secs: 604_800,
+        }
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct ExtractStats {
     pub nodes_seen: u64,

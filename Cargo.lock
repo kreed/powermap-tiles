@@ -1203,6 +1203,7 @@ dependencies = [
  "clap",
  "fs4",
  "mvt-reader",
+ "powermap-history",
  "sqlx",
  "tokio",
  "tracing",

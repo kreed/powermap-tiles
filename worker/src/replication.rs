@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
@@ -53,7 +54,7 @@ pub struct Osm2pgsqlConfig {
 }
 
 impl Osm2pgsqlConfig {
-    pub fn build_import_args(&self, pbf_path: &Path) -> Vec<String> {
+    fn build_base_import_args(&self) -> Vec<String> {
         let mut args = vec![
             "--create".into(),
             "--slim".into(),
@@ -66,7 +67,19 @@ impl Osm2pgsqlConfig {
         if let Some(flatnodes) = &self.flatnodes_path {
             args.push(format!("--flat-nodes={}", flatnodes.display()));
         }
+        args
+    }
+
+    pub fn build_import_args(&self, pbf_path: &Path) -> Vec<String> {
+        let mut args = self.build_base_import_args();
         args.push(pbf_path.display().to_string());
+        args
+    }
+
+    pub fn build_stdin_pbf_import_args(&self) -> Vec<String> {
+        let mut args = self.build_base_import_args();
+        args.push("--input-reader=pbf".into());
+        args.push("-".into());
         args
     }
 
@@ -90,19 +103,82 @@ impl Osm2pgsqlConfig {
 }
 
 pub async fn download_pbf(url: &str, dest: &Path) -> Result<()> {
+    let part = dest.with_extension("part");
+    let _ = tokio::fs::remove_file(&part).await;
     info!(%url, dest = %dest.display(), "downloading OSM PBF");
     let status = Command::new("curl")
         .args(["-fsSL", "--retry", "5", "--retry-delay", "5", "-o"])
-        .arg(dest)
+        .arg(&part)
         .arg(url)
         .status()
         .await
         .context("failed to spawn curl")?;
 
     if !status.success() {
+        let _ = tokio::fs::remove_file(&part).await;
         bail!("curl failed with exit status {status}");
     }
+    tokio::fs::rename(&part, dest)
+        .await
+        .with_context(|| format!("failed to finalize download {}", dest.display()))?;
     Ok(())
+}
+
+pub fn is_history_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".osh")
+        || lower.ends_with(".osh.pbf")
+        || lower.ends_with(".osh.xml")
+        || lower.ends_with(".osh.bz2")
+        || lower.ends_with(".osh.gz")
+}
+
+/// Detect whether `path` is an OSM full-history file (`.osh` / `history-latest.osm.pbf`).
+/// Checks both `.osh*` filename conventions and PBF `header.with_history` via `osmium fileinfo`.
+pub async fn is_history_osm_file(path: &Path) -> Result<bool> {
+    if is_history_filename(path) {
+        return Ok(true);
+    }
+    let output = Command::new("osmium")
+        .args(["fileinfo", "-g", "header.with_history"])
+        .arg(path)
+        .output()
+        .await
+        .context("failed to spawn osmium fileinfo")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "osmium fileinfo failed on {} with {}: {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == "yes")
+}
+
+async fn read_osm_header_option(path: &Path, key: &str) -> Option<String> {
+    let output = Command::new("osmium")
+        .args(["fileinfo", "-g", &format!("header.option.{key}")])
+        .arg(path)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+pub async fn read_osm_timestamp(path: &Path) -> Option<String> {
+    if let Some(ts) = read_osm_header_option(path, "osmosis_replication_timestamp").await {
+        return Some(ts);
+    }
+    read_osm_header_option(path, "timestamp").await
 }
 
 pub async fn run_initial_import(cfg: &Osm2pgsqlConfig, pbf_path: &Path) -> Result<()> {
@@ -117,6 +193,79 @@ pub async fn run_initial_import(cfg: &Osm2pgsqlConfig, pbf_path: &Path) -> Resul
     if !status.success() {
         bail!("osm2pgsql initial import failed with exit status {status}");
     }
+    Ok(())
+}
+
+/// Stream the current snapshot from a full-history `.osh.pbf` into `osm2pgsql --create`
+/// via `osmium time-filter -f pbf,pbf_compression=none ... -o - | osm2pgsql --input-reader=pbf -`.
+/// Avoids materializing a second ~85 GB planet snapshot on disk.
+pub async fn run_initial_import_from_history(
+    cfg: &Osm2pgsqlConfig,
+    history_pbf: &Path,
+) -> Result<()> {
+    let timestamp = read_osm_timestamp(history_pbf).await;
+    let args = cfg.build_stdin_pbf_import_args();
+    let history_path = history_pbf.to_path_buf();
+    info!(
+        pbf = %history_path.display(),
+        timestamp = timestamp.as_deref().unwrap_or("none"),
+        "running initial osm2pgsql Flex import streamed from full-history PBF via osmium time-filter"
+    );
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut osmium = std::process::Command::new("osmium");
+        osmium.args([
+            "time-filter",
+            "--no-progress",
+            "-f",
+            "pbf,pbf_compression=none",
+        ]);
+        if let Some(ts) = &timestamp {
+            osmium.arg(format!(
+                "--output-header=osmosis_replication_timestamp={ts}"
+            ));
+            osmium.arg(format!("--output-header=timestamp={ts}"));
+        }
+        osmium
+            .arg(&history_path)
+            .args(["-o", "-"])
+            .stdout(Stdio::piped());
+
+        let mut osmium_child = osmium
+            .spawn()
+            .context("failed to spawn osmium time-filter")?;
+        let pipe = osmium_child
+            .stdout
+            .take()
+            .context("osmium time-filter stdout pipe missing")?;
+
+        let mut osm2pgsql_child = std::process::Command::new("osm2pgsql")
+            .args(&args)
+            .stdin(Stdio::from(pipe))
+            .spawn()
+            .context("failed to spawn osm2pgsql")?;
+
+        let osm2pgsql_status = osm2pgsql_child
+            .wait()
+            .context("failed waiting for osm2pgsql")?;
+        let osmium_status = osmium_child
+            .wait()
+            .context("failed waiting for osmium time-filter")?;
+
+        if !osm2pgsql_status.success() {
+            bail!(
+                "osm2pgsql initial import failed with exit status {osm2pgsql_status} \
+                 (osmium time-filter: {osmium_status})"
+            );
+        }
+        if !osmium_status.success() {
+            bail!("osmium time-filter failed with exit status {osmium_status}");
+        }
+        Ok(())
+    })
+    .await
+    .context("streaming history import task panicked")??;
+
     Ok(())
 }
 
@@ -240,6 +389,21 @@ mod tests {
         assert!(args.contains(&"--output=flex".to_string()));
         assert!(args.contains(&"--flat-nodes=/flatnodes/nodes.bin".to_string()));
         assert_eq!(args.last().unwrap(), "/tmp/planet.osm.pbf");
+
+        let stdin_args = cfg.build_stdin_pbf_import_args();
+        assert!(stdin_args.contains(&"--input-reader=pbf".to_string()));
+        assert_eq!(stdin_args.last().unwrap(), "-");
+    }
+
+    #[test]
+    fn detects_osh_history_filenames() {
+        assert!(is_history_filename(Path::new("/tmp/foo.osh")));
+        assert!(is_history_filename(Path::new("/tmp/foo.osh.pbf")));
+        assert!(is_history_filename(Path::new("/tmp/FOO.OSH.XML")));
+        assert!(!is_history_filename(Path::new(
+            "/tmp/planet-latest.osm.pbf"
+        )));
+        assert!(!is_history_filename(Path::new("/tmp/synthetic.osm")));
     }
 
     #[test]

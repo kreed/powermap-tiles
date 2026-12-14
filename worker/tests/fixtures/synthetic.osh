@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="powermap-tiles-history-fixture">
+  <!-- Nodes for a 400 kV transmission line upgraded from 220 kV in 2020 -->
+  <node id="1" version="1" timestamp="2016-01-01T00:00:00Z" uid="1" user="u" changeset="1" visible="true" lat="49.500" lon="6.000"/>
+  <node id="2" version="1" timestamp="2016-01-01T00:00:00Z" uid="1" user="u" changeset="1" visible="true" lat="49.700" lon="6.250"/>
+
+  <!-- Node for a substation that existed 2016-2021 and was deleted in 2021 -->
+  <node id="3" version="1" timestamp="2016-01-01T00:00:00Z" uid="1" user="u" changeset="1" visible="true" lat="49.610" lon="6.130">
+    <tag k="power" v="substation"/>
+    <tag k="voltage" v="220000"/>
+    <tag k="name" v="Retired Substation"/>
+  </node>
+  <node id="3" version="2" timestamp="2021-06-01T00:00:00Z" uid="1" user="u" changeset="3" visible="false"/>
+
+  <!-- Live solar plant polygon added in 2022 -->
+  <node id="10" version="1" timestamp="2022-01-01T00:00:00Z" uid="1" user="u" changeset="4" visible="true" lat="49.600" lon="6.120"/>
+  <node id="11" version="1" timestamp="2022-01-01T00:00:00Z" uid="1" user="u" changeset="4" visible="true" lat="49.600" lon="6.125"/>
+  <node id="12" version="1" timestamp="2022-01-01T00:00:00Z" uid="1" user="u" changeset="4" visible="true" lat="49.605" lon="6.125"/>
+  <node id="13" version="1" timestamp="2022-01-01T00:00:00Z" uid="1" user="u" changeset="4" visible="true" lat="49.605" lon="6.120"/>
+
+  <!-- Transmission line: 220 kV in 2016, upgraded to 400 kV in 2020 -->
+  <way id="100" version="1" timestamp="2016-01-01T00:00:00Z" uid="1" user="u" changeset="1" visible="true">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="220000"/>
+    <tag k="name" v="North-South Trunk"/>
+    <tag k="start_date" v="2016"/>
+  </way>
+  <way id="100" version="2" timestamp="2020-01-01T00:00:00Z" uid="1" user="u" changeset="2" visible="true">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="400000"/>
+    <tag k="name" v="North-South Trunk"/>
+    <tag k="start_date" v="2016"/>
+  </way>
+
+  <!-- Solar plant polygon -->
+  <way id="200" version="1" timestamp="2022-01-01T00:00:00Z" uid="1" user="u" changeset="4" visible="true">
+    <nd ref="10"/>
+    <nd ref="11"/>
+    <nd ref="12"/>
+    <nd ref="13"/>
+    <nd ref="10"/>
+    <tag k="power" v="plant"/>
+    <tag k="plant:source" v="solar"/>
+    <tag k="plant:output:electricity" v="50 MW"/>
+    <tag k="name" v="Lux Solar Park"/>
+    <tag k="start_date" v="2022"/>
+  </way>
+</osm>

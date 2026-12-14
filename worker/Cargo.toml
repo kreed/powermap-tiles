@@ -13,6 +13,7 @@ axum = "0.8"
 clap.workspace = true
 fs4 = "1"
 mvt-reader = { version = "2.5", optional = true }
+powermap-history = { path = "../history" }
 sqlx = { workspace = true, features = ["macros", "migrate"] }
 tokio.workspace = true
 tracing.workspace = true
