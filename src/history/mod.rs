@@ -10,19 +10,12 @@ pub mod sync;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Subcommand};
 
 use self::dedup::DEFAULT_START_TS;
 use self::extract::{ExtractOpts, run_extract};
 use self::pg::load_into_postgis;
 use self::pipeline::{BuildOpts, DEFAULT_HISTORY_PBF_URL, run_build};
-
-#[derive(Parser, Debug)]
-#[command(name = "powermap-history", version, about)]
-pub struct Cli {
-    #[command(flatten)]
-    pub args: CliArgs,
-}
 
 #[derive(Args, Debug)]
 pub struct CliArgs {

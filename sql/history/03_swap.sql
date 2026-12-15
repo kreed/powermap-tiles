@@ -4,6 +4,9 @@
 
 BEGIN;
 
+-- Serialize with continuous history outbox drains (SYNC_ADVISORY_LOCK_KEY).
+SELECT pg_advisory_xact_lock(7065776572686973);
+
 DROP MATERIALIZED VIEW IF EXISTS power_line_history_lowzoom;
 DROP TABLE IF EXISTS power_line_history;
 DROP TABLE IF EXISTS power_point_history;
@@ -28,5 +31,17 @@ ALTER INDEX power_polygon_history_next_open_idx RENAME TO power_polygon_history_
 ALTER INDEX power_line_history_lowzoom_next_uidx RENAME TO power_line_history_lowzoom_uidx;
 ALTER INDEX power_line_history_lowzoom_next_z0_idx RENAME TO power_line_history_lowzoom_z0_idx;
 ALTER INDEX power_line_history_lowzoom_next_z5_idx RENAME TO power_line_history_lowzoom_z5_idx;
+
+DO $$
+BEGIN
+    IF to_regclass('public.power_history_dirty') IS NOT NULL THEN
+        TRUNCATE power_history_dirty;
+    END IF;
+    IF to_regclass('public.powermap_meta') IS NOT NULL THEN
+        INSERT INTO powermap_meta (key, value)
+        VALUES ('history_lowzoom_refreshed_at', now()::text)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+    END IF;
+END $$;
 
 COMMIT;

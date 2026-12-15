@@ -59,9 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=osm2pgsql-builder /usr/local/bin/osm2pgsql /usr/local/bin/osm2pgsql
 COPY --from=osm2pgsql-builder /usr/local/bin/osm2pgsql-replication /usr/local/bin/osm2pgsql-replication
-COPY --from=rust-builder /src/target/release/powermap /usr/local/bin/powermap
-RUN ln -s powermap /usr/local/bin/powermap-worker \
-    && ln -s powermap /usr/local/bin/powermap-history
+COPY --from=rust-builder /src/target/release/powermap /usr/local/bin/powermap-worker
 COPY flex/ /app/flex/
 COPY sql/ /app/sql/
 
