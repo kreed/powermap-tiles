@@ -17,6 +17,7 @@ pub const DEFAULT_SYNC_BATCH_SIZE: i64 = 2_000;
 
 const META_LOWZOOM_DIRTY_KEY: &str = "history_lowzoom_dirty_at";
 const META_LOWZOOM_REFRESHED_KEY: &str = "history_lowzoom_refreshed_at";
+const SYNC_ADVISORY_LOCK_KEY: i64 = 7_065_776_572_686_973;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SyncSummary {
@@ -702,6 +703,11 @@ pub async fn drain_outbox(pool: &PgPool, batch_size: i64) -> Result<SyncSummary>
 
     loop {
         let mut tx = pool.begin().await.context("starting history sync tx")?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SYNC_ADVISORY_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .context("acquiring history sync advisory lock")?;
         sqlx::raw_sql(
             "CREATE TEMP TABLE tmp_dirty_batch (
                  table_kind char(1) NOT NULL,
@@ -849,7 +855,7 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
     let max_vt = i64::from(MAX_VT_TS);
     let t0 = Instant::now();
 
-    let lines_enqueued = sqlx::query(
+    let lines_sql = format!(
         "INSERT INTO power_history_dirty (table_kind, osm_type, osm_id, dirty_at)
          SELECT DISTINCT 'L', 'W', COALESCE(l.osm_id, h.osm_id), now()
          FROM power_line l
@@ -858,32 +864,26 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
          ) h ON h.osm_id = l.osm_id
          WHERE l.osm_id IS NULL
             OR h.osm_id IS NULL
-            OR l.kind IS DISTINCT FROM h.kind
             OR l.line_subtype IS DISTINCT FROM h.line_subtype
             OR l.location IS DISTINCT FROM h.location
-            OR l.construction IS DISTINCT FROM h.construction
-            OR l.disused IS DISTINCT FROM h.disused
-            OR l.voltages IS DISTINCT FROM h.voltages
             OR l.max_voltage IS DISTINCT FROM h.max_voltage
-            OR l.is_dc IS DISTINCT FROM h.is_dc
-            OR l.cables IS DISTINCT FROM h.cables
-            OR l.circuits IS DISTINCT FROM h.circuits
             OR l.name IS DISTINCT FROM h.name
             OR l.ref IS DISTINCT FROM h.ref
             OR l.operator IS DISTINCT FROM h.operator
             OR l.operator_wikidata IS DISTINCT FROM h.operator_wikidata
             OR l.start_date IS DISTINCT FROM h.start_date
-            OR l.geom IS DISTINCT FROM h.geom
+            OR {LINE_VISUAL_CHANGED_EXPR}
          ON CONFLICT (table_kind, osm_type, osm_id)
-         DO UPDATE SET dirty_at = EXCLUDED.dirty_at",
-    )
-    .bind(max_vt)
-    .execute(pool)
-    .await
-    .context("reconciling power_line vs power_line_history")?
-    .rows_affected();
+         DO UPDATE SET dirty_at = EXCLUDED.dirty_at"
+    );
+    let lines_enqueued = sqlx::query(sqlx::AssertSqlSafe(lines_sql))
+        .bind(max_vt)
+        .execute(pool)
+        .await
+        .context("reconciling power_line vs power_line_history")?
+        .rows_affected();
 
-    let polygons_enqueued = sqlx::query(
+    let polygons_sql = format!(
         "INSERT INTO power_history_dirty (table_kind, osm_type, osm_id, dirty_at)
          SELECT DISTINCT 'G', COALESCE(l.osm_type, h.osm_type), COALESCE(l.osm_id, h.osm_id), now()
          FROM power_polygon l
@@ -892,22 +892,18 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
          ) h ON h.osm_type = l.osm_type AND h.osm_id = l.osm_id
          WHERE l.osm_id IS NULL
             OR h.osm_id IS NULL
-            OR l.kind IS DISTINCT FROM h.kind
-            OR l.substation IS DISTINCT FROM h.substation
-            OR l.fuel IS DISTINCT FROM h.fuel
-            OR l.construction IS DISTINCT FROM h.construction
-            OR l.disused IS DISTINCT FROM h.disused
-            OR l.geom IS DISTINCT FROM h.geom
+            OR {POLYGON_VISUAL_CHANGED_EXPR}
          ON CONFLICT (table_kind, osm_type, osm_id)
-         DO UPDATE SET dirty_at = EXCLUDED.dirty_at",
-    )
-    .bind(max_vt)
-    .execute(pool)
-    .await
-    .context("reconciling power_polygon vs power_polygon_history")?
-    .rows_affected();
+         DO UPDATE SET dirty_at = EXCLUDED.dirty_at"
+    );
+    let polygons_enqueued = sqlx::query(sqlx::AssertSqlSafe(polygons_sql))
+        .bind(max_vt)
+        .execute(pool)
+        .await
+        .context("reconciling power_polygon vs power_polygon_history")?
+        .rows_affected();
 
-    let points_enqueued = sqlx::query(
+    let points_sql = format!(
         "INSERT INTO power_history_dirty (table_kind, osm_type, osm_id, dirty_at)
          SELECT DISTINCT 'P', COALESCE(l.osm_type, h.osm_type), COALESCE(l.osm_id, h.osm_id), now()
          FROM power_point l
@@ -916,11 +912,8 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
          ) h ON h.osm_type = l.osm_type AND h.osm_id = l.osm_id
          WHERE l.osm_id IS NULL
             OR h.osm_id IS NULL
-            OR l.kind IS DISTINCT FROM h.kind
             OR l.substation IS DISTINCT FROM h.substation
             OR l.location IS DISTINCT FROM h.location
-            OR l.construction IS DISTINCT FROM h.construction
-            OR l.disused IS DISTINCT FROM h.disused
             OR l.max_voltage IS DISTINCT FROM h.max_voltage
             OR l.is_dc IS DISTINCT FROM h.is_dc
             OR l.fuel IS DISTINCT FROM h.fuel
@@ -930,15 +923,16 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
             OR l.operator IS DISTINCT FROM h.operator
             OR l.operator_wikidata IS DISTINCT FROM h.operator_wikidata
             OR l.start_date IS DISTINCT FROM h.start_date
-            OR l.geom IS DISTINCT FROM h.geom
+            OR {POINT_VISUAL_CHANGED_EXPR}
          ON CONFLICT (table_kind, osm_type, osm_id)
-         DO UPDATE SET dirty_at = EXCLUDED.dirty_at",
-    )
-    .bind(max_vt)
-    .execute(pool)
-    .await
-    .context("reconciling power_point vs power_point_history")?
-    .rows_affected();
+         DO UPDATE SET dirty_at = EXCLUDED.dirty_at"
+    );
+    let points_enqueued = sqlx::query(sqlx::AssertSqlSafe(points_sql))
+        .bind(max_vt)
+        .execute(pool)
+        .await
+        .context("reconciling power_point vs power_point_history")?
+        .rows_affected();
 
     info!(
         lines_enqueued,
