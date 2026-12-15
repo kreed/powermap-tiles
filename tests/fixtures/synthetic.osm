@@ -107,6 +107,15 @@
   <node id="902" version="1" lat="49.635" lon="6.200"/>
   <node id="903" version="1" lat="49.640" lon="6.165"/>
   <node id="904" version="1" lat="49.640" lon="6.225"/>
+  <!-- Multi-circuit shared pylon (way 2030) carrying grid_400 (circuit 1005) and grid_115 (circuit 1006) -->
+  <node id="950" version="1" lat="49.655" lon="6.190">
+    <tag k="power" v="tower"/>
+  </node>
+  <node id="951" version="1" lat="49.665" lon="6.200">
+    <tag k="power" v="tower"/>
+  </node>
+  <node id="952" version="1" lat="49.675" lon="6.215"/>
+  <node id="953" version="1" lat="49.675" lon="6.185"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -297,6 +306,41 @@
     <tag k="voltage" v="69000"/>
   </way>
 
+  <!-- Plain tie line between way 2001 (102) and way 2002 (112), marked normally_open ONLY via route 1004 -->
+  <way id="2029" version="1">
+    <nd ref="102"/><nd ref="112"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+
+  <!-- Double-circuit shared pylon (way 2030) isolated by power=circuit relations 1005 and 1006 -->
+  <way id="2030" version="1">
+    <nd ref="950"/><nd ref="951"/>
+    <tag k="power" v="line"/>
+    <tag k="circuits" v="2"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2031" version="1">
+    <nd ref="102"/><nd ref="950"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2032" version="1">
+    <nd ref="951"/><nd ref="952"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2033" version="1">
+    <nd ref="112"/><nd ref="950"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2034" version="1">
+    <nd ref="951"/><nd ref="953"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+
   <!-- Relations -->
   <relation id="1001" version="1">
     <member type="way" ref="2006" role="outer"/>
@@ -335,13 +379,35 @@
     <tag k="start_date" v="1985"/>
   </relation>
 
-  <!-- Legacy route=power relation -->
+  <!-- Legacy route=power relation (normally_open tie between grid_400 and grid_115) -->
   <relation id="1004" version="1">
-    <member type="way" ref="2002" role=""/>
+    <member type="way" ref="2029" role=""/>
     <tag k="type" v="route"/>
     <tag k="route" v="power"/>
     <tag k="voltage" v="115000"/>
     <tag k="normally_open" v="yes"/>
     <tag k="name" v="Legacy 115kV Route"/>
+  </relation>
+
+  <!-- Two power=circuit relations sharing multi-circuit pylon way 2030 across distinct grids -->
+  <relation id="1005" version="1">
+    <member type="way" ref="2031" role="section"/>
+    <member type="way" ref="2030" role="section"/>
+    <member type="way" ref="2032" role="section"/>
+    <tag k="type" v="power"/>
+    <tag k="power" v="circuit"/>
+    <tag k="voltage" v="230000"/>
+    <tag k="frequency" v="50"/>
+    <tag k="name" v="Shared Pylon Grid 400 Circuit"/>
+  </relation>
+  <relation id="1006" version="1">
+    <member type="way" ref="2033" role="section"/>
+    <member type="way" ref="2030" role="section"/>
+    <member type="way" ref="2034" role="section"/>
+    <tag k="type" v="power"/>
+    <tag k="power" v="circuit"/>
+    <tag k="voltage" v="230000"/>
+    <tag k="frequency" v="50"/>
+    <tag k="name" v="Shared Pylon Grid 115 Circuit"/>
   </relation>
 </osm>
