@@ -172,6 +172,91 @@ jobs:
               END IF;
             END \$\$;
           "
+          # Exercise continuous history sync triggers, visual split, in-place update,
+          # 7-day blip filtering, deletion closure, concurrent lowzoom refresh, and --reconcile.
+          docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
+            UPDATE power_line
+            SET max_voltage = 500000, voltages = ARRAY[500000], voltage_pretty = '500 kV'
+            WHERE osm_id = 100;
+            INSERT INTO power_point (
+              osm_type, osm_id, kind, construction, disused, normally_open, is_dc, name, geom
+            ) VALUES (
+              'N', 999, 'substation', false, false, false, false, 'Temp Sub',
+              ST_Transform(ST_SetSRID(ST_MakePoint(6.1, 49.6), 4326), 3857)
+            );
+            DELETE FROM power_polygon WHERE osm_type = 'W' AND osm_id = 200;
+          "
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
+            powermap-worker:ci sync-history --refresh-lowzoom
+          docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            DECLARE
+              cnt integer;
+            BEGIN
+              SELECT count(*) INTO cnt FROM power_history_dirty;
+              IF cnt <> 0 THEN
+                RAISE EXCEPTION 'expected empty power_history_dirty after drain, got %', cnt;
+              END IF;
+              SELECT count(*) INTO cnt FROM power_line_history WHERE osm_id = 100;
+              IF cnt <> 3 THEN
+                RAISE EXCEPTION 'expected 3 versions of way 100 after 500kV visual split, got %', cnt;
+              END IF;
+              SELECT count(*) INTO cnt FROM power_line_history_lowzoom WHERE max_voltage = 500000 AND vt = 4102444800;
+              IF cnt < 1 THEN
+                RAISE EXCEPTION 'expected refreshed power_line_history_lowzoom to include 500kV open row';
+              END IF;
+              SELECT count(*) INTO cnt FROM power_point_history WHERE osm_type = 'N' AND osm_id = 999 AND vt = 4102444800;
+              IF cnt <> 1 THEN
+                RAISE EXCEPTION 'expected 1 open row for inserted node 999, got %', cnt;
+              END IF;
+              SELECT count(*) INTO cnt FROM power_polygon_history WHERE osm_type = 'W' AND osm_id = 200 AND vt < 4102444800;
+              IF cnt <> 1 THEN
+                RAISE EXCEPTION 'expected 1 closed historical polygon for deleted way 200, got %', cnt;
+              END IF;
+            END \$\$;
+            UPDATE power_line SET operator = 'GridCo' WHERE osm_id = 100;
+            DELETE FROM power_point WHERE osm_type = 'N' AND osm_id = 999;
+          "
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
+            powermap-worker:ci sync-history
+          docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            DECLARE
+              cnt integer;
+              op text;
+            BEGIN
+              SELECT count(*) INTO cnt FROM power_line_history WHERE osm_id = 100;
+              IF cnt <> 3 THEN
+                RAISE EXCEPTION 'expected non-visual operator edit to update in-place (3 rows), got %', cnt;
+              END IF;
+              SELECT operator INTO op FROM power_line_history WHERE osm_id = 100 AND vt = 4102444800;
+              IF op IS DISTINCT FROM 'GridCo' THEN
+                RAISE EXCEPTION 'expected open way 100 operator=GridCo, got %', op;
+              END IF;
+              SELECT count(*) INTO cnt FROM power_point_history WHERE osm_type = 'N' AND osm_id = 999;
+              IF cnt <> 0 THEN
+                RAISE EXCEPTION 'expected same-day deleted node 999 to be dropped as <7d blip, got %', cnt;
+              END IF;
+            END \$\$;
+            UPDATE power_line SET name = 'Reconciled Trunk' WHERE osm_id = 100;
+            DELETE FROM power_history_dirty;
+          "
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
+            powermap-worker:ci sync-history --reconcile
+          docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            DECLARE
+              nm text;
+            BEGIN
+              SELECT name INTO nm FROM power_line_history WHERE osm_id = 100 AND vt = 4102444800;
+              IF nm IS DISTINCT FROM 'Reconciled Trunk' THEN
+                RAISE EXCEPTION 'expected --reconcile to sync name=Reconciled Trunk, got %', nm;
+              END IF;
+            END \$\$;
+          "
       - name: Run Luxembourg bootstrap
         run: |
           docker run --rm --network powermap-ci \

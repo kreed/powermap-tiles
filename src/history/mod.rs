@@ -5,6 +5,7 @@ mod pg_copy;
 pub mod pipeline;
 mod power;
 mod store;
+pub mod sync;
 
 use std::path::PathBuf;
 

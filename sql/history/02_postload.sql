@@ -68,6 +68,10 @@ CREATE INDEX power_line_history_next_40kv_idx
 CREATE INDEX power_line_history_next_geom_idx
     ON power_line_history_next USING gist (geom);
 
+CREATE INDEX power_line_history_next_open_idx
+    ON power_line_history_next (osm_id)
+    WHERE vt = 4102444800;
+
 CREATE INDEX power_point_history_next_z5_idx
     ON power_point_history_next USING gist (geom)
     WHERE (kind = 'substation' AND (max_voltage >= 200000 OR is_dc))
@@ -96,8 +100,16 @@ CREATE INDEX power_point_history_next_major_idx
 CREATE INDEX power_point_history_next_geom_idx
     ON power_point_history_next USING gist (geom);
 
+CREATE INDEX power_point_history_next_open_idx
+    ON power_point_history_next (osm_type, osm_id)
+    WHERE vt = 4102444800;
+
 CREATE INDEX power_polygon_history_next_geom_idx
     ON power_polygon_history_next USING gist (geom);
+
+CREATE INDEX power_polygon_history_next_open_idx
+    ON power_polygon_history_next (osm_type, osm_id)
+    WHERE vt = 4102444800;
 
 -- Generalized z0-z7 transmission + unknown-voltage corridors grouped by
 -- visual attributes + [vf, vt) so adjacent ways from the same day merge via
@@ -154,6 +166,9 @@ SELECT
     geom
 FROM subdivided
 WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom);
+
+CREATE UNIQUE INDEX power_line_history_lowzoom_next_uidx
+    ON power_line_history_lowzoom_next (id);
 
 CREATE INDEX power_line_history_lowzoom_next_z0_idx
     ON power_line_history_lowzoom_next USING gist (geom)
