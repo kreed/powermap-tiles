@@ -61,6 +61,8 @@ worker:
   replicationIntervalSecs: 60
   lowzoomRefreshIntervalSecs: 900
   gridRefreshIntervalSecs: 21600
+  historySyncIntervalSecs: 300
+  historyLowzoomRefreshIntervalSecs: 21600
   disableReplication: false
   metricsPort: 9101
   flatnodes:
@@ -89,8 +91,9 @@ worker:
 
 history:
   # Optional periodic CronJob that rebuilds `power_*_history` from OSM full history.
-  # Fresh clusters already bootstrap history automatically from `worker.pbfUrl` when it
-  # points to a full-history `.osh.pbf`.
+  # Fresh clusters bootstrap history automatically from `worker.pbfUrl` (`.osh.pbf`)
+  # and keep `power_*_history` continuously synced from live replication updates via
+  # `power_history_dirty`, so periodic full rebuilds are normally unnecessary.
   enabled: false
   schedule: "0 3 1 * *"
   successfulJobsHistoryLimit: 2

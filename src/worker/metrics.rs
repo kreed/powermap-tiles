@@ -21,6 +21,11 @@ pub struct Metrics {
     pub grid_refresh_total: AtomicU64,
     pub grid_refresh_duration_ms: AtomicU64,
     pub grid_seed_collisions: AtomicU64,
+    pub history_sync_runs_total: AtomicU64,
+    pub history_sync_rows_total: AtomicU64,
+    pub history_dirty_count: AtomicU64,
+    pub history_lowzoom_refresh_total: AtomicU64,
+    pub history_lowzoom_refresh_duration_ms: AtomicU64,
 }
 
 impl Metrics {
@@ -35,6 +40,14 @@ impl Metrics {
         let grid_runs = self.grid_refresh_total.load(Ordering::Relaxed);
         let grid_secs = self.grid_refresh_duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
         let grid_collisions = self.grid_seed_collisions.load(Ordering::Relaxed);
+        let history_sync_runs = self.history_sync_runs_total.load(Ordering::Relaxed);
+        let history_sync_rows = self.history_sync_rows_total.load(Ordering::Relaxed);
+        let history_dirty = self.history_dirty_count.load(Ordering::Relaxed);
+        let history_lowzoom_runs = self.history_lowzoom_refresh_total.load(Ordering::Relaxed);
+        let history_lowzoom_secs = self
+            .history_lowzoom_refresh_duration_ms
+            .load(Ordering::Relaxed) as f64
+            / 1000.0;
 
         format!(
             concat!(
@@ -68,6 +81,21 @@ impl Metrics {
                 "# HELP powermap_grid_seed_collisions Number of curated grid seed collisions detected in the latest pass.\n",
                 "# TYPE powermap_grid_seed_collisions gauge\n",
                 "powermap_grid_seed_collisions {grid_collisions}\n",
+                "# HELP powermap_history_sync_runs_total Total continuous history outbox sync passes completed.\n",
+                "# TYPE powermap_history_sync_runs_total counter\n",
+                "powermap_history_sync_runs_total {history_sync_runs}\n",
+                "# HELP powermap_history_sync_rows_total Total historical archive rows mutated by continuous sync.\n",
+                "# TYPE powermap_history_sync_rows_total counter\n",
+                "powermap_history_sync_rows_total {history_sync_rows}\n",
+                "# HELP powermap_history_dirty_count Pending dirty feature keys in power_history_dirty.\n",
+                "# TYPE powermap_history_dirty_count gauge\n",
+                "powermap_history_dirty_count {history_dirty}\n",
+                "# HELP powermap_history_lowzoom_refresh_total Total power_line_history_lowzoom refreshes.\n",
+                "# TYPE powermap_history_lowzoom_refresh_total counter\n",
+                "powermap_history_lowzoom_refresh_total {history_lowzoom_runs}\n",
+                "# HELP powermap_history_lowzoom_refresh_duration_seconds Duration of the most recent power_line_history_lowzoom refresh.\n",
+                "# TYPE powermap_history_lowzoom_refresh_duration_seconds gauge\n",
+                "powermap_history_lowzoom_refresh_duration_seconds {history_lowzoom_secs:.3}\n",
             ),
             ready = ready,
             repl_runs = repl_runs,
@@ -79,6 +107,11 @@ impl Metrics {
             grid_runs = grid_runs,
             grid_secs = grid_secs,
             grid_collisions = grid_collisions,
+            history_sync_runs = history_sync_runs,
+            history_sync_rows = history_sync_rows,
+            history_dirty = history_dirty,
+            history_lowzoom_runs = history_lowzoom_runs,
+            history_lowzoom_secs = history_lowzoom_secs,
         )
     }
 }
@@ -123,11 +156,22 @@ mod tests {
         m.replication_runs_total.store(42, Ordering::Relaxed);
         m.last_diff_duration_ms.store(1250, Ordering::Relaxed);
         m.replication_lag_seconds.store(65, Ordering::Relaxed);
+        m.history_sync_runs_total.store(7, Ordering::Relaxed);
+        m.history_sync_rows_total.store(123, Ordering::Relaxed);
+        m.history_dirty_count.store(4, Ordering::Relaxed);
+        m.history_lowzoom_refresh_total.store(2, Ordering::Relaxed);
+        m.history_lowzoom_refresh_duration_ms
+            .store(3500, Ordering::Relaxed);
 
         let body = m.render_prometheus();
         assert!(body.contains("powermap_worker_ready 1\n"));
         assert!(body.contains("powermap_replication_runs_total 42\n"));
         assert!(body.contains("powermap_last_diff_duration_seconds 1.250\n"));
         assert!(body.contains("powermap_replication_lag_seconds 65\n"));
+        assert!(body.contains("powermap_history_sync_runs_total 7\n"));
+        assert!(body.contains("powermap_history_sync_rows_total 123\n"));
+        assert!(body.contains("powermap_history_dirty_count 4\n"));
+        assert!(body.contains("powermap_history_lowzoom_refresh_total 2\n"));
+        assert!(body.contains("powermap_history_lowzoom_refresh_duration_seconds 3.500\n"));
     }
 }

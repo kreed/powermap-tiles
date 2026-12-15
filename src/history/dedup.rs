@@ -9,6 +9,8 @@ use super::power::{ParsedPower, PowerKind};
 pub const DEFAULT_START_TS: u32 = 1_325_376_000;
 /// Open-ended upper bound for currently live features: 2100-01-01T00:00:00Z.
 pub const MAX_VT_TS: u32 = 4_102_444_800;
+/// Default minimum duration (7 days) for non-live intervals before being dropped as blips.
+pub const DEFAULT_MIN_DURATION_SECS: u32 = 604_800;
 
 /// Quantization grid for visual geometry deduplication (~111 m at the equator, sub-pixel at z10).
 /// Coordinates are in `1e-7` degrees, so dividing by `10_000` rounds to `1e-3` degrees.
@@ -23,7 +25,7 @@ const FINE_QUANTIZE_E7: i32 = 2_000;
 const SIG_DP_TOL_SQ: f64 = 15_000.0 * 15_000.0;
 /// Quantize emitted timestamps to UTC day boundaries so same-day edits share identical
 /// `(vf, vt)` values and merge cleanly via `ST_LineMerge` in `power_line_history_lowzoom`.
-const DAY_SECS: u32 = 86_400;
+pub const DAY_SECS: u32 = 86_400;
 
 fn sq_perp_dist(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f64 {
     let dx = f64::from(b.0 - a.0);

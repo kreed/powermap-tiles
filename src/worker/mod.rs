@@ -18,6 +18,7 @@ use self::metrics::Metrics;
 use self::replication::Osm2pgsqlConfig;
 use crate::history::extract::ExtractOpts;
 use crate::history::pipeline::{self as history_pipeline, BuildOpts, DEFAULT_HISTORY_PBF_URL};
+use crate::history::sync as history_sync;
 
 #[derive(Parser, Debug)]
 #[command(name = "powermap-worker", version, about)]
@@ -88,6 +89,18 @@ pub enum Command {
         #[arg(long, env = "GRID_REFRESH_INTERVAL_SECS", default_value_t = 21600)]
         grid_refresh_interval_secs: u64,
 
+        /// Interval between continuous history outbox sync passes in seconds (0 = disabled)
+        #[arg(long, env = "HISTORY_SYNC_INTERVAL_SECS", default_value_t = 300)]
+        history_sync_interval_secs: u64,
+
+        /// Interval between power_line_history_lowzoom refreshes in seconds (0 = disabled)
+        #[arg(
+            long,
+            env = "HISTORY_LOWZOOM_REFRESH_INTERVAL_SECS",
+            default_value_t = 21600
+        )]
+        history_lowzoom_refresh_interval_secs: u64,
+
         /// Skip replication init & loop (useful for CI/local one-shot imports)
         #[arg(long, env = "DISABLE_REPLICATION", default_value_t = false)]
         disable_replication: bool,
@@ -110,6 +123,18 @@ pub enum Command {
     RefreshLowzoom,
     /// Compute synchronous AC grid membership and refresh low-zoom tiles
     ComputeGrids,
+    /// Drain the continuous history outbox (or reconcile live vs open history rows)
+    SyncHistory {
+        /// Enqueue all differences between live tables and open history rows before draining
+        #[arg(long, default_value_t = false)]
+        reconcile: bool,
+        /// Refresh power_line_history_lowzoom concurrently after syncing
+        #[arg(long, default_value_t = false)]
+        refresh_lowzoom: bool,
+        /// Maximum dirty feature keys processed per transaction batch
+        #[arg(long, default_value_t = history_sync::DEFAULT_SYNC_BATCH_SIZE)]
+        batch_size: i64,
+    },
     /// Find exact minimum-cut OSM ways/nodes/substations bridging colliding grid anchors
     TraceSeams {
         /// Optional first curated grid seed ID (e.g. ERCOT)
@@ -163,6 +188,41 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 "synchronous grids computed and lowzoom refreshed"
             );
         }
+        Command::SyncHistory {
+            reconcile,
+            refresh_lowzoom,
+            batch_size,
+        } => {
+            let client = db::connect_with_retry(&cli.database_url, 30).await?;
+            history_sync::ensure_sync_indexes(&client).await?;
+            if reconcile {
+                let res = history_sync::reconcile_from_live(&client, batch_size).await?;
+                info!(
+                    lines_enqueued = res.lines_enqueued,
+                    points_enqueued = res.points_enqueued,
+                    polygons_enqueued = res.polygons_enqueued,
+                    dirty_claimed = res.sync.dirty_claimed,
+                    lines_updated = res.sync.lines_updated,
+                    points_updated = res.sync.points_updated,
+                    polygons_updated = res.sync.polygons_updated,
+                    elapsed_ms = res.sync.elapsed_ms,
+                    "history reconciliation complete"
+                );
+            } else {
+                let res = history_sync::drain_outbox(&client, batch_size).await?;
+                info!(
+                    dirty_claimed = res.dirty_claimed,
+                    lines_updated = res.lines_updated,
+                    points_updated = res.points_updated,
+                    polygons_updated = res.polygons_updated,
+                    elapsed_ms = res.elapsed_ms,
+                    "history outbox drain complete"
+                );
+            }
+            if refresh_lowzoom {
+                history_sync::refresh_history_lowzoom(&client, true).await?;
+            }
+        }
         Command::TraceSeams {
             seed_a,
             seed_b,
@@ -194,6 +254,8 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             replication_interval_secs,
             lowzoom_refresh_interval_secs,
             grid_refresh_interval_secs,
+            history_sync_interval_secs,
+            history_lowzoom_refresh_interval_secs,
             disable_replication,
             min_flatnodes_free_mb,
             min_scratch_free_mb,
@@ -331,6 +393,10 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 db::apply_sql_dir(&client, &cli.sql_dir).await?;
             }
 
+            if history_sync_interval_secs > 0 || history_lowzoom_refresh_interval_secs > 0 {
+                history_sync::ensure_sync_indexes(&client).await?;
+            }
+
             metrics.ready.store(true, Ordering::Relaxed);
             info!("worker ready");
 
@@ -363,12 +429,26 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 }
             }
 
+            let history_sync_enabled = history_sync_interval_secs > 0;
+            let mut history_sync_tick =
+                tokio::time::interval(Duration::from_secs(history_sync_interval_secs.max(1)));
+            history_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let history_lowzoom_enabled = history_lowzoom_refresh_interval_secs > 0;
+            let mut history_lowzoom_tick = tokio::time::interval(Duration::from_secs(
+                history_lowzoom_refresh_interval_secs.max(1),
+            ));
+            history_lowzoom_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            history_lowzoom_tick.tick().await; // wait one interval before first lowzoom refresh
+
             let mut replication_caught_up = match db::replication_state(&client).await {
                 Ok(Some(state)) => state.lag_seconds < replication::HOUR_CATCHUP_THRESHOLD_SECS,
                 _ => true,
             };
-            if grid_enabled && !replication_caught_up {
-                info!("replication backlog detected; deferring grid pass until caught up");
+            if (grid_enabled || history_sync_enabled) && !replication_caught_up {
+                info!(
+                    "replication backlog detected; deferring grid and history sync until caught up"
+                );
             }
 
             loop {
@@ -389,6 +469,37 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                             }
                             Err(err) => {
                                 warn!(%err, "synchronous grid pass failed; will retry on next tick");
+                            }
+                        }
+                    }
+                    _ = history_sync_tick.tick(), if history_sync_enabled && replication_caught_up => {
+                        match history_sync::drain_outbox(&client, history_sync::DEFAULT_SYNC_BATCH_SIZE).await {
+                            Ok(summary) => {
+                                metrics.history_sync_runs_total.fetch_add(1, Ordering::Relaxed);
+                                let rows = summary.lines_updated
+                                    + summary.points_updated
+                                    + summary.polygons_updated;
+                                metrics.history_sync_rows_total.fetch_add(rows, Ordering::Relaxed);
+                                if let Ok(remaining) = history_sync::dirty_count(&client).await {
+                                    metrics.history_dirty_count.store(remaining, Ordering::Relaxed);
+                                }
+                            }
+                            Err(err) => {
+                                warn!(%err, "continuous history sync pass failed; will retry on next tick");
+                            }
+                        }
+                    }
+                    _ = history_lowzoom_tick.tick(), if history_lowzoom_enabled && replication_caught_up => {
+                        let start = Instant::now();
+                        match history_sync::refresh_history_lowzoom(&client, false).await {
+                            Ok(true) => {
+                                let ms = start.elapsed().as_millis() as u64;
+                                metrics.history_lowzoom_refresh_total.fetch_add(1, Ordering::Relaxed);
+                                metrics.history_lowzoom_refresh_duration_ms.store(ms, Ordering::Relaxed);
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                warn!(%err, "history lowzoom refresh failed; will retry on next tick");
                             }
                         }
                     }
