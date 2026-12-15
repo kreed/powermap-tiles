@@ -240,7 +240,7 @@ async fn circuits_and_metadata_projected_into_tiles() {
     assert_eq!(route.get::<String, _>("name"), "Legacy 115kV Route");
     assert_eq!(route.get::<i32, _>("max_voltage"), 115_000);
     assert!(route.get::<bool, _>("normally_open"));
-    assert_eq!(route.get::<Vec<i64>, _>("way_ids"), vec![2002]);
+    assert_eq!(route.get::<Vec<i64>, _>("way_ids"), vec![2029]);
 
     // Verify start_date & point location flow through MVT tiles
     let (x12, y12) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 12);
@@ -561,6 +561,50 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         Some(grid_115.as_str()),
         "line_management=cross tower 901 must not merge crossing way 2027 into grid_400"
     );
+
+    // Circuit-relation normally_open tie (way 2029 via relation 1004) must stay neutral
+    let grid_open_circuit_tie: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2029",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        grid_open_circuit_tie.is_none(),
+        "normally_open=yes circuit relation 1004 must keep tie way 2029 neutral and non-bridging"
+    );
+
+    // Multi-circuit shared pylon (way 2030 in circuits 1005 & 1006) stays neutral while
+    // keeping each circuit continuous across its own synchronous grid.
+    let grid_shared_pylon: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2030",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(
+        grid_shared_pylon.is_none(),
+        "dual-grid multi-circuit shared pylon way 2030 must not receive a single grid_id"
+    );
+    for (wid, expected, label) in [
+        (2031_i64, grid_400.as_str(), "circuit 1005 entry leg"),
+        (2032_i64, grid_400.as_str(), "circuit 1005 exit leg"),
+        (2033_i64, grid_115.as_str(), "circuit 1006 entry leg"),
+        (2034_i64, grid_115.as_str(), "circuit 1006 exit leg"),
+    ] {
+        let g: Option<String> = sqlx::query_scalar(
+            "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = $1",
+        )
+        .bind(wid)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            g.as_deref(),
+            Some(expected),
+            "{label} (way {wid}) should preserve continuity across shared pylon 2030"
+        );
+    }
 
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",

@@ -83,7 +83,7 @@ pub(crate) fn match_anchor_root(
     let mut best: Option<(usize, f64, i32, f64)> = None;
     for seg_idx in 0..topo.seg_to_line.len() {
         let l = &lines[topo.seg_to_line[seg_idx]];
-        if l.freq.conflicts_with(anchor.freq) {
+        if topo.seg_freq[seg_idx].conflicts_with(anchor.freq) {
             continue;
         }
         let dist = haversine_km(anchor.lat, anchor.lon, l.lat, l.lon);
@@ -92,7 +92,7 @@ pub(crate) fn match_anchor_root(
         }
         let root = topo.dsu.find(seg_idx);
         let comp_km = topo.comps.get(&root).map_or(0.0, |c| c.approx_km);
-        let v = l.max_voltage.unwrap_or(0);
+        let v = topo.seg_max_voltage[seg_idx].unwrap_or(0);
         let better = match best {
             None => true,
             Some((_, best_km, best_v, best_d)) => {
@@ -251,13 +251,14 @@ pub(crate) fn find_min_cut_seams(
 
     for (local, &seg_idx) in comp_ways.iter().enumerate() {
         let l = &lines[topo.seg_to_line[seg_idx]];
-        if !l.freq.conflicts_with(anchor_a.freq)
+        let seg_freq = topo.seg_freq[seg_idx];
+        if !seg_freq.conflicts_with(anchor_a.freq)
             && haversine_km(anchor_a.lat, anchor_a.lon, l.lat, l.lon) <= anchor_a.radius_km
         {
             is_source[local] = true;
             source_count += 1;
         }
-        if !l.freq.conflicts_with(anchor_b.freq)
+        if !seg_freq.conflicts_with(anchor_b.freq)
             && haversine_km(anchor_b.lat, anchor_b.lon, l.lat, l.lon) <= anchor_b.radius_km
         {
             is_sink[local] = true;
@@ -590,6 +591,7 @@ pub async fn trace_grid_seams(
         blocked_nodes,
         crossing_nodes,
         substations,
+        circuits,
     } = fetch_grid_graph(&mut conn).await?;
     let fetch_ms = start.elapsed().as_millis();
 
@@ -598,6 +600,7 @@ pub async fn trace_grid_seams(
         &blocked_nodes,
         &crossing_nodes,
         &substations,
+        &circuits,
         GRID_SEEDS,
     );
 
@@ -1151,7 +1154,14 @@ mod tests {
             way_ends: vec![(103, None), (203, None)],
         }];
 
-        let mut topo = build_topology(&lines, &HashSet::new(), &HashSet::new(), &subs, GRID_SEEDS);
+        let mut topo = build_topology(
+            &lines,
+            &HashSet::new(),
+            &HashSet::new(),
+            &subs,
+            &[],
+            GRID_SEEDS,
+        );
         let root = topo.dsu.find(0);
         let ercot =
             SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap());
@@ -1210,7 +1220,14 @@ mod tests {
             way_ends: vec![(9101, None), (9102, None)],
         }];
 
-        let mut topo = build_topology(&lines, &HashSet::new(), &HashSet::new(), &subs, GRID_SEEDS);
+        let mut topo = build_topology(
+            &lines,
+            &HashSet::new(),
+            &HashSet::new(),
+            &subs,
+            &[],
+            GRID_SEEDS,
+        );
         let root = topo.dsu.find(0);
         let ercot =
             SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap());
@@ -1294,7 +1311,14 @@ mod tests {
             make_line(303, 37.68, -97.35, &[30, 31]),
         ];
 
-        let mut topo = build_topology(&lines, &HashSet::new(), &HashSet::new(), &[], GRID_SEEDS);
+        let mut topo = build_topology(
+            &lines,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+            &[],
+            GRID_SEEDS,
+        );
         let denver = SeamAnchor::parse_coord("39.74,-104.99", 80.0).unwrap();
         let wichita = SeamAnchor::parse_coord("37.69,-97.34", 80.0).unwrap();
 
@@ -1320,5 +1344,73 @@ mod tests {
             }
             other => panic!("expected MinCut, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn circuit_relations_isolate_shared_pylon_seam_in_topology() {
+        use super::super::grids::{CircuitKind, CircuitRelation};
+
+        // WECC (way 201) and Eastern (way 101) share double-circuit pylon way 9001
+        // and continue onto legs way 202 (WECC) and way 102 (Eastern).
+        let lines = vec![
+            make_line(101, 39.95, -82.99, &[100, 500]),
+            make_line(102, 40.00, -83.10, &[501, 102]),
+            make_line(201, 35.95, -114.95, &[200, 500]),
+            make_line(202, 36.00, -115.05, &[501, 202]),
+            make_line(9001, 41.00, -104.50, &[500, 501]),
+        ];
+        let eastern =
+            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
+        let wecc = SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "WECC").unwrap());
+
+        // Without circuit relations, WECC and Eastern collide at both split towers
+        // (node/500 and node/501) -> min-cut size 2.
+        let mut topo_no_circuits = build_topology(
+            &lines,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+            &[],
+            GRID_SEEDS,
+        );
+        let r_e = match_anchor_root(&lines, &mut topo_no_circuits, &eastern).unwrap();
+        let r_w = match_anchor_root(&lines, &mut topo_no_circuits, &wecc).unwrap();
+        assert_eq!(r_e, r_w);
+        let cut = find_min_cut_seams(&lines, &mut topo_no_circuits, r_e, &eastern, &wecc, 10);
+        assert!(
+            matches!(cut, SeamCut::MinCut(ref c) if c.len() == 2),
+            "expected min-cut of 2 split towers without circuits, got {cut:?}"
+        );
+
+        // With circuit relations, WECC and Eastern are isolated while both legs stay continuous.
+        let circuits = vec![
+            CircuitRelation {
+                osm_id: 7001,
+                kind: CircuitKind::Circuit,
+                normally_open: false,
+                max_voltage: Some(345_000),
+                freq: LineFreq::Hz60,
+                way_ids: vec![101, 9001, 102],
+            },
+            CircuitRelation {
+                osm_id: 7002,
+                kind: CircuitKind::Circuit,
+                normally_open: false,
+                max_voltage: Some(230_000),
+                freq: LineFreq::Hz60,
+                way_ids: vec![201, 9001, 202],
+            },
+        ];
+        let mut topo_with_circuits = build_topology(
+            &lines,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+            &circuits,
+            GRID_SEEDS,
+        );
+        let r_e2 = match_anchor_root(&lines, &mut topo_with_circuits, &eastern).unwrap();
+        let r_w2 = match_anchor_root(&lines, &mut topo_with_circuits, &wecc).unwrap();
+        assert_ne!(r_e2, r_w2);
     }
 }
