@@ -40,65 +40,24 @@ pub async fn ensure_postgis(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-async fn has_meta_key(pool: &PgPool, key: &str) -> Result<bool> {
-    let has_meta: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.powermap_meta') IS NOT NULL")
-            .fetch_one(pool)
-            .await
-            .context("failed to check powermap_meta table")?;
-    if !has_meta {
-        return Ok(false);
-    }
-
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM powermap_meta WHERE key = $1)")
-            .bind(key)
-            .fetch_one(pool)
-            .await
-            .with_context(|| format!("failed to check powermap_meta key {key}"))?;
-    Ok(exists)
-}
-
-async fn set_meta_timestamp(pool: &PgPool, key: &str) -> Result<()> {
-    sqlx::raw_sql(
-        "CREATE TABLE IF NOT EXISTS powermap_meta (
-             key   text PRIMARY KEY,
-             value text NOT NULL
-         );",
-    )
-    .execute(pool)
-    .await
-    .context("failed to ensure powermap_meta table")?;
-    sqlx::query(
-        "INSERT INTO powermap_meta (key, value)
-         VALUES ($1, now()::text)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-    )
-    .bind(key)
-    .execute(pool)
-    .await
-    .with_context(|| format!("failed to record powermap_meta key {key}"))?;
-    Ok(())
-}
-
 pub async fn is_import_completed(pool: &PgPool) -> Result<bool> {
-    has_meta_key(pool, "import_completed_at").await
+    crate::meta::has_key(pool, "import_completed_at").await
 }
 
 pub async fn mark_import_completed(pool: &PgPool) -> Result<()> {
-    set_meta_timestamp(pool, "import_completed_at").await
+    crate::meta::set_timestamp(pool, "import_completed_at").await
 }
 
 pub async fn is_history_completed(pool: &PgPool) -> Result<bool> {
-    has_meta_key(pool, "history_completed_at").await
+    crate::meta::has_key(pool, "history_completed_at").await
 }
 
 pub async fn mark_history_completed(pool: &PgPool) -> Result<()> {
-    set_meta_timestamp(pool, "history_completed_at").await
+    crate::meta::set_timestamp(pool, "history_completed_at").await
 }
 
 pub async fn is_bootstrapped(pool: &PgPool) -> Result<bool> {
-    has_meta_key(pool, "bootstrap_completed_at").await
+    crate::meta::has_key(pool, "bootstrap_completed_at").await
 }
 
 pub async fn drop_dependent_views(pool: &PgPool) -> Result<()> {
@@ -110,7 +69,7 @@ pub async fn drop_dependent_views(pool: &PgPool) -> Result<()> {
 }
 
 pub async fn mark_bootstrapped(pool: &PgPool) -> Result<()> {
-    set_meta_timestamp(pool, "bootstrap_completed_at").await
+    crate::meta::set_timestamp(pool, "bootstrap_completed_at").await
 }
 
 pub async fn apply_migrations(pool: &PgPool) -> Result<()> {

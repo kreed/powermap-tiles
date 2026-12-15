@@ -29,9 +29,9 @@ pub struct Cli {
 
 #[derive(Args, Debug)]
 pub struct CliArgs {
-    /// PostgreSQL connection URI
+    /// PostgreSQL connection URI (required for all commands except `history extract`)
     #[arg(long, env = "DATABASE_URL")]
-    pub database_url: String,
+    pub database_url: Option<String>,
 
     /// Path to osm2pgsql Flex Lua script
     #[arg(long, env = "FLEX_LUA_PATH", default_value = "/app/flex/power.lua")]
@@ -156,19 +156,28 @@ pub enum Command {
         #[arg(long, default_value_t = 25)]
         max_cut: usize,
     },
+    /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
+    History(crate::history::CliArgs),
+}
+
+fn require_database_url(database_url: Option<&str>) -> Result<&str> {
+    database_url.context("--database-url / DATABASE_URL is required for this command")
 }
 
 pub async fn run(cli: CliArgs) -> Result<()> {
     match cli.command {
+        Command::History(history_args) => crate::history::run(history_args).await?,
         Command::ApplySql => {
-            let pool = db::connect_with_retry(&cli.database_url, 30).await?;
+            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let pool = db::connect_with_retry(db_url, 30).await?;
             db::ensure_postgis(&pool).await?;
             db::apply_migrations(&pool).await?;
             db::apply_sql_dir(&pool, &cli.sql_dir).await?;
             info!("SQL scripts applied");
         }
         Command::RefreshLowzoom => {
-            let client = db::connect_with_retry(&cli.database_url, 30).await?;
+            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let client = db::connect_with_retry(db_url, 30).await?;
             let start = Instant::now();
             db::refresh_lowzoom(&client).await?;
             info!(
@@ -177,7 +186,8 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             );
         }
         Command::ComputeGrids => {
-            let client = db::connect_with_retry(&cli.database_url, 30).await?;
+            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let client = db::connect_with_retry(db_url, 30).await?;
             let summary = grids::compute_and_store_grids(&client).await?;
             db::refresh_lowzoom(&client).await?;
             info!(
@@ -193,7 +203,8 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             refresh_lowzoom,
             batch_size,
         } => {
-            let client = db::connect_with_retry(&cli.database_url, 30).await?;
+            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let client = db::connect_with_retry(db_url, 30).await?;
             history_sync::ensure_sync_indexes(&client).await?;
             if reconcile {
                 let res = history_sync::reconcile_from_live(&client, batch_size).await?;
@@ -231,7 +242,8 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             radius_km,
             max_cut,
         } => {
-            let client = db::connect_with_retry(&cli.database_url, 30).await?;
+            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let client = db::connect_with_retry(db_url, 30).await?;
             seams::trace_grid_seams(
                 &client,
                 seed_a.as_deref(),
@@ -261,6 +273,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             min_scratch_free_mb,
             metrics_addr,
         } => {
+            let db_url = require_database_url(cli.database_url.as_deref())?.to_owned();
             let scratch_dir = std::env::var_os("TMPDIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| work_dir.clone());
@@ -272,11 +285,11 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 }
             });
 
-            let client = db::connect_with_retry(&cli.database_url, 60).await?;
+            let client = db::connect_with_retry(&db_url, 60).await?;
             db::ensure_postgis(&client).await?;
 
             let osm_cfg = Osm2pgsqlConfig {
-                database_url: cli.database_url.clone(),
+                database_url: db_url.clone(),
                 flex_lua_path: cli.flex_lua_path.clone(),
                 flatnodes_path,
                 cache_mb,
@@ -369,7 +382,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         input_url: String::new(),
                         work_dir: work_dir.clone(),
                         sql_dir: cli.sql_dir.clone(),
-                        database_url: cli.database_url.clone(),
+                        database_url: db_url.clone(),
                         filter: false,
                         extract: ExtractOpts::default(),
                     })
@@ -393,8 +406,10 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 db::apply_sql_dir(&client, &cli.sql_dir).await?;
             }
 
-            if history_sync_interval_secs > 0 || history_lowzoom_refresh_interval_secs > 0 {
-                history_sync::ensure_sync_indexes(&client).await?;
+            if let Ok(pending) = history_sync::dirty_count(&client).await {
+                metrics
+                    .history_dirty_count
+                    .store(pending, Ordering::Relaxed);
             }
 
             metrics.ready.store(true, Ordering::Relaxed);
@@ -440,6 +455,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             ));
             history_lowzoom_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             history_lowzoom_tick.tick().await; // wait one interval before first lowzoom refresh
+            let mut history_indexes_ensured = false;
 
             let mut replication_caught_up = match db::replication_state(&client).await {
                 Ok(Some(state)) => state.lag_seconds < replication::HOUR_CATCHUP_THRESHOLD_SECS,
@@ -473,6 +489,16 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         }
                     }
                     _ = history_sync_tick.tick(), if history_sync_enabled && replication_caught_up => {
+                        if !history_indexes_ensured {
+                            match history_sync::ensure_sync_indexes(&client).await {
+                                Ok(()) => history_indexes_ensured = true,
+                                Err(err) => {
+                                    metrics.history_sync_errors_total.fetch_add(1, Ordering::Relaxed);
+                                    warn!(%err, "failed to ensure history sync indexes; will retry on next tick");
+                                    continue;
+                                }
+                            }
+                        }
                         match history_sync::drain_outbox(&client, history_sync::DEFAULT_SYNC_BATCH_SIZE).await {
                             Ok(summary) => {
                                 metrics.history_sync_runs_total.fetch_add(1, Ordering::Relaxed);
@@ -485,11 +511,25 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                                 }
                             }
                             Err(err) => {
+                                metrics.history_sync_errors_total.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(remaining) = history_sync::dirty_count(&client).await {
+                                    metrics.history_dirty_count.store(remaining, Ordering::Relaxed);
+                                }
                                 warn!(%err, "continuous history sync pass failed; will retry on next tick");
                             }
                         }
                     }
                     _ = history_lowzoom_tick.tick(), if history_lowzoom_enabled && replication_caught_up => {
+                        if !history_indexes_ensured {
+                            match history_sync::ensure_sync_indexes(&client).await {
+                                Ok(()) => history_indexes_ensured = true,
+                                Err(err) => {
+                                    metrics.history_sync_errors_total.fetch_add(1, Ordering::Relaxed);
+                                    warn!(%err, "failed to ensure history sync indexes before lowzoom refresh");
+                                    continue;
+                                }
+                            }
+                        }
                         let start = Instant::now();
                         match history_sync::refresh_history_lowzoom(&client, false).await {
                             Ok(true) => {
@@ -499,6 +539,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                             }
                             Ok(false) => {}
                             Err(err) => {
+                                metrics.history_sync_errors_total.fetch_add(1, Ordering::Relaxed);
                                 warn!(%err, "history lowzoom refresh failed; will retry on next tick");
                             }
                         }
@@ -600,4 +641,48 @@ pub async fn run(cli: CliArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_worker_and_history_subcommands() {
+        let worker_cli = Cli::try_parse_from([
+            "powermap-worker",
+            "--database-url",
+            "postgres://u:p@h/db",
+            "sync-history",
+            "--reconcile",
+        ])
+        .unwrap();
+        assert_eq!(
+            worker_cli.args.database_url.as_deref(),
+            Some("postgres://u:p@h/db")
+        );
+        assert!(matches!(
+            worker_cli.args.command,
+            Command::SyncHistory {
+                reconcile: true,
+                ..
+            }
+        ));
+
+        let extract_cli = Cli::try_parse_from([
+            "powermap-worker",
+            "history",
+            "extract",
+            "--input",
+            "/tmp/test.osh.pbf",
+        ])
+        .unwrap();
+        assert!(extract_cli.args.database_url.is_none());
+        assert!(matches!(
+            extract_cli.args.command,
+            Command::History(crate::history::CliArgs {
+                command: crate::history::Command::Extract { .. }
+            })
+        ));
+    }
 }

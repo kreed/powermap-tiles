@@ -88,31 +88,3 @@ worker:
       memory: 2Gi
     limits:
       memory: 16Gi
-
-history:
-  # Optional periodic CronJob that rebuilds `power_*_history` from OSM full history.
-  # Fresh clusters bootstrap history automatically from `worker.pbfUrl` (`.osh.pbf`)
-  # and keep `power_*_history` continuously synced from live replication updates via
-  # `power_history_dirty`, so periodic full rebuilds are normally unnecessary.
-  enabled: false
-  schedule: "0 3 1 * *"
-  successfulJobsHistoryLimit: 2
-  failedJobsHistoryLimit: 2
-  backoffLimit: 1
-  activeDeadlineSeconds: 21600
-  pbfUrl: "https://planet.openstreetmap.org/pbf/full-history/history-latest.osm.pbf"
-  scratch:
-    # Scratch volume for history-latest.osm.pbf (~155 GB) + filtered .osh.pbf + TSVs.
-    # Set storageClass to provision a per-Job generic ephemeral CSI volume (reclaimed when
-    # the Job exits, and never blocks Helm wait on WaitForFirstConsumer storage classes),
-    # or existingClaim to mount a pre-created PVC; otherwise falls back to emptyDir.
-    existingClaim: ""
-    storageClass: ""
-    size: 200Gi
-    sizeLimit: 200Gi
-  resources:
-    requests:
-      cpu: "2"
-      memory: 6Gi
-    limits:
-      memory: 16Gi
