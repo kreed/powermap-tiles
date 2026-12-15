@@ -134,12 +134,15 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         radius_km: 80.0,
         freq: LineFreq::Hz60,
     },
+    // Centered on the Trois-Rivières / Nicolet 735 kV core rather than
+    // Montreal so the anchor circle stays well north of both the US border
+    // (NY/VT) and Eastern/CRT 120 kV lines around Poste des Cèdres.
     GridSeed {
         grid_id: "Hydro-Quebec",
         name: "Hydro-Québec",
-        lat: 45.65,
-        lon: -73.45,
-        radius_km: 80.0,
+        lat: 46.35,
+        lon: -72.55,
+        radius_km: 60.0,
         freq: LineFreq::Hz60,
     },
     GridSeed {
