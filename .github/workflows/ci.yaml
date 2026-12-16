@@ -205,6 +205,10 @@ jobs:
               IF cnt < 1 THEN
                 RAISE EXCEPTION 'expected refreshed power_line_history_lowzoom to include 500kV open row';
               END IF;
+              IF (SELECT atttypid FROM pg_attribute WHERE attrelid = 'power_line_lowzoom'::regclass AND attname = 'id') <> 'uuid'::regtype
+                 OR (SELECT atttypid FROM pg_attribute WHERE attrelid = 'power_line_history_lowzoom'::regclass AND attname = 'id') <> 'uuid'::regtype THEN
+                RAISE EXCEPTION 'expected uuid content-hash id on both lowzoom materialized views';
+              END IF;
               SELECT count(*) INTO cnt FROM power_point_history WHERE osm_type = 'N' AND osm_id = 999 AND vt = 4102444800;
               IF cnt <> 1 THEN
                 RAISE EXCEPTION 'expected 1 open row for inserted node 999, got %', cnt;
