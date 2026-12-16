@@ -2051,8 +2051,8 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     // Non-bridging secondary attachment:
     // (a) <40 kV / untagged AC lines terminating at an unambiguous single-grid substation,
     // (b) plant polygons adjacent to labeled line/split-part endpoints (multi-grid allowed),
-    // (c) point substations/plants (multi-grid allowed) and generators (single-grid only)
-    //     adjacent to labeled line/split-part endpoints.
+    // (c) point substations/plants/generators adjacent to labeled line/split-part endpoints
+    //     (multi-grid allowed, e.g. switchable Tenaska gas turbines and multi-unit powerhouses).
     sqlx::raw_sql(
         "ANALYZE power_grid_membership_stage;
          ANALYZE power_grid_line_split_stage;
@@ -2179,8 +2179,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
                  SELECT 1 FROM power_grid_membership_stage ex
                  WHERE ex.osm_type = pt.osm_type AND ex.osm_id = pt.osm_id
              )
-             GROUP BY pt.osm_type, pt.osm_id, pt.kind
-             HAVING count(DISTINCT e.grid_id) = 1 OR pt.kind IN ('substation', 'plant')
+             GROUP BY pt.osm_type, pt.osm_id
          ) q
          ON CONFLICT (osm_type, osm_id) DO NOTHING",
     )
