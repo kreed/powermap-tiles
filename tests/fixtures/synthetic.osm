@@ -131,6 +131,32 @@
     <tag k="power" v="insulator"/>
   </node>
   <node id="964" version="1" lat="49.705" lon="6.275"/>
+  <!-- Detailed substation=converter with inline power=converter node (models Rapid City DC Tie) -->
+  <node id="970" version="1" lat="49.730" lon="6.200"/>
+  <node id="971" version="1" lat="49.730" lon="6.206"/>
+  <node id="972" version="1" lat="49.734" lon="6.206"/>
+  <node id="973" version="1" lat="49.734" lon="6.200"/>
+  <node id="974" version="1" lat="49.731" lon="6.201"/>
+  <node id="975" version="1" lat="49.732" lon="6.201"/>
+  <node id="976" version="1" lat="49.733" lon="6.201"/>
+  <node id="977" version="1" lat="49.733" lon="6.203">
+    <tag k="power" v="converter"/>
+    <tag k="converter" v="back-to-back"/>
+  </node>
+  <node id="978" version="1" lat="49.733" lon="6.205"/>
+  <node id="979" version="1" lat="49.732" lon="6.195"/>
+  <!-- Detailed substation=converter with power=converter building closed way (models Eel River) -->
+  <node id="980" version="1" lat="49.740" lon="6.200"/>
+  <node id="981" version="1" lat="49.740" lon="6.206"/>
+  <node id="982" version="1" lat="49.744" lon="6.206"/>
+  <node id="983" version="1" lat="49.744" lon="6.200"/>
+  <node id="984" version="1" lat="49.741" lon="6.202"/>
+  <node id="985" version="1" lat="49.741" lon="6.204"/>
+  <node id="986" version="1" lat="49.743" lon="6.204"/>
+  <node id="987" version="1" lat="49.743" lon="6.202"/>
+  <node id="988" version="1" lat="49.741" lon="6.201"/>
+  <node id="989" version="1" lat="49.741" lon="6.195"/>
+  <node id="990" version="1" lat="49.743" lon="6.205"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -380,6 +406,87 @@
   </way>
   <way id="2042" version="1">
     <nd ref="963"/><nd ref="964"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+
+  <!-- Detailed converter station with wired power=converter node 977: AC busbar 2044 stays intact while grids stay isolated -->
+  <way id="2043" version="1">
+    <nd ref="970"/><nd ref="971"/><nd ref="972"/><nd ref="973"/><nd ref="970"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="converter"/>
+    <tag k="voltage" v="230000;69000"/>
+    <tag k="name" v="Test Detailed Converter Yard"/>
+  </way>
+  <way id="2044" version="1">
+    <nd ref="974"/><nd ref="975"/><nd ref="976"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2045" version="1">
+    <nd ref="103"/><nd ref="974"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2046" version="1">
+    <nd ref="975"/><nd ref="979"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="69000"/>
+  </way>
+  <way id="2047" version="1">
+    <nd ref="976"/><nd ref="977"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2048" version="1">
+    <nd ref="977"/><nd ref="978"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2049" version="1">
+    <nd ref="978"/><nd ref="113"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+
+  <!-- Detailed converter station with wired power=converter building closed way 2051 -->
+  <way id="2050" version="1">
+    <nd ref="980"/><nd ref="981"/><nd ref="982"/><nd ref="983"/><nd ref="980"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="converter"/>
+    <tag k="voltage" v="230000;69000"/>
+    <tag k="name" v="Test Converter Building Yard"/>
+  </way>
+  <way id="2051" version="1">
+    <nd ref="984"/><nd ref="985"/><nd ref="986"/><nd ref="987"/><nd ref="984"/>
+    <tag k="power" v="converter"/>
+    <tag k="building" v="industrial"/>
+  </way>
+  <way id="2052" version="1">
+    <nd ref="988"/><nd ref="984"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2053" version="1">
+    <nd ref="103"/><nd ref="988"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2054" version="1">
+    <nd ref="988"/><nd ref="989"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="69000"/>
+  </way>
+  <way id="2055" version="1">
+    <nd ref="984"/><nd ref="990"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2056" version="1">
+    <nd ref="990"/><nd ref="113"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="230000"/>
   </way>

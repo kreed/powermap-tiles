@@ -1438,11 +1438,18 @@ pub(crate) async fn fetch_grid_graph(
             .context("checking planet_osm_ways")?;
 
     // 1. Materialize converter points, normally-open switches and jumper=no
-    //    dead-end breaks, line_management=cross towers, converter substation
-    //    yards, and HVDC-adjacent substations once in a single scan of
-    //    power_point using tiny point/endpoint-driven spatial probes.
+    //    dead-end breaks, line_management=cross towers, opaque converter
+    //    substation yards, and HVDC-adjacent substations once in a single scan
+    //    of power_point using tiny point/endpoint-driven spatial probes.
+    //
+    //    Detailed converter substations that already have an explicit
+    //    power=converter node or closed-way building wired to their internal
+    //    lines are excluded from tmp_conv_polys so their separate AC busbar
+    //    yards stay intact while the wired converter nodes/buildings act as
+    //    the electrical barriers.
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs,
+        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
+                              tmp_conv_polys, tmp_dc_subs,
                               power_grid_membership_stage, power_grid_stats_stage;
 
          CREATE TEMP TABLE tmp_barrier_pts AS
@@ -1477,25 +1484,85 @@ pub(crate) async fn fetch_grid_graph(
                 AND 'cross' = ANY(string_to_array(lower(replace(line_management, ' ', '')), ';'))
             );
          CREATE INDEX ON tmp_barrier_pts USING gist (geom);
-         ANALYZE tmp_barrier_pts;
+         ANALYZE tmp_barrier_pts;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("materializing barrier point temp table")?;
 
-         CREATE TEMP TABLE tmp_conv_polys AS
-         SELECT poly.osm_type, poly.osm_id, poly.geom
-         FROM power_polygon poly
-         WHERE poly.kind = 'substation'
-           AND COALESCE(poly.substation, '') = 'converter'
-         UNION
-         SELECT poly.osm_type, poly.osm_id, poly.geom
-         FROM tmp_barrier_pts c
-         JOIN power_polygon poly
-           ON poly.kind = 'substation'
-          AND ST_DWithin(poly.geom, c.geom, 30)
-         WHERE c.kind = 'converter';
-         CREATE INDEX ON tmp_conv_polys USING gist (geom);
-         CREATE INDEX ON tmp_conv_polys (osm_type, osm_id);
-         ANALYZE tmp_conv_polys;
+    if has_slim_ways {
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE tmp_conv_barrier_nodes AS
+             SELECT c.osm_id AS nid, c.geom
+             FROM tmp_barrier_pts c
+             WHERE c.kind = 'converter' AND c.osm_type = 'N'
+             UNION
+             SELECT unnest(w.nodes) AS nid, c.geom
+             FROM tmp_barrier_pts c
+             JOIN planet_osm_ways w ON w.id = c.osm_id
+             WHERE c.kind = 'converter' AND c.osm_type = 'W';
+             CREATE INDEX ON tmp_conv_barrier_nodes USING gist (geom);
+             ANALYZE tmp_conv_barrier_nodes;
 
-         CREATE TEMP TABLE tmp_dc_subs AS
+             CREATE TEMP TABLE tmp_conv_polys AS
+             WITH raw_conv_polys AS (
+                 SELECT poly.osm_type, poly.osm_id, poly.geom
+                 FROM power_polygon poly
+                 WHERE poly.kind = 'substation'
+                   AND COALESCE(poly.substation, '') = 'converter'
+                 UNION
+                 SELECT poly.osm_type, poly.osm_id, poly.geom
+                 FROM tmp_barrier_pts c
+                 JOIN power_polygon poly
+                   ON poly.kind = 'substation'
+                  AND ST_DWithin(poly.geom, c.geom, 30)
+                 WHERE c.kind = 'converter'
+             )
+             SELECT cp.osm_type, cp.osm_id, cp.geom
+             FROM raw_conv_polys cp
+             WHERE NOT EXISTS (
+                 SELECT 1
+                 FROM tmp_conv_barrier_nodes cn
+                 JOIN power_line l
+                   ON ST_Intersects(cp.geom, l.geom)
+                  AND NOT l.disused
+                  AND NOT l.construction
+                 JOIN planet_osm_ways w ON w.id = l.osm_id
+                 WHERE ST_Intersects(cp.geom, cn.geom)
+                   AND cn.nid = ANY(w.nodes)
+             );
+             CREATE INDEX ON tmp_conv_polys USING gist (geom);
+             CREATE INDEX ON tmp_conv_polys (osm_type, osm_id);
+             ANALYZE tmp_conv_polys;",
+        )
+        .execute(&mut **conn)
+        .await
+        .context("materializing opaque converter polygon temp tables")?;
+    } else {
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE tmp_conv_polys AS
+             SELECT poly.osm_type, poly.osm_id, poly.geom
+             FROM power_polygon poly
+             WHERE poly.kind = 'substation'
+               AND COALESCE(poly.substation, '') = 'converter'
+             UNION
+             SELECT poly.osm_type, poly.osm_id, poly.geom
+             FROM tmp_barrier_pts c
+             JOIN power_polygon poly
+               ON poly.kind = 'substation'
+              AND ST_DWithin(poly.geom, c.geom, 30)
+             WHERE c.kind = 'converter';
+             CREATE INDEX ON tmp_conv_polys USING gist (geom);
+             CREATE INDEX ON tmp_conv_polys (osm_type, osm_id);
+             ANALYZE tmp_conv_polys;",
+        )
+        .execute(&mut **conn)
+        .await
+        .context("materializing converter polygon temp table")?;
+    }
+
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE tmp_dc_subs AS
          WITH dc_endpoints AS MATERIALIZED (
              SELECT ST_StartPoint(geom) AS pt
              FROM power_line
@@ -1517,13 +1584,16 @@ pub(crate) async fn fetch_grid_graph(
     )
     .execute(&mut **conn)
     .await
-    .context("materializing converter and HVDC barrier temp tables")?;
+    .context("materializing HVDC substation temp table")?;
 
-    // Collect converter nodes, normally-open switch nodes, and ANY node (tagged
-    // power_point OR untagged way vertex) inside converter substation yards.
+    // Collect converter nodes & converter building perimeter nodes, normally-open
+    // switch / jumper=no nodes, and ANY node (tagged power_point OR untagged way
+    // vertex) inside opaque converter substation yards.
     let blocked_node_rows: Vec<i64> = if has_slim_ways {
         sqlx::query_scalar(
             "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier
+             UNION
+             SELECT nid FROM tmp_conv_barrier_nodes
              UNION
              SELECT pt.osm_id
              FROM tmp_conv_polys cp
@@ -1739,9 +1809,11 @@ pub(crate) async fn fetch_grid_graph(
              )
              AND NOT EXISTS (
                  SELECT 1 FROM tmp_barrier_pts bp
-                 WHERE bp.kind <> 'converter'
-                   AND bp.is_barrier
-                   AND ST_Intersects(s.geom, bp.geom)
+                 WHERE bp.is_barrier
+                   AND (
+                       ST_Intersects(s.geom, bp.geom)
+                       OR (bp.kind = 'converter' AND ST_DWithin(s.geom, bp.geom, 30))
+                   )
              ) AS bridge_lines,
              s.way_ids,
              s.way_is_start
@@ -2257,7 +2329,8 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     .context("swapping grid membership, splits, and stats")?;
 
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs,
+        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
+                              tmp_conv_polys, tmp_dc_subs,
                               tmp_labeled_line_endpoints,
                               power_grid_membership_stage,
                               power_grid_line_split_raw,
