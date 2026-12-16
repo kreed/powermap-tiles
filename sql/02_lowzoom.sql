@@ -48,9 +48,28 @@ subdivided AS (
         ) AS geom
     FROM merged
     WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
+),
+hashed AS (
+    SELECT
+        md5(
+            convert_to(
+                kind || '|' || max_voltage::text || '|' || is_dc::text || '|'
+                || construction::text || '|' || COALESCE(grid_id, '') || '|',
+                'UTF8'
+            ) || ST_AsBinary(geom)
+        )::uuid AS id,
+        kind,
+        max_voltage,
+        is_dc,
+        construction,
+        grid_id,
+        line_length,
+        geom
+    FROM subdivided
+    WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom)
 )
-SELECT
-    row_number() OVER () AS id,
+SELECT DISTINCT ON (id)
+    id,
     kind,
     max_voltage,
     is_dc,
@@ -58,8 +77,8 @@ SELECT
     grid_id,
     line_length,
     geom
-FROM subdivided
-WHERE geom IS NOT NULL AND NOT ST_IsEmpty(geom);
+FROM hashed
+ORDER BY id, line_length DESC;
 
 CREATE UNIQUE INDEX IF NOT EXISTS power_line_lowzoom_uidx
     ON power_line_lowzoom (id);
