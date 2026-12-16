@@ -641,6 +641,51 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         (2040_i64, grid_115.as_str(), "portal jumper=no west line"),
         (2041_i64, grid_400.as_str(), "live insulator entry line"),
         (2042_i64, grid_400.as_str(), "live insulator exit line"),
+        (
+            2044_i64,
+            grid_400.as_str(),
+            "detailed converter yard internal AC busbar",
+        ),
+        (
+            2046_i64,
+            grid_400.as_str(),
+            "radial 69kV line fed from detailed converter yard busbar",
+        ),
+        (
+            2047_i64,
+            grid_400.as_str(),
+            "detailed converter node grid_400 side",
+        ),
+        (
+            2048_i64,
+            grid_115.as_str(),
+            "detailed converter node grid_115 side",
+        ),
+        (
+            2049_i64,
+            grid_115.as_str(),
+            "detailed converter yard grid_115 feed",
+        ),
+        (
+            2052_i64,
+            grid_400.as_str(),
+            "converter building yard internal AC busbar",
+        ),
+        (
+            2054_i64,
+            grid_400.as_str(),
+            "radial 69kV line fed from converter building yard busbar",
+        ),
+        (
+            2055_i64,
+            grid_115.as_str(),
+            "converter building yard grid_115 busbar",
+        ),
+        (
+            2056_i64,
+            grid_115.as_str(),
+            "converter building yard grid_115 feed",
+        ),
     ] {
         let g: Option<String> = sqlx::query_scalar(
             "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = $1",
