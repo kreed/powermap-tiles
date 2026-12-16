@@ -357,8 +357,7 @@ local function is_switchable_transmission_system(raw)
     if not ts then
         return false
     end
-    local lower = ts:lower()
-    return lower == 'switchable' or lower:find(';', 1, true) ~= nil
+    return ts:lower() == 'switchable'
 end
 
 local function is_non_bridging_line(tags)
