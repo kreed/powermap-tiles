@@ -10,7 +10,20 @@ CREATE TABLE IF NOT EXISTS power_grid_membership (
     osm_type char(1) NOT NULL,
     osm_id   bigint NOT NULL,
     grid_id  text NOT NULL,
+    grid_ids text[],
     PRIMARY KEY (osm_type, osm_id)
+);
+
+-- Sliced sub-linestrings for unsplit ways spanning interior electrical barriers
+-- (e.g. normally_open switches, jumper=no dead-ends, converters) where the
+-- solver partitioned the way across distinct synchronous grids.
+CREATE TABLE IF NOT EXISTS power_grid_line_split (
+    osm_id   bigint NOT NULL,
+    part_idx bigint NOT NULL,
+    grid_id  text,
+    grid_ids text[],
+    geom     geometry(LineString, 3857) NOT NULL,
+    PRIMARY KEY (osm_id, part_idx)
 );
 
 CREATE TABLE IF NOT EXISTS power_grid_stats (
