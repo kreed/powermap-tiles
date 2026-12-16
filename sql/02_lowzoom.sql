@@ -11,28 +11,54 @@
 -- squawk-ignore-file require-concurrent-index-creation
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS power_line_lowzoom AS
-WITH merged AS (
+WITH line_parts AS (
     SELECT
         l.kind,
         COALESCE(l.max_voltage, 0) AS max_voltage,
         l.is_dc,
         l.construction,
-        g.grid_id,
-        (ST_Dump(ST_LineMerge(ST_Collect(l.geom)))).geom AS geom
+        CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_id ELSE g.grid_id END AS grid_id,
+        CASE
+            WHEN sp.osm_id IS NOT NULL THEN
+                CASE
+                    WHEN sp.grid_ids IS NOT NULL AND cardinality(sp.grid_ids) > 1
+                    THEN ';' || array_to_string(sp.grid_ids, ';') || ';'
+                END
+            ELSE
+                CASE
+                    WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
+                    THEN ';' || array_to_string(g.grid_ids, ';') || ';'
+                END
+        END AS grid_ids,
+        COALESCE(sp.geom, l.geom) AS geom
     FROM power_line l
+    LEFT JOIN power_grid_line_split sp
+        ON sp.osm_id = l.osm_id
     LEFT JOIN power_grid_membership g
-        ON g.osm_type = 'W' AND g.osm_id = l.osm_id
+        ON g.osm_type = 'W' AND g.osm_id = l.osm_id AND sp.osm_id IS NULL
     WHERE l.kind IN ('line', 'cable')
       AND (l.max_voltage >= 40000 OR l.is_dc)
       AND NOT l.disused
+),
+merged AS (
+    SELECT
+        kind,
+        max_voltage,
+        is_dc,
+        construction,
+        grid_id,
+        grid_ids,
+        (ST_Dump(ST_LineMerge(ST_Collect(geom)))).geom AS geom
+    FROM line_parts
     GROUP BY
-        l.kind,
-        COALESCE(l.max_voltage, 0),
-        l.is_dc,
-        l.construction,
-        g.grid_id,
-        floor(ST_X(ST_StartPoint(l.geom)) / 500000),
-        floor(ST_Y(ST_StartPoint(l.geom)) / 500000)
+        kind,
+        max_voltage,
+        is_dc,
+        construction,
+        grid_id,
+        grid_ids,
+        floor(ST_X(ST_StartPoint(geom)) / 500000),
+        floor(ST_Y(ST_StartPoint(geom)) / 500000)
 ),
 subdivided AS (
     SELECT
@@ -41,6 +67,7 @@ subdivided AS (
         is_dc,
         construction,
         grid_id,
+        grid_ids,
         ST_Length(geom) AS line_length,
         ST_Subdivide(
             ST_SimplifyPreserveTopology(geom, 250),
@@ -54,7 +81,8 @@ hashed AS (
         md5(
             convert_to(
                 kind || '|' || max_voltage::text || '|' || is_dc::text || '|'
-                || construction::text || '|' || COALESCE(grid_id, '') || '|',
+                || construction::text || '|' || COALESCE(grid_id, '') || '|'
+                || COALESCE(grid_ids, '') || '|',
                 'UTF8'
             ) || ST_AsBinary(geom)
         )::uuid AS id,
@@ -63,6 +91,7 @@ hashed AS (
         is_dc,
         construction,
         grid_id,
+        grid_ids,
         line_length,
         geom
     FROM subdivided
@@ -75,6 +104,7 @@ SELECT DISTINCT ON (id)
     is_dc,
     construction,
     grid_id,
+    grid_ids,
     line_length,
     geom
 FROM hashed

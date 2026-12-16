@@ -452,6 +452,10 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "transmission_system=switchable busbar 2014 should be marked normally_open"
     );
 
+    let mut expected_dual = vec![grid_400.clone(), grid_115.clone()];
+    expected_dual.sort();
+    let expected_dual_mvt = format!(";{};{};", expected_dual[0], expected_dual[1]);
+
     let grid_split_way: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2015",
     )
@@ -460,18 +464,34 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     .unwrap();
     assert!(
         grid_split_way.is_none(),
-        "way 2015 split across interior normally_open switch 505 between two grids must have no single grid_id"
+        "way 2015 split across interior normally_open switch 505 must live in power_grid_line_split, not power_grid_membership"
+    );
+    let split_parts: Vec<(i64, Option<String>, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT part_idx, grid_id, grid_ids FROM power_grid_line_split \
+         WHERE osm_id = 2015 ORDER BY part_idx",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        split_parts,
+        vec![
+            (0, Some(grid_400.clone()), None),
+            (1, Some(grid_115.clone()), None),
+        ],
+        "way 2015 should emit two split parts matching grid_400 and grid_115"
     );
 
-    let grid_unlabeled_sub: Option<String> = sqlx::query_scalar(
-        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2016",
+    let sub_2016: Option<(String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT grid_id, grid_ids FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2016",
     )
     .fetch_optional(&pool)
     .await
     .unwrap();
-    assert!(
-        grid_unlabeled_sub.is_none(),
-        "substation 2016 with internal plain power=line 2017 must not bridge way 2018 (grid_400) and way 2019 (grid_115)"
+    assert_eq!(
+        sub_2016,
+        Some((expected_dual[0].clone(), Some(expected_dual.clone()))),
+        "detailed dual-grid substation 2016 must keep way 2018 & 2019 isolated while reporting both grids"
     );
 
     let grid_69_hop2: Option<String> = sqlx::query_scalar(
@@ -539,17 +559,18 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "normally_open=yes circuit relation 1004 must keep tie way 2029 neutral and non-bridging"
     );
 
-    // Multi-circuit shared pylon (way 2030 in circuits 1005 & 1006) stays neutral while
-    // keeping each circuit continuous across its own synchronous grid.
-    let grid_shared_pylon: Option<String> = sqlx::query_scalar(
-        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2030",
+    // Multi-circuit shared pylon (way 2030 in circuits 1005 & 1006) emits both
+    // synchronous grids via grid_ids while keeping each circuit isolated & continuous.
+    let shared_pylon: Option<(String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT grid_id, grid_ids FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2030",
     )
     .fetch_optional(&pool)
     .await
     .unwrap();
-    assert!(
-        grid_shared_pylon.is_none(),
-        "dual-grid multi-circuit shared pylon way 2030 must not receive a single grid_id"
+    assert_eq!(
+        shared_pylon,
+        Some((expected_dual[0].clone(), Some(expected_dual.clone()))),
+        "dual-grid multi-circuit shared pylon way 2030 should report both grids via grid_ids"
     );
     for (wid, expected, label) in [
         (2031_i64, grid_400.as_str(), "circuit 1005 entry leg"),
@@ -649,12 +670,21 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         .expect("count power_grid_stats");
     assert!(stats_count >= 1, "expected >= 1 row in power_grid_stats");
 
-    // Verify grid_id flows through lowzoom (z0) and raw (z8) MVT tiles
+    // Verify grid_id, multi-grid grid_ids, and split line features flow through
+    // lowzoom (z0/z7), raw line (z8), and polygon/outline (z11) MVT tiles.
     let mvt_z0 = fetch_tile(&pool, 0, 0, 0).await;
     let lines_z0 = layer_features(&mvt_z0, "power-line");
     assert!(
         has_str(&lines_z0, "grid_id", &grid_400),
         "z0 lowzoom MVT missing grid_id {grid_400}"
+    );
+
+    let (x7, y7) = tile_coords(49.660, 6.195, 7);
+    let mvt_z7 = fetch_tile(&pool, 7, x7, y7).await;
+    let lines_z7 = layer_features(&mvt_z7, "power-line");
+    assert!(
+        has_str(&lines_z7, "grid_ids", &expected_dual_mvt),
+        "z7 lowzoom MVT missing multi-grid grid_ids {expected_dual_mvt} for shared pylon way 2030"
     );
 
     let (x8, y8) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 8);
@@ -663,5 +693,68 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     assert!(
         has_str(&lines_z8, "grid_id", &grid_400),
         "z8 raw MVT missing grid_id {grid_400}"
+    );
+    let way_2001_z8 = lines_z8
+        .iter()
+        .find(|props| {
+            matches!(
+                props.get("osm_id"),
+                Some(Value::Int(2001) | Value::SInt(2001) | Value::UInt(2001))
+            )
+        })
+        .expect("z8 raw MVT missing way 2001");
+    assert!(
+        !way_2001_z8.contains_key("grid_ids"),
+        "single-grid way 2001 should omit grid_ids property in MVT"
+    );
+    let way_2030_z8 = lines_z8
+        .iter()
+        .find(|props| {
+            matches!(
+                props.get("osm_id"),
+                Some(Value::Int(2030) | Value::SInt(2030) | Value::UInt(2030))
+            )
+        })
+        .expect("z8 raw MVT missing multi-circuit shared pylon way 2030");
+    assert_eq!(
+        way_2030_z8.get("grid_ids"),
+        Some(&Value::String(expected_dual_mvt.clone())),
+        "z8 raw MVT way 2030 missing expected pre-delimited grid_ids"
+    );
+
+    let (x8_split, y8_split) = tile_coords(49.505, 6.015, 8);
+    let mvt_z8_split = fetch_tile(&pool, 8, x8_split, y8_split).await;
+    let lines_z8_split = layer_features(&mvt_z8_split, "power-line");
+    let mut split_grids_z8: Vec<&str> = lines_z8_split
+        .iter()
+        .filter(|props| {
+            matches!(
+                props.get("osm_id"),
+                Some(Value::Int(2015) | Value::SInt(2015) | Value::UInt(2015))
+            )
+        })
+        .filter_map(|props| match props.get("grid_id") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    split_grids_z8.sort();
+    assert_eq!(
+        split_grids_z8,
+        vec![expected_dual[0].as_str(), expected_dual[1].as_str()],
+        "z8 raw MVT should emit 2 split features for way 2015 matching both grids"
+    );
+
+    let (x11_sub, y11_sub) = tile_coords(49.712, 6.312, 11);
+    let mvt_z11_sub = fetch_tile(&pool, 11, x11_sub, y11_sub).await;
+    let polys_z11_sub = layer_features(&mvt_z11_sub, "power-polygon");
+    assert!(
+        has_str(&polys_z11_sub, "grid_ids", &expected_dual_mvt),
+        "z11 power-polygon missing grid_ids {expected_dual_mvt} for dual-grid substation 2016"
+    );
+    let outlines_z11_sub = layer_features(&mvt_z11_sub, "power-polygon-outline");
+    assert!(
+        has_str(&outlines_z11_sub, "grid_ids", &expected_dual_mvt),
+        "z11 power-polygon-outline missing grid_ids {expected_dual_mvt} for dual-grid substation 2016"
     );
 }

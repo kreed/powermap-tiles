@@ -34,7 +34,7 @@ BEGIN
 
         WITH filtered AS (
             -- z0-z4: matches power_line_lowzoom_z0_idx
-            SELECT kind, max_voltage, is_dc, construction, grid_id, geom
+            SELECT kind, max_voltage, is_dc, construction, grid_id, grid_ids, geom
             FROM power_line_lowzoom
             WHERE z <= 4
               AND geom && bounds
@@ -42,7 +42,7 @@ BEGIN
               AND line_length >= 4.0 * mvt_unit
             UNION ALL
             -- z5-z7: matches power_line_lowzoom_z5_idx
-            SELECT kind, max_voltage, is_dc, construction, grid_id, geom
+            SELECT kind, max_voltage, is_dc, construction, grid_id, grid_ids, geom
             FROM power_line_lowzoom
             WHERE z >= 5
               AND geom && bounds
@@ -52,7 +52,7 @@ BEGIN
         SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt
         FROM (
             SELECT
-                kind, max_voltage, is_dc, construction, grid_id,
+                kind, max_voltage, is_dc, construction, grid_id, grid_ids,
                 ST_AsMVTGeom(ST_Simplify(geom, simplify_tol), bounds, 4096, buf, true) AS geom
             FROM filtered
             ORDER BY max_voltage NULLS FIRST
@@ -90,17 +90,34 @@ BEGIN
             l.voltage_pretty, l.frequency, l.is_dc, l.cables, l.circuits,
             l.name, l.ref, l.refs::text AS refs,
             l.operator, l.operator_wikidata, l.start_date, l.wikidata, l.wikipedia, l.website,
-            g.grid_id,
+            CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_id ELSE g.grid_id END AS grid_id,
+            CASE
+                WHEN sp.osm_id IS NOT NULL THEN
+                    CASE
+                        WHEN sp.grid_ids IS NOT NULL AND cardinality(sp.grid_ids) > 1
+                        THEN ';' || array_to_string(sp.grid_ids, ';') || ';'
+                    END
+                ELSE
+                    CASE
+                        WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
+                        THEN ';' || array_to_string(g.grid_ids, ';') || ';'
+                    END
+            END AS grid_ids,
             ST_AsMVTGeom(
-                CASE WHEN simplify_tol > 0 THEN ST_Simplify(l.geom, simplify_tol) ELSE l.geom END,
+                CASE
+                    WHEN simplify_tol > 0 THEN ST_Simplify(COALESCE(sp.geom, l.geom), simplify_tol)
+                    ELSE COALESCE(sp.geom, l.geom)
+                END,
                 bounds,
                 4096,
                 buf,
                 true
             ) AS geom
         FROM filtered l
+        LEFT JOIN power_grid_line_split sp
+            ON sp.osm_id = l.osm_id
         LEFT JOIN power_grid_membership g
-            ON g.osm_type = 'W' AND g.osm_id = l.osm_id
+            ON g.osm_type = 'W' AND g.osm_id = l.osm_id AND sp.osm_id IS NULL
         ORDER BY l.max_voltage NULLS FIRST
     ) q
     WHERE q.geom IS NOT NULL;
@@ -189,6 +206,10 @@ BEGIN
             p.name, p.ref, p.refs::text AS refs,
             p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
             g.grid_id,
+            CASE
+                WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
+                THEN ';' || array_to_string(g.grid_ids, ';') || ';'
+            END AS grid_ids,
             ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
         FROM filtered p
         LEFT JOIN power_grid_membership g
@@ -225,7 +246,14 @@ BEGIN
     END IF;
 
     WITH polys AS (
-        SELECT poly, p, g.grid_id
+        SELECT
+            poly,
+            p,
+            g.grid_id,
+            CASE
+                WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
+                THEN ';' || array_to_string(g.grid_ids, ';') || ';'
+            END AS grid_ids
         FROM power_polygon poly
         LEFT JOIN power_point p
             ON p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id
@@ -248,6 +276,7 @@ BEGIN
                     (p).name, (p).ref, (p).refs::text AS refs,
                     (p).operator, (p).operator_wikidata, (p).start_date, (p).wikidata, (p).wikipedia, (p).website,
                     grid_id,
+                    grid_ids,
                     ST_AsMVTGeom(
                         (poly).geom,
                         bounds,
@@ -269,6 +298,7 @@ BEGIN
                     (poly).disused AS outline_disused,
                     (poly).construction AS outline_construction,
                     grid_id,
+                    grid_ids,
                     ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
                 FROM polys
                 WHERE (poly).kind IN ('substation', 'plant')

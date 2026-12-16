@@ -479,9 +479,35 @@ pub struct GridStatRow {
     pub max_voltage: Option<i32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridMembership {
+    pub osm_type: char,
+    pub osm_id: i64,
+    pub grid_id: String,
+    /// Sorted list of all synchronous grids when a feature spans >= 2 grids
+    /// (multi-circuit shared-pylon ways, dual-grid substations/plants); `None`
+    /// for single-grid features.
+    pub grid_ids: Option<Vec<String>>,
+}
+
+/// One contiguous vertex slice `[v_start..=v_end]` (1-based inclusive, matching
+/// PostGIS `ST_PointN`) of an unsplit OSM way partitioned across one or more
+/// interior electrical barriers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineSplitPart {
+    pub osm_id: i64,
+    pub part_idx: i64,
+    pub v_start: i32,
+    pub v_end: i32,
+    pub expected_npoints: i32,
+    pub grid_id: Option<String>,
+    pub grid_ids: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SolveOutput {
-    pub memberships: Vec<(char, i64, String)>,
+    pub memberships: Vec<GridMembership>,
+    pub line_splits: Vec<LineSplitPart>,
     pub stats: Vec<GridStatRow>,
     pub seed_collisions: usize,
     pub freq_blocked_nodes: usize,
@@ -523,6 +549,8 @@ pub(crate) struct GridTopology<'a> {
     pub seg_freq: Vec<LineFreq>,
     pub seg_max_voltage: Vec<Option<i32>>,
     pub line_seg_range: Vec<(usize, usize)>,
+    pub line_runs: Vec<(usize, usize)>,
+    pub line_run_range: Vec<(usize, usize)>,
     pub way_to_idx: HashMap<i64, usize>,
     pub node_bridges: Vec<(i64, Vec<usize>)>,
     pub sub_bridges: Vec<(char, i64, bool, Vec<usize>)>,
@@ -596,6 +624,8 @@ pub(crate) fn build_topology<'a>(
     let mut seg_is_start: Vec<bool> = Vec::with_capacity(n);
     let mut seg_is_end: Vec<bool> = Vec::with_capacity(n);
     let mut line_seg_range: Vec<(usize, usize)> = vec![(0, 0); n];
+    let mut line_runs: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut line_run_range: Vec<(usize, usize)> = vec![(0, 0); n];
     let mut node_to_segs: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut multi_interior_nodes: HashSet<i64> = HashSet::new();
     let mut multi_circuit_ways = 0usize;
@@ -649,6 +679,12 @@ pub(crate) fn build_topology<'a>(
             line_seg_range[idx] = (seg_start, seg_start);
             continue;
         }
+
+        let run_range_start = line_runs.len();
+        for &(start, end, _, _) in &runs {
+            line_runs.push((start, end));
+        }
+        line_run_range[idx] = (run_range_start, line_runs.len());
 
         let conductors: Vec<(Option<i64>, LineFreq, Option<i32>)> = if active_circuits.is_empty() {
             vec![(None, l.freq, l.max_voltage)]
@@ -917,6 +953,8 @@ pub(crate) fn build_topology<'a>(
         seg_freq,
         seg_max_voltage,
         line_seg_range,
+        line_runs,
+        line_run_range,
         way_to_idx,
         node_bridges,
         sub_bridges,
@@ -928,6 +966,107 @@ pub(crate) fn build_topology<'a>(
         open_circuit_ways,
         circuit_partitioned_nodes,
     }
+}
+
+fn resolve_grid_set(
+    seg_indices: impl IntoIterator<Item = usize>,
+    dsu: &mut Dsu,
+    root_label: &HashMap<usize, (String, Option<String>)>,
+) -> Vec<String> {
+    let mut grids: Vec<String> = Vec::new();
+    for s in seg_indices {
+        let root = dsu.find(s);
+        if let Some((gid, _)) = root_label.get(&root)
+            && !grids.contains(gid)
+        {
+            grids.push(gid.clone());
+        }
+    }
+    grids.sort();
+    grids
+}
+
+fn split_grid_fields(grids: Vec<String>) -> (Option<String>, Option<Vec<String>>) {
+    match grids.len() {
+        0 => (None, None),
+        1 => (grids.into_iter().next(), None),
+        _ => {
+            let primary = grids[0].clone();
+            (Some(primary), Some(grids))
+        }
+    }
+}
+
+/// Partition an unsplit OSM way's vertex range `0..node_count` into gap-free,
+/// contiguous 1-based inclusive `[v_start..=v_end]` slices matching its
+/// unblocked node runs and their resolved synchronous grids.
+///
+/// Each run `[s, e)` extends inclusively by at most one vertex on each side to
+/// meet adjacent blocked boundary nodes; multi-node blocked gaps and leading /
+/// trailing multi-blocked prefixes are emitted as unlabeled (`grid_id = None`)
+/// parts so no way geometry is ever dropped. Adjacent slices with identical
+/// grid sets are coalesced.
+fn partition_split_way(
+    osm_id: i64,
+    node_count: usize,
+    runs: &[(usize, usize)],
+    run_grids: &[Vec<String>],
+) -> Vec<LineSplitPart> {
+    debug_assert_eq!(runs.len(), run_grids.len());
+    if node_count < 2 || runs.is_empty() {
+        return Vec::new();
+    }
+    let Ok(expected_npoints) = i32::try_from(node_count) else {
+        return Vec::new();
+    };
+
+    let last_idx = node_count - 1;
+    let mut raw: Vec<(usize, usize, Vec<String>)> = Vec::with_capacity(runs.len() + 2);
+    let mut cursor = 0usize;
+
+    for (&(s, e), grids) in runs.iter().zip(run_grids.iter()) {
+        let left = s.saturating_sub(1);
+        let right = e.min(last_idx);
+        if left > cursor {
+            raw.push((cursor, left, Vec::new()));
+        }
+        if left < right {
+            raw.push((left, right, grids.clone()));
+            cursor = right;
+        }
+    }
+    if cursor < last_idx {
+        raw.push((cursor, last_idx, Vec::new()));
+    }
+
+    let mut merged: Vec<(usize, usize, Vec<String>)> = Vec::with_capacity(raw.len());
+    for (a, b, grids) in raw {
+        if let Some(prev) = merged.last_mut()
+            && prev.1 == a
+            && prev.2 == grids
+        {
+            prev.1 = b;
+            continue;
+        }
+        merged.push((a, b, grids));
+    }
+
+    merged
+        .into_iter()
+        .enumerate()
+        .map(|(part_idx, (a, b, grids))| {
+            let (grid_id, grid_ids) = split_grid_fields(grids);
+            LineSplitPart {
+                osm_id,
+                part_idx: part_idx as i64,
+                v_start: (a + 1) as i32,
+                v_end: (b + 1) as i32,
+                expected_npoints,
+                grid_id,
+                grid_ids,
+            }
+        })
+        .collect()
 }
 
 /// Core pure-Rust synchronous grid solver (easily unit-testable without Postgres).
@@ -946,6 +1085,8 @@ pub fn solve_grids(
         seg_freq: _,
         seg_max_voltage: _,
         line_seg_range,
+        line_runs,
+        line_run_range,
         way_to_idx,
         node_bridges,
         sub_bridges,
@@ -1079,41 +1220,90 @@ pub fn solve_grids(
             .then_with(|| a.grid_id.cmp(&b.grid_id))
     });
 
-    // Emit bulk way memberships + unambiguous safe substation memberships.
-    // A way split across an interior blocked node or multi-circuit shared pylon
-    // only receives a grid_id if all of its active segments belong to the same
-    // synchronous grid.
-    let mut memberships: Vec<(char, i64, String)> = Vec::with_capacity(n + sub_bridges.len());
+    // Emit bulk way memberships, split-way slices, and substation memberships:
+    //  - Single-run ways (including multi-circuit shared-pylon corridors) emit a
+    //    single membership row with `grid_ids` populated when spanning >= 2 grids.
+    //  - Multi-run ways divided by an interior barrier emit gap-free vertex slices
+    //    in `line_splits` whenever their runs resolve to differing grid sets (or a
+    //    single whole-way membership when all runs share the same grid set, e.g.
+    //    a closed ring bus with one open switch).
+    //  - Substations emit a single membership row covering all distinct grids of
+    //    their incident bulk lines (`grid_ids` populated for dual-grid yards).
+    let mut memberships: Vec<GridMembership> = Vec::with_capacity(n + sub_bridges.len());
+    let mut line_splits: Vec<LineSplitPart> = Vec::new();
     for (idx, l) in lines.iter().enumerate() {
         let (seg_start, seg_end) = line_seg_range[idx];
         if seg_start == seg_end {
             continue;
         }
-        let first = dsu.find(seg_start);
-        if (seg_start + 1..seg_end).any(|s| dsu.find(s) != first) {
+        let (run_start, run_end) = line_run_range[idx];
+        let num_runs = run_end - run_start;
+        if num_runs <= 1 {
+            let grids = resolve_grid_set(seg_start..seg_end, &mut dsu, &root_label);
+            if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
+                memberships.push(GridMembership {
+                    osm_type: 'W',
+                    osm_id: l.osm_id,
+                    grid_id,
+                    grid_ids,
+                });
+            }
             continue;
         }
-        if let Some((grid_id, _)) = root_label.get(&first) {
-            memberships.push(('W', l.osm_id, grid_id.clone()));
+
+        let num_conductors = (seg_end - seg_start) / num_runs;
+        let run_grids: Vec<Vec<String>> = (0..num_runs)
+            .map(|r| {
+                resolve_grid_set(
+                    (0..num_conductors).map(|c| seg_start + c * num_runs + r),
+                    &mut dsu,
+                    &root_label,
+                )
+            })
+            .collect();
+
+        if run_grids.iter().all(|g| g == &run_grids[0]) {
+            if let (Some(grid_id), grid_ids) = split_grid_fields(run_grids[0].clone()) {
+                memberships.push(GridMembership {
+                    osm_type: 'W',
+                    osm_id: l.osm_id,
+                    grid_id,
+                    grid_ids,
+                });
+            }
+            continue;
         }
+
+        line_splits.extend(partition_split_way(
+            l.osm_id,
+            l.nodes.len(),
+            &line_runs[run_start..run_end],
+            &run_grids,
+        ));
     }
 
     let mut seen_subs: HashSet<(char, i64)> = HashSet::with_capacity(sub_bridges.len());
     for (stype, sid, _, incident) in &sub_bridges {
-        if incident.is_empty() || !seen_subs.insert((*stype, *sid)) {
+        if incident.is_empty()
+            || !seen_subs.insert((*stype, *sid))
+            || (*stype == 'W' && way_to_idx.contains_key(sid))
+        {
             continue;
         }
-        let first_root = dsu.find(incident[0]);
-        if incident.iter().all(|&i| dsu.find(i) == first_root)
-            && let Some((grid_id, _)) = root_label.get(&first_root)
-            && (*stype != 'W' || !way_to_idx.contains_key(sid))
-        {
-            memberships.push((*stype, *sid, grid_id.clone()));
+        let grids = resolve_grid_set(incident.iter().copied(), &mut dsu, &root_label);
+        if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
+            memberships.push(GridMembership {
+                osm_type: *stype,
+                osm_id: *sid,
+                grid_id,
+                grid_ids,
+            });
         }
     }
 
     SolveOutput {
         memberships,
+        line_splits,
         stats,
         seed_collisions,
         freq_blocked_nodes,
@@ -1208,6 +1398,26 @@ fn copy_escape(s: &str) -> String {
         }
     }
     out
+}
+
+fn copy_escape_text_array(items: &[String]) -> String {
+    let mut array_lit = String::from("{");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            array_lit.push(',');
+        }
+        array_lit.push('"');
+        for c in item.chars() {
+            match c {
+                '\\' => array_lit.push_str("\\\\"),
+                '"' => array_lit.push_str("\\\""),
+                _ => array_lit.push(c),
+            }
+        }
+        array_lit.push('"');
+    }
+    array_lit.push('}');
+    copy_escape(&array_lit)
 }
 
 pub(crate) struct GridGraph {
@@ -1683,15 +1893,33 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     );
     let solve_ms = solve_start.elapsed().as_millis();
 
-    // 4. Stage memberships & stats, attach secondary features (<40 kV / untagged
-    //    lines, plants, point substations/generators) in SQL without letting them bridge
-    //    distinct transmission grids, then diff-upsert.
+    // 4. Stage memberships, split-way slices & stats, attach secondary features
+    //    (<40 kV / untagged lines, plants, point substations/generators) in SQL
+    //    without letting them bridge distinct transmission grids, then diff-upsert.
     sqlx::raw_sql(
         "CREATE TEMP TABLE power_grid_membership_stage (
              osm_type char(1) NOT NULL,
              osm_id   bigint NOT NULL,
              grid_id  text NOT NULL,
+             grid_ids text[],
              PRIMARY KEY (osm_type, osm_id)
+         );
+         CREATE TEMP TABLE power_grid_line_split_raw (
+             osm_id           bigint NOT NULL,
+             part_idx         bigint NOT NULL,
+             v_start          integer NOT NULL,
+             v_end            integer NOT NULL,
+             expected_npoints integer NOT NULL,
+             grid_id          text,
+             grid_ids         text[]
+         );
+         CREATE TEMP TABLE power_grid_line_split_stage (
+             osm_id   bigint NOT NULL,
+             part_idx bigint NOT NULL,
+             grid_id  text,
+             grid_ids text[],
+             geom     geometry(LineString, 3857) NOT NULL,
+             PRIMARY KEY (osm_id, part_idx)
          );
          CREATE TEMP TABLE power_grid_stats_stage (
              grid_id     text PRIMARY KEY,
@@ -1705,25 +1933,90 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     .await
     .context("creating temp grid staging tables")?;
 
-    let mut mem_tsv = String::with_capacity(solved.memberships.len() * 24);
-    for (osm_type, osm_id, grid_id) in &solved.memberships {
-        mem_tsv.push(*osm_type);
+    let mut mem_tsv = String::with_capacity(solved.memberships.len() * 28);
+    for m in &solved.memberships {
+        mem_tsv.push(m.osm_type);
         mem_tsv.push('\t');
-        mem_tsv.push_str(&osm_id.to_string());
+        mem_tsv.push_str(&m.osm_id.to_string());
         mem_tsv.push('\t');
-        mem_tsv.push_str(&copy_escape(grid_id));
+        mem_tsv.push_str(&copy_escape(&m.grid_id));
+        mem_tsv.push('\t');
+        match &m.grid_ids {
+            Some(ids) => mem_tsv.push_str(&copy_escape_text_array(ids)),
+            None => mem_tsv.push_str("\\N"),
+        }
         mem_tsv.push('\n');
     }
 
     let mut copy_mem = conn
         .copy_in_raw(
-            "COPY power_grid_membership_stage (osm_type, osm_id, grid_id) FROM STDIN WITH (FORMAT text)",
+            "COPY power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids) FROM STDIN WITH (FORMAT text)",
         )
         .await
         .context("starting COPY into power_grid_membership_stage")?;
     copy_mem.send(mem_tsv.as_bytes()).await?;
     copy_mem.finish().await?;
     drop(mem_tsv);
+
+    if !solved.line_splits.is_empty() {
+        let mut split_tsv = String::with_capacity(solved.line_splits.len() * 48);
+        for sp in &solved.line_splits {
+            split_tsv.push_str(&sp.osm_id.to_string());
+            split_tsv.push('\t');
+            split_tsv.push_str(&sp.part_idx.to_string());
+            split_tsv.push('\t');
+            split_tsv.push_str(&sp.v_start.to_string());
+            split_tsv.push('\t');
+            split_tsv.push_str(&sp.v_end.to_string());
+            split_tsv.push('\t');
+            split_tsv.push_str(&sp.expected_npoints.to_string());
+            split_tsv.push('\t');
+            match &sp.grid_id {
+                Some(gid) => split_tsv.push_str(&copy_escape(gid)),
+                None => split_tsv.push_str("\\N"),
+            }
+            split_tsv.push('\t');
+            match &sp.grid_ids {
+                Some(ids) => split_tsv.push_str(&copy_escape_text_array(ids)),
+                None => split_tsv.push_str("\\N"),
+            }
+            split_tsv.push('\n');
+        }
+
+        let mut copy_splits = conn
+            .copy_in_raw(
+                "COPY power_grid_line_split_raw (osm_id, part_idx, v_start, v_end, expected_npoints, grid_id, grid_ids) FROM STDIN WITH (FORMAT text)",
+            )
+            .await
+            .context("starting COPY into power_grid_line_split_raw")?;
+        copy_splits.send(split_tsv.as_bytes()).await?;
+        copy_splits.finish().await?;
+        drop(split_tsv);
+
+        sqlx::raw_sql(
+            "INSERT INTO power_grid_line_split_stage (osm_id, part_idx, grid_id, grid_ids, geom)
+             SELECT
+                 r.osm_id,
+                 r.part_idx,
+                 r.grid_id,
+                 r.grid_ids,
+                 ST_MakeLine(
+                     ARRAY(
+                         SELECT ST_PointN(l.geom, gs)
+                         FROM generate_series(r.v_start, r.v_end) AS gs
+                     )
+                 ) AS geom
+             FROM power_grid_line_split_raw r
+             JOIN power_line l ON l.osm_id = r.osm_id
+             WHERE ST_NPoints(l.geom) = r.expected_npoints
+               AND r.v_start >= 1
+               AND r.v_end > r.v_start
+               AND r.v_end <= ST_NPoints(l.geom);",
+        )
+        .execute(&mut *conn)
+        .await
+        .context("materializing split line geometries")?;
+    }
 
     let mut stats_tsv = String::with_capacity(solved.stats.len() * 64);
     for s in &solved.stats {
@@ -1756,13 +2049,18 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     drop(stats_tsv);
 
     // Non-bridging secondary attachment:
-    // (a) <40 kV / untagged AC lines terminating at an unambiguous labeled substation,
-    // (b) plant polygons adjacent to an unambiguous labeled line endpoint,
-    // (c) point substations/plants/generators adjacent to an unambiguous labeled line endpoint.
-    sqlx::raw_sql("ANALYZE power_grid_membership_stage; ANALYZE power_grid_stats_stage;")
-        .execute(&mut *conn)
-        .await
-        .context("analyzing grid staging tables")?;
+    // (a) <40 kV / untagged AC lines terminating at an unambiguous single-grid substation,
+    // (b) plant polygons adjacent to labeled line/split-part endpoints (multi-grid allowed),
+    // (c) point substations/plants (multi-grid allowed) and generators (single-grid only)
+    //     adjacent to labeled line/split-part endpoints.
+    sqlx::raw_sql(
+        "ANALYZE power_grid_membership_stage;
+         ANALYZE power_grid_line_split_stage;
+         ANALYZE power_grid_stats_stage;",
+    )
+    .execute(&mut *conn)
+    .await
+    .context("analyzing grid staging tables")?;
 
     sqlx::query(
         "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
@@ -1786,10 +2084,15 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
               ST_DWithin(s.geom, ST_StartPoint(l.geom), 15)
               OR ST_DWithin(s.geom, ST_EndPoint(l.geom), 15)
           )
-         WHERE NOT EXISTS (
-             SELECT 1 FROM power_grid_membership_stage ex
-             WHERE ex.osm_type = 'W' AND ex.osm_id = l.osm_id
-         )
+         WHERE m.grid_ids IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM power_grid_membership_stage ex
+               WHERE ex.osm_type = 'W' AND ex.osm_id = l.osm_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM power_grid_line_split_stage sp
+               WHERE sp.osm_id = l.osm_id
+           )
          GROUP BY l.osm_id
          HAVING count(DISTINCT m.grid_id) = 1
          ON CONFLICT (osm_type, osm_id) DO NOTHING",
@@ -1802,19 +2105,25 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_labeled_line_endpoints;
          CREATE TEMP TABLE tmp_labeled_line_endpoints AS
-         SELECT m.grid_id, ST_StartPoint(l.geom) AS pt
-         FROM power_grid_membership_stage m
-         JOIN power_line l
-           ON m.osm_type = 'W' AND l.osm_id = m.osm_id
-         WHERE l.kind IN ('line', 'cable')
-           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+         WITH labeled_geoms AS (
+             SELECT
+                 unnest(COALESCE(m.grid_ids, ARRAY[m.grid_id])) AS grid_id,
+                 l.geom
+             FROM power_grid_membership_stage m
+             JOIN power_line l
+               ON m.osm_type = 'W' AND l.osm_id = m.osm_id
+             WHERE l.kind IN ('line', 'cable')
+               AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+             UNION ALL
+             SELECT
+                 unnest(COALESCE(sp.grid_ids, ARRAY[sp.grid_id])) AS grid_id,
+                 sp.geom
+             FROM power_grid_line_split_stage sp
+             WHERE sp.grid_id IS NOT NULL
+         )
+         SELECT grid_id, ST_StartPoint(geom) AS pt FROM labeled_geoms
          UNION ALL
-         SELECT m.grid_id, ST_EndPoint(l.geom) AS pt
-         FROM power_grid_membership_stage m
-         JOIN power_line l
-           ON m.osm_type = 'W' AND l.osm_id = m.osm_id
-         WHERE l.kind IN ('line', 'cable')
-           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open;
+         SELECT grid_id, ST_EndPoint(geom) AS pt FROM labeled_geoms;
          ANALYZE tmp_labeled_line_endpoints;",
     )
     .execute(&mut *conn)
@@ -1822,16 +2131,25 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     .context("materializing labeled line endpoints for secondary attachment")?;
 
     sqlx::query(
-        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
-         SELECT p.osm_type, p.osm_id, min(e.grid_id)
-         FROM tmp_labeled_line_endpoints e
-         JOIN power_polygon p
-           ON p.kind = 'plant'
-          AND NOT p.disused
-          AND NOT p.construction
-          AND ST_DWithin(p.geom, e.pt, 50)
-         GROUP BY p.osm_type, p.osm_id
-         HAVING count(DISTINCT e.grid_id) = 1
+        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
+         SELECT
+             osm_type,
+             osm_id,
+             grids[1],
+             CASE WHEN cardinality(grids) > 1 THEN grids END
+         FROM (
+             SELECT
+                 p.osm_type,
+                 p.osm_id,
+                 array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
+             FROM tmp_labeled_line_endpoints e
+             JOIN power_polygon p
+               ON p.kind = 'plant'
+              AND NOT p.disused
+              AND NOT p.construction
+              AND ST_DWithin(p.geom, e.pt, 50)
+             GROUP BY p.osm_type, p.osm_id
+         ) q
          ON CONFLICT (osm_type, osm_id) DO NOTHING",
     )
     .execute(&mut *conn)
@@ -1839,21 +2157,31 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     .context("attaching plant polygons to grids")?;
 
     sqlx::query(
-        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
-         SELECT pt.osm_type, pt.osm_id, min(e.grid_id)
-         FROM tmp_labeled_line_endpoints e
-         JOIN power_point pt
-           ON pt.kind IN ('substation', 'plant', 'generator')
-          AND NOT pt.disused
-          AND NOT pt.construction
-          AND COALESCE(pt.substation, '') NOT IN ('converter', 'traction', 'transition')
-          AND ST_DWithin(pt.geom, e.pt, 30)
-         WHERE NOT EXISTS (
-             SELECT 1 FROM power_grid_membership_stage ex
-             WHERE ex.osm_type = pt.osm_type AND ex.osm_id = pt.osm_id
-         )
-         GROUP BY pt.osm_type, pt.osm_id
-         HAVING count(DISTINCT e.grid_id) = 1
+        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
+         SELECT
+             osm_type,
+             osm_id,
+             grids[1],
+             CASE WHEN cardinality(grids) > 1 THEN grids END
+         FROM (
+             SELECT
+                 pt.osm_type,
+                 pt.osm_id,
+                 array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
+             FROM tmp_labeled_line_endpoints e
+             JOIN power_point pt
+               ON pt.kind IN ('substation', 'plant', 'generator')
+              AND NOT pt.disused
+              AND NOT pt.construction
+              AND COALESCE(pt.substation, '') NOT IN ('converter', 'traction', 'transition')
+              AND ST_DWithin(pt.geom, e.pt, 30)
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM power_grid_membership_stage ex
+                 WHERE ex.osm_type = pt.osm_type AND ex.osm_id = pt.osm_id
+             )
+             GROUP BY pt.osm_type, pt.osm_id, pt.kind
+             HAVING count(DISTINCT e.grid_id) = 1 OR pt.kind IN ('substation', 'plant')
+         ) q
          ON CONFLICT (osm_type, osm_id) DO NOTHING",
     )
     .execute(&mut *conn)
@@ -1862,6 +2190,19 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
 
     let staged_members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM power_grid_membership_stage")
+            .fetch_one(&mut *conn)
+            .await?;
+    let staged_multi_grid_members: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM power_grid_membership_stage WHERE grid_ids IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let staged_split_parts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM power_grid_line_split_stage")
+            .fetch_one(&mut *conn)
+            .await?;
+    let staged_split_ways: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT osm_id) FROM power_grid_line_split_stage")
             .fetch_one(&mut *conn)
             .await?;
 
@@ -1873,11 +2214,28 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
              SELECT 1 FROM power_grid_membership_stage s
              WHERE s.osm_type = m.osm_type AND s.osm_id = m.osm_id
          );
-         INSERT INTO power_grid_membership (osm_type, osm_id, grid_id)
-         SELECT osm_type, osm_id, grid_id FROM power_grid_membership_stage
+         INSERT INTO power_grid_membership (osm_type, osm_id, grid_id, grid_ids)
+         SELECT osm_type, osm_id, grid_id, grid_ids FROM power_grid_membership_stage
          ON CONFLICT (osm_type, osm_id) DO UPDATE
-         SET grid_id = EXCLUDED.grid_id
-         WHERE power_grid_membership.grid_id IS DISTINCT FROM EXCLUDED.grid_id;
+         SET grid_id  = EXCLUDED.grid_id,
+             grid_ids = EXCLUDED.grid_ids
+         WHERE power_grid_membership.grid_id IS DISTINCT FROM EXCLUDED.grid_id
+            OR power_grid_membership.grid_ids IS DISTINCT FROM EXCLUDED.grid_ids;
+
+         DELETE FROM power_grid_line_split sp
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_grid_line_split_stage s
+             WHERE s.osm_id = sp.osm_id AND s.part_idx = sp.part_idx
+         );
+         INSERT INTO power_grid_line_split (osm_id, part_idx, grid_id, grid_ids, geom)
+         SELECT osm_id, part_idx, grid_id, grid_ids, geom FROM power_grid_line_split_stage
+         ON CONFLICT (osm_id, part_idx) DO UPDATE
+         SET grid_id  = EXCLUDED.grid_id,
+             grid_ids = EXCLUDED.grid_ids,
+             geom     = EXCLUDED.geom
+         WHERE power_grid_line_split.grid_id IS DISTINCT FROM EXCLUDED.grid_id
+            OR power_grid_line_split.grid_ids IS DISTINCT FROM EXCLUDED.grid_ids
+            OR NOT ST_OrderingEquals(power_grid_line_split.geom, EXCLUDED.geom);
 
          DELETE FROM power_grid_stats st
          WHERE NOT EXISTS (
@@ -1897,13 +2255,17 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     )
     .execute(&mut *conn)
     .await
-    .context("swapping grid membership and stats")?;
+    .context("swapping grid membership, splits, and stats")?;
 
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs,
                               tmp_labeled_line_endpoints,
-                              power_grid_membership_stage, power_grid_stats_stage;
+                              power_grid_membership_stage,
+                              power_grid_line_split_raw,
+                              power_grid_line_split_stage,
+                              power_grid_stats_stage;
          ANALYZE power_grid_membership;
+         ANALYZE power_grid_line_split;
          ANALYZE power_grid_stats;",
     )
     .execute(&mut *conn)
@@ -1912,6 +2274,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     solved.memberships.clear();
+    solved.line_splits.clear();
 
     let top_summary: Vec<String> = solved
         .stats
@@ -1929,6 +2292,9 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
         circuit_partitioned_nodes = solved.circuit_partitioned_nodes,
         grids = solved.stats.len(),
         members = staged_members,
+        multi_grid_members = staged_multi_grid_members,
+        split_ways = staged_split_ways,
+        split_parts = staged_split_parts,
         collisions = solved.seed_collisions,
         freq_blocked_nodes = solved.freq_blocked_nodes,
         freq_blocked_subs = solved.freq_blocked_subs,
@@ -2027,19 +2393,31 @@ mod tests {
         assert_eq!(out.seed_collisions, 0);
         assert_eq!(out.freq_blocked_subs, 1);
 
-        let by_key: HashMap<(char, i64), &str> = out
+        let by_key: HashMap<_, _> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| {
+                (
+                    (m.osm_type, m.osm_id),
+                    (m.grid_id.as_str(), m.grid_ids.as_deref()),
+                )
+            })
             .collect();
-        assert_eq!(by_key.get(&('W', 1)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 2)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 5001)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 3)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 4)), Some(&"Japan-50Hz"));
-        assert_eq!(by_key.get(&('W', 5)), Some(&"Japan-60Hz"));
+        assert_eq!(by_key.get(&('W', 1)), Some(&("ERCOT", None)));
+        assert_eq!(by_key.get(&('W', 2)), Some(&("ERCOT", None)));
+        assert_eq!(by_key.get(&('W', 5001)), Some(&("ERCOT", None)));
+        assert_eq!(by_key.get(&('W', 3)), Some(&("Eastern", None)));
+        assert_eq!(by_key.get(&('W', 4)), Some(&("Japan-50Hz", None)));
+        assert_eq!(by_key.get(&('W', 5)), Some(&("Japan-60Hz", None)));
         assert!(!by_key.contains_key(&('W', 5002)));
-        assert!(!by_key.contains_key(&('W', 5003)));
+        // Detailed dual-grid switchyard W5003 preserves isolation while reporting both grids
+        assert_eq!(
+            by_key.get(&('W', 5003)),
+            Some(&(
+                "ERCOT",
+                Some(&["ERCOT".to_owned(), "Eastern".to_owned()][..])
+            ))
+        );
     }
 
     #[test]
@@ -2064,7 +2442,7 @@ mod tests {
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
             .collect();
         assert_eq!(by_key.get(&('W', 900)), Some(&"#840"));
         assert_eq!(by_key.get(&('W', 850)), Some(&"#840"));
@@ -2104,7 +2482,7 @@ mod tests {
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
             .collect();
         assert_eq!(by_key.get(&('W', 200)), Some(&"ONS-SIN"));
         assert_eq!(by_key.get(&('W', 201)), Some(&"ONS-SIN"));
@@ -2192,22 +2570,63 @@ mod tests {
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
             .collect();
         assert_eq!(by_key.get(&('W', 10)), Some(&"ERCOT"));
         assert_eq!(by_key.get(&('W', 20)), Some(&"CENACE-SIN"));
         assert_eq!(by_key.get(&('W', 30)), Some(&"Eastern"));
         assert_eq!(by_key.get(&('W', 7001)), Some(&"ERCOT"));
         assert_eq!(by_key.get(&('W', 7002)), Some(&"Eastern"));
-        // Cross-grid split ways (50, 60) must not be assigned a single grid_id
+        // Cross-grid split ways (50, 60) emit split parts instead of a single whole-way row
         assert!(!by_key.contains_key(&('W', 50)));
         assert!(!by_key.contains_key(&('W', 60)));
+        assert_eq!(
+            out.line_splits,
+            vec![
+                LineSplitPart {
+                    osm_id: 50,
+                    part_idx: 0,
+                    v_start: 1,
+                    v_end: 3,
+                    expected_npoints: 4,
+                    grid_id: Some("ERCOT".to_owned()),
+                    grid_ids: None,
+                },
+                LineSplitPart {
+                    osm_id: 50,
+                    part_idx: 1,
+                    v_start: 3,
+                    v_end: 4,
+                    expected_npoints: 4,
+                    grid_id: Some("CENACE-SIN".to_owned()),
+                    grid_ids: None,
+                },
+                LineSplitPart {
+                    osm_id: 60,
+                    part_idx: 0,
+                    v_start: 1,
+                    v_end: 2,
+                    expected_npoints: 3,
+                    grid_id: Some("ERCOT".to_owned()),
+                    grid_ids: None,
+                },
+                LineSplitPart {
+                    osm_id: 60,
+                    part_idx: 1,
+                    v_start: 2,
+                    v_end: 3,
+                    expected_npoints: 3,
+                    grid_id: Some("Eastern".to_owned()),
+                    grid_ids: None,
+                },
+            ]
+        );
         // Single-grid ring bus (70) stays in ERCOT and is emitted exactly once
         assert_eq!(by_key.get(&('W', 70)), Some(&"ERCOT"));
         assert_eq!(
             out.memberships
                 .iter()
-                .filter(|(t, id, _)| *t == 'W' && *id == 70)
+                .filter(|m| m.osm_type == 'W' && m.osm_id == 70)
                 .count(),
             1
         );
@@ -2281,7 +2700,7 @@ mod tests {
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
             .collect();
         assert_eq!(by_key.get(&('W', 10)), Some(&"ERCOT"));
         assert_eq!(by_key.get(&('W', 11)), Some(&"ERCOT"));
@@ -2421,20 +2840,27 @@ mod tests {
         assert_eq!(out.multi_circuit_ways, 2);
         assert_eq!(out.circuit_partitioned_nodes, 4);
 
-        let by_key: HashMap<(char, i64), &str> = out
+        let by_key: HashMap<_, _> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| {
+                (
+                    (m.osm_type, m.osm_id),
+                    (m.grid_id.as_str(), m.grid_ids.as_deref()),
+                )
+            })
             .collect();
-        assert_eq!(by_key.get(&('W', 10)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 11)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 12)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 20)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 21)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 22)), Some(&"WECC"));
-        // Dual-grid shared-pylon ways remain neutral (no single grid_id)
-        assert!(!by_key.contains_key(&('W', 30)));
-        assert!(!by_key.contains_key(&('W', 31)));
+        assert_eq!(by_key.get(&('W', 10)), Some(&("Eastern", None)));
+        assert_eq!(by_key.get(&('W', 11)), Some(&("Eastern", None)));
+        assert_eq!(by_key.get(&('W', 12)), Some(&("Eastern", None)));
+        assert_eq!(by_key.get(&('W', 20)), Some(&("WECC", None)));
+        assert_eq!(by_key.get(&('W', 21)), Some(&("WECC", None)));
+        assert_eq!(by_key.get(&('W', 22)), Some(&("WECC", None)));
+        // Dual-grid shared-pylon ways emit sorted grid_ids while keeping circuits isolated
+        let dual = Some(&["Eastern".to_owned(), "WECC".to_owned()][..]);
+        assert_eq!(by_key.get(&('W', 30)), Some(&("Eastern", dual)));
+        assert_eq!(by_key.get(&('W', 31)), Some(&("Eastern", dual)));
+        assert!(out.line_splits.is_empty());
     }
 
     #[test]
@@ -2511,7 +2937,7 @@ mod tests {
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
             .collect();
         for wid in [30, 40, 41, 42] {
             assert_eq!(by_key.get(&('W', wid)), Some(&"Eastern"));
@@ -2575,7 +3001,7 @@ mod tests {
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
             .collect();
         assert_eq!(by_key.get(&('W', 10)), Some(&"Eastern"));
         assert_eq!(by_key.get(&('W', 11)), Some(&"Eastern"));
@@ -2680,7 +3106,7 @@ mod tests {
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
             .collect();
         assert_eq!(by_key.get(&('W', 10)), Some(&"ERCOT"));
         assert_eq!(by_key.get(&('W', 20)), Some(&"Eastern"));
@@ -2820,18 +3246,140 @@ mod tests {
         assert_eq!(out.seed_collisions, 0);
         assert_eq!(out.multi_circuit_ways, 2);
 
-        let by_key: HashMap<(char, i64), &str> = out
+        let by_key: HashMap<_, _> = out
             .memberships
             .iter()
-            .map(|(t, id, g)| ((*t, *id), g.as_str()))
+            .map(|m| {
+                (
+                    (m.osm_type, m.osm_id),
+                    (m.grid_id.as_str(), m.grid_ids.as_deref()),
+                )
+            })
             .collect();
-        assert_eq!(by_key.get(&('W', 10)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 11)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 12)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 15)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 16)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 20)), Some(&"WECC"));
-        assert!(!by_key.contains_key(&('W', 40)));
+        assert_eq!(by_key.get(&('W', 10)), Some(&("Eastern", None)));
+        assert_eq!(by_key.get(&('W', 11)), Some(&("Eastern", None)));
+        assert_eq!(by_key.get(&('W', 12)), Some(&("Eastern", None)));
+        assert_eq!(by_key.get(&('W', 15)), Some(&("ERCOT", None)));
+        assert_eq!(by_key.get(&('W', 16)), Some(&("ERCOT", None)));
+        assert_eq!(by_key.get(&('W', 20)), Some(&("WECC", None)));
+        assert_eq!(
+            by_key.get(&('W', 40)),
+            Some(&(
+                "ERCOT",
+                Some(&["ERCOT".to_owned(), "Eastern".to_owned()][..])
+            ))
+        );
+        // Way 30 is split across interior blocked switch 999 into Eastern (1..=2) and WECC (2..=3)
         assert!(!by_key.contains_key(&('W', 30)));
+        assert_eq!(
+            out.line_splits,
+            vec![
+                LineSplitPart {
+                    osm_id: 30,
+                    part_idx: 0,
+                    v_start: 1,
+                    v_end: 2,
+                    expected_npoints: 3,
+                    grid_id: Some("Eastern".to_owned()),
+                    grid_ids: None,
+                },
+                LineSplitPart {
+                    osm_id: 30,
+                    part_idx: 1,
+                    v_start: 2,
+                    v_end: 3,
+                    expected_npoints: 3,
+                    grid_id: Some("WECC".to_owned()),
+                    grid_ids: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn partition_split_way_covers_multi_node_blocked_gaps_and_coalesces_same_grid() {
+        // Nodes: [B0, B1, A, B2, B3, B, B4, C, B5, B6] (10 vertices, 1..=10)
+        // Runs: (2,3)=ERCOT, (5,6)=Eastern, (7,8)=Eastern
+        // Expected gap-free partition:
+        //   [1..=2] None (leading double barrier B0->B1)
+        //   [2..=4] ERCOT (B1->A->B2)
+        //   [4..=5] None (interior double barrier B2->B3)
+        //   [5..=9] Eastern (B3->B->B4->C->B5 coalesced across B4)
+        //   [9..=10] None (trailing double barrier B5->B6)
+        let runs = vec![(2, 3), (5, 6), (7, 8)];
+        let run_grids = vec![
+            vec!["ERCOT".to_owned()],
+            vec!["Eastern".to_owned()],
+            vec!["Eastern".to_owned()],
+        ];
+        let parts = partition_split_way(42, 10, &runs, &run_grids);
+        assert_eq!(
+            parts,
+            vec![
+                LineSplitPart {
+                    osm_id: 42,
+                    part_idx: 0,
+                    v_start: 1,
+                    v_end: 2,
+                    expected_npoints: 10,
+                    grid_id: None,
+                    grid_ids: None,
+                },
+                LineSplitPart {
+                    osm_id: 42,
+                    part_idx: 1,
+                    v_start: 2,
+                    v_end: 4,
+                    expected_npoints: 10,
+                    grid_id: Some("ERCOT".to_owned()),
+                    grid_ids: None,
+                },
+                LineSplitPart {
+                    osm_id: 42,
+                    part_idx: 2,
+                    v_start: 4,
+                    v_end: 5,
+                    expected_npoints: 10,
+                    grid_id: None,
+                    grid_ids: None,
+                },
+                LineSplitPart {
+                    osm_id: 42,
+                    part_idx: 3,
+                    v_start: 5,
+                    v_end: 9,
+                    expected_npoints: 10,
+                    grid_id: Some("Eastern".to_owned()),
+                    grid_ids: None,
+                },
+                LineSplitPart {
+                    osm_id: 42,
+                    part_idx: 4,
+                    v_start: 9,
+                    v_end: 10,
+                    expected_npoints: 10,
+                    grid_id: None,
+                    grid_ids: None,
+                },
+            ]
+        );
+        // Contiguity invariant: 1..=10 covered with no gaps or overlaps
+        assert_eq!(parts.first().unwrap().v_start, 1);
+        assert_eq!(parts.last().unwrap().v_end, 10);
+        for w in parts.windows(2) {
+            assert_eq!(w[0].v_end, w[1].v_start);
+        }
+    }
+
+    #[test]
+    fn copy_escape_text_array_escapes_quotes_and_backslashes() {
+        assert_eq!(
+            copy_escape_text_array(&["Eastern".to_owned(), "WECC".to_owned()]),
+            "{\"Eastern\",\"WECC\"}"
+        );
+        assert_eq!(
+            copy_escape_text_array(&["A\"B".to_owned(), "C\\D".to_owned()]),
+            "{\"A\\\\\"B\",\"C\\\\\\\\D\"}"
+        );
     }
 }
