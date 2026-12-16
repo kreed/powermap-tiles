@@ -538,7 +538,6 @@ pub(crate) struct GridTopology<'a> {
 #[derive(Debug, Clone, Copy)]
 struct WayCircuitRef {
     osm_id: i64,
-    kind: CircuitKind,
     normally_open: bool,
     max_voltage: Option<i32>,
     freq: LineFreq,
@@ -571,7 +570,6 @@ pub(crate) fn build_topology<'a>(
         }
         let cref = WayCircuitRef {
             osm_id: c.osm_id,
-            kind: c.kind,
             normally_open: c.normally_open,
             max_voltage: c.max_voltage,
             freq: c.freq,
@@ -599,6 +597,7 @@ pub(crate) fn build_topology<'a>(
     let mut seg_is_end: Vec<bool> = Vec::with_capacity(n);
     let mut line_seg_range: Vec<(usize, usize)> = vec![(0, 0); n];
     let mut node_to_segs: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut multi_interior_nodes: HashSet<i64> = HashSet::new();
     let mut multi_circuit_ways = 0usize;
     let mut open_circuit_ways = 0usize;
 
@@ -608,12 +607,6 @@ pub(crate) fn build_topology<'a>(
         if crefs.len() > 1 {
             crefs.sort_unstable_by_key(|c| c.osm_id);
             crefs.dedup_by_key(|c| c.osm_id);
-            // When modern power=circuit relations exist on a way, prefer them
-            // over legacy route=power relations so stale duplicates don't create
-            // phantom circuits on migrated ways.
-            if crefs.iter().any(|c| c.kind == CircuitKind::Circuit) {
-                crefs.retain(|c| c.kind == CircuitKind::Circuit);
-            }
         }
 
         let has_open_circuit = crefs.iter().any(|c| c.normally_open);
@@ -683,9 +676,15 @@ pub(crate) fn build_topology<'a>(
                 seg_max_voltage.push(eff_voltage);
                 seg_is_start.push(is_start);
                 seg_is_end.push(is_end);
-                for &nid in &l.nodes[start..end] {
+                for (offset, &nid) in l.nodes[start..end].iter().enumerate() {
                     if !crossing_nodes.contains(&nid) {
                         node_to_segs.entry(nid).or_default().push(seg_idx);
+                        if is_multi {
+                            let pos = start + offset;
+                            if pos > 0 && pos + 1 < l.nodes.len() {
+                                multi_interior_nodes.insert(nid);
+                            }
+                        }
                     }
                 }
             }
@@ -717,6 +716,9 @@ pub(crate) fn build_topology<'a>(
 
         let has_multi_circuit = incident.iter().any(|&s| seg_is_multi[s]);
         if has_multi_circuit {
+            let has_multiple_ways = incident[1..]
+                .iter()
+                .any(|&s| seg_to_line[s] != seg_to_line[incident[0]]);
             let mut buckets: Vec<(Option<i64>, Vec<usize>)> = Vec::new();
             for &s in &incident {
                 let cid = seg_circuit[s];
@@ -726,15 +728,23 @@ pub(crate) fn build_topology<'a>(
                     buckets.push((cid, vec![s]));
                 }
             }
-            let circuit_routes_here = buckets.iter().any(|(cid, segs)| {
-                cid.is_some()
-                    && segs.len() >= 2
-                    && segs[1..]
-                        .iter()
-                        .any(|&s| seg_to_line[s] != seg_to_line[segs[0]])
-            });
-            if circuit_routes_here {
-                circuit_partitioned_nodes += 1;
+            let circuit_routes_here = has_multiple_ways
+                && buckets.iter().any(|(cid, segs)| {
+                    cid.is_some()
+                        && segs.len() >= 2
+                        && segs[1..]
+                            .iter()
+                            .any(|&s| seg_to_line[s] != seg_to_line[segs[0]])
+                });
+            let multi_passes_through = multi_interior_nodes.contains(&nid);
+            // Never fall back to unioning distinct circuits of a multi-circuit way
+            // at its own interior pylon, dead-end, or interior tap nodes; only fall
+            // back at multi-circuit endpoints where another way meets it and no named
+            // circuit routes across the node (e.g. an un-circuited substation portal).
+            if !has_multiple_ways || circuit_routes_here || multi_passes_through {
+                if circuit_routes_here || (has_multiple_ways && multi_passes_through) {
+                    circuit_partitioned_nodes += 1;
+                }
                 buckets.sort_unstable_by_key(|(cid, _)| *cid);
                 for (_, mut bucket) in buckets {
                     if bucket.len() < 2 {
@@ -2342,14 +2352,17 @@ mod tests {
                 -105.00,
                 &[201, 202],
             ),
-            // Two consecutive multi-circuit shared-pylon spans between nodes 300 -> 301 -> 302
+            // Two consecutive multi-circuit shared-pylon spans with interior pylon
+            // nodes (390, 391) — interior nodes of a multi-circuit way must never
+            // short its distinct circuits together, even if an un-circuited tap
+            // (way 32) touches an interior node (390).
             make_line(
                 30,
                 Some(345_000),
                 LineFreq::Hz60,
                 42.11,
                 -104.88,
-                &[300, 301],
+                &[300, 390, 301],
             ),
             make_line(
                 31,
@@ -2357,7 +2370,15 @@ mod tests {
                 LineFreq::Hz60,
                 42.12,
                 -104.86,
-                &[301, 302],
+                &[301, 391, 302],
+            ),
+            make_line(
+                32,
+                Some(69_000),
+                LineFreq::Hz60,
+                42.13,
+                -104.87,
+                &[390, 395],
             ),
         ];
         let circuits = vec![
@@ -2389,7 +2410,7 @@ mod tests {
         );
         assert_eq!(out.seed_collisions, 0);
         assert_eq!(out.multi_circuit_ways, 2);
-        assert_eq!(out.circuit_partitioned_nodes, 3);
+        assert_eq!(out.circuit_partitioned_nodes, 4);
 
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
@@ -2661,10 +2682,10 @@ mod tests {
     }
 
     #[test]
-    fn circuit_kind_precedence_non_ac_filtering_and_interior_blocked_node_compose() {
-        // 1) Way 10 has both modern power=circuit (C1) and legacy route=power (R1)
-        //    while way 11 only has C1 -> modern Circuit takes precedence so way 10
-        //    is not split into a phantom dangling route segment.
+    fn mixed_circuit_and_route_kinds_non_ac_filtering_and_interior_blocked_node_compose() {
+        // 1) Shared pylon way 40 (with interior pylon 490) carries a modern
+        //    power=circuit (9401, Eastern) and a legacy route=power (9402, ERCOT)
+        //    -> both kinds must be honored together so Eastern and ERCOT stay isolated.
         // 2) Way 20 (230 kV AC in WECC) only has sub-40 kV distribution and 16.7 Hz
         //    traction circuit relations -> ignored so way 20 remains active in WECC.
         // 3) Multi-circuit way 30 (C_e, C_w) also contains interior blocked switch
@@ -2684,7 +2705,39 @@ mod tests {
                 LineFreq::Hz60,
                 39.96,
                 -82.98,
-                &[101, 102],
+                &[101, 400],
+            ),
+            make_line(
+                12,
+                Some(345_000),
+                LineFreq::Hz60,
+                39.97,
+                -82.97,
+                &[401, 102],
+            ),
+            make_line(
+                15,
+                Some(138_000),
+                LineFreq::Hz60,
+                30.65,
+                -97.70,
+                &[500, 400],
+            ),
+            make_line(
+                16,
+                Some(138_000),
+                LineFreq::Hz60,
+                30.70,
+                -97.60,
+                &[401, 501],
+            ),
+            make_line(
+                40,
+                Some(345_000),
+                LineFreq::Hz60,
+                34.43,
+                -100.22,
+                &[400, 490, 401],
             ),
             make_line(
                 20,
@@ -2711,15 +2764,15 @@ mod tests {
                 false,
                 Some(345_000),
                 LineFreq::Hz60,
-                &[10, 11, 30],
+                &[10, 11, 40, 12, 30],
             ),
             make_circuit(
                 9402,
                 CircuitKind::Route,
                 false,
-                Some(345_000),
+                Some(138_000),
                 LineFreq::Hz60,
-                &[10],
+                &[15, 40, 16],
             ),
             make_circuit(
                 9403,
@@ -2756,7 +2809,7 @@ mod tests {
             GRID_SEEDS,
         );
         assert_eq!(out.seed_collisions, 0);
-        assert_eq!(out.multi_circuit_ways, 1);
+        assert_eq!(out.multi_circuit_ways, 2);
 
         let by_key: HashMap<(char, i64), &str> = out
             .memberships
@@ -2765,7 +2818,11 @@ mod tests {
             .collect();
         assert_eq!(by_key.get(&('W', 10)), Some(&"Eastern"));
         assert_eq!(by_key.get(&('W', 11)), Some(&"Eastern"));
+        assert_eq!(by_key.get(&('W', 12)), Some(&"Eastern"));
+        assert_eq!(by_key.get(&('W', 15)), Some(&"ERCOT"));
+        assert_eq!(by_key.get(&('W', 16)), Some(&"ERCOT"));
         assert_eq!(by_key.get(&('W', 20)), Some(&"WECC"));
+        assert!(!by_key.contains_key(&('W', 40)));
         assert!(!by_key.contains_key(&('W', 30)));
     }
 }

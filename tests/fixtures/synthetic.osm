@@ -106,6 +106,9 @@
   <node id="950" version="1" lat="49.655" lon="6.190">
     <tag k="power" v="tower"/>
   </node>
+  <node id="954" version="1" lat="49.660" lon="6.195">
+    <tag k="power" v="tower"/>
+  </node>
   <node id="951" version="1" lat="49.665" lon="6.200">
     <tag k="power" v="tower"/>
   </node>
@@ -284,9 +287,9 @@
     <tag k="voltage" v="115000"/>
   </way>
 
-  <!-- Double-circuit shared pylon (way 2030) isolated by power=circuit relations 1005 and 1006 -->
+  <!-- Double-circuit shared pylon (way 2030, with interior tower 954) isolated by power=circuit relations 1005 and 1006 -->
   <way id="2030" version="1">
-    <nd ref="950"/><nd ref="951"/>
+    <nd ref="950"/><nd ref="954"/><nd ref="951"/>
     <tag k="power" v="line"/>
     <tag k="circuits" v="2"/>
     <tag k="voltage" v="230000"/>
