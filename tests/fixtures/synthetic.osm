@@ -106,14 +106,14 @@
   <node id="950" version="1" lat="49.655" lon="6.190">
     <tag k="power" v="tower"/>
   </node>
-  <node id="954" version="1" lat="49.660" lon="6.195">
-    <tag k="power" v="tower"/>
-  </node>
   <node id="951" version="1" lat="49.665" lon="6.200">
     <tag k="power" v="tower"/>
   </node>
   <node id="952" version="1" lat="49.675" lon="6.215"/>
   <node id="953" version="1" lat="49.675" lon="6.185"/>
+  <node id="954" version="1" lat="49.660" lon="6.195">
+    <tag k="power" v="tower"/>
+  </node>
 
   <!-- Ways -->
   <way id="2001" version="1">
