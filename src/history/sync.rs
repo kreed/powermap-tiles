@@ -177,7 +177,7 @@ const POINT_VISUAL_CHANGED_EXPR: &str = "(
     OR h.construction IS DISTINCT FROM l.construction
     OR h.disused IS DISTINCT FROM l.disused
     OR (
-        l.kind NOT IN ('tower', 'pole', 'portal', 'switch', 'transformer', 'compensator', 'converter')
+        l.kind NOT IN ('tower', 'pole', 'portal', 'switch', 'insulator', 'transformer', 'compensator', 'converter')
         AND (
             h.max_voltage IS DISTINCT FROM l.max_voltage
             OR h.is_dc IS DISTINCT FROM l.is_dc
@@ -196,7 +196,7 @@ const POINT_VISUAL_CHANGED_EXPR: &str = "(
         h.geom,
         l.geom,
         CASE
-            WHEN l.kind IN ('tower', 'pole', 'portal', 'switch', 'transformer', 'compensator', 'converter')
+            WHEN l.kind IN ('tower', 'pole', 'portal', 'switch', 'insulator', 'transformer', 'compensator', 'converter')
             THEN 25
             ELSE 120
         END

@@ -571,6 +571,70 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         );
     }
 
+    // Unjumpered dead-end breaks (jumper=no) on power=insulator (960), bare node (961),
+    // and power=portal (962) must isolate meeting lines; ordinary power=insulator (963)
+    // without jumper=no must remain electrically continuous and absent from power_point.
+    for (nid, expected_kind) in [
+        (960_i64, "insulator"),
+        (961_i64, "insulator"),
+        (962_i64, "portal"),
+    ] {
+        let row = sqlx::query(
+            "SELECT kind, normally_open FROM power_point WHERE osm_type = 'N' AND osm_id = $1",
+        )
+        .bind(nid)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("jumper=no node {nid} must exist in power_point"));
+        assert_eq!(row.get::<String, _>("kind"), expected_kind);
+        assert!(
+            row.get::<bool, _>("normally_open"),
+            "jumper=no node {nid} should set normally_open=true"
+        );
+    }
+    let plain_insulator_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM power_point WHERE osm_type = 'N' AND osm_id = 963)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !plain_insulator_exists,
+        "ordinary power=insulator 963 without jumper=no should not be imported into power_point"
+    );
+    for (wid, expected, label) in [
+        (
+            2035_i64,
+            grid_400.as_str(),
+            "insulator jumper=no east busbar",
+        ),
+        (
+            2036_i64,
+            grid_115.as_str(),
+            "insulator jumper=no west busbar",
+        ),
+        (2037_i64, grid_400.as_str(), "bare jumper=no east busbar"),
+        (2038_i64, grid_115.as_str(), "bare jumper=no west busbar"),
+        (2039_i64, grid_400.as_str(), "portal jumper=no east line"),
+        (2040_i64, grid_115.as_str(), "portal jumper=no west line"),
+        (2041_i64, grid_400.as_str(), "live insulator entry line"),
+        (2042_i64, grid_400.as_str(), "live insulator exit line"),
+    ] {
+        let g: Option<String> = sqlx::query_scalar(
+            "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = $1",
+        )
+        .bind(wid)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            g.as_deref(),
+            Some(expected),
+            "{label} (way {wid}) got unexpected grid_id"
+        );
+    }
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )
