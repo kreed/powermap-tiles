@@ -114,6 +114,23 @@
   <node id="954" version="1" lat="49.660" lon="6.195">
     <tag k="power" v="tower"/>
   </node>
+  <!-- Unjumpered dead-end breaks (jumper=no) and an ordinary live insulator -->
+  <node id="960" version="1" lat="49.700" lon="6.250">
+    <tag k="power" v="insulator"/>
+    <tag k="jumper" v="no"/>
+  </node>
+  <node id="961" version="1" lat="49.705" lon="6.250">
+    <tag k="line_management" v="termination"/>
+    <tag k="jumper" v="no"/>
+  </node>
+  <node id="962" version="1" lat="49.702" lon="6.260">
+    <tag k="power" v="portal"/>
+    <tag k="jumper" v="no"/>
+  </node>
+  <node id="963" version="1" lat="49.700" lon="6.270">
+    <tag k="power" v="insulator"/>
+  </node>
+  <node id="964" version="1" lat="49.705" lon="6.275"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -311,6 +328,58 @@
   </way>
   <way id="2034" version="1">
     <nd ref="951"/><nd ref="953"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+
+  <!-- Two busbars meeting at power=insulator + jumper=no (node 960): must stay isolated -->
+  <way id="2035" version="1">
+    <nd ref="103"/><nd ref="960"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2036" version="1">
+    <nd ref="960"/><nd ref="113"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+
+  <!-- Two busbars meeting at bare line_management=termination + jumper=no (node 961): must stay isolated -->
+  <way id="2037" version="1">
+    <nd ref="103"/><nd ref="961"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2038" version="1">
+    <nd ref="961"/><nd ref="113"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+
+  <!-- Two lines meeting at power=portal + jumper=no (node 962): must stay isolated -->
+  <way id="2039" version="1">
+    <nd ref="103"/><nd ref="962"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2040" version="1">
+    <nd ref="962"/><nd ref="113"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+
+  <!-- Two lines meeting at ordinary power=insulator without jumper=no (node 963): must remain connected -->
+  <way id="2041" version="1">
+    <nd ref="103"/><nd ref="963"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
+  </way>
+  <way id="2042" version="1">
+    <nd ref="963"/><nd ref="964"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="230000"/>
   </way>

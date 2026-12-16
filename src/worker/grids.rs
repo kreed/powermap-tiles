@@ -1227,9 +1227,10 @@ pub(crate) async fn fetch_grid_graph(
             .await
             .context("checking planet_osm_ways")?;
 
-    // 1. Materialize converter points, normally-open switches, line_management=cross
-    //    towers, converter substation yards, and HVDC-adjacent substations once in a
-    //    single scan of power_point using tiny point/endpoint-driven spatial probes.
+    // 1. Materialize converter points, normally-open switches and jumper=no
+    //    dead-end breaks, line_management=cross towers, converter substation
+    //    yards, and HVDC-adjacent substations once in a single scan of
+    //    power_point using tiny point/endpoint-driven spatial probes.
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs,
                               power_grid_membership_stage, power_grid_stats_stage;
@@ -1241,7 +1242,11 @@ pub(crate) async fn fetch_grid_graph(
              kind,
              (
                  kind = 'converter'
-                 OR (osm_type = 'N' AND kind = 'switch' AND normally_open)
+                 OR (
+                     osm_type = 'N'
+                     AND normally_open
+                     AND kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+                 )
              ) AS is_barrier,
              (
                  osm_type = 'N'
@@ -1251,7 +1256,11 @@ pub(crate) async fn fetch_grid_graph(
              geom
          FROM power_point
          WHERE kind = 'converter'
-            OR (osm_type = 'N' AND kind = 'switch' AND normally_open)
+            OR (
+                osm_type = 'N'
+                AND normally_open
+                AND kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+            )
             OR (
                 osm_type = 'N'
                 AND line_management IS NOT NULL
@@ -1519,10 +1528,10 @@ pub(crate) async fn fetch_grid_graph(
                    )
              )
              AND NOT EXISTS (
-                 SELECT 1 FROM tmp_barrier_pts sw
-                 WHERE sw.kind = 'switch'
-                   AND sw.is_barrier
-                   AND ST_Intersects(s.geom, sw.geom)
+                 SELECT 1 FROM tmp_barrier_pts bp
+                 WHERE bp.kind <> 'converter'
+                   AND bp.is_barrier
+                   AND ST_Intersects(s.geom, bp.geom)
              ) AS bridge_lines,
              s.way_ids,
              s.way_is_start
