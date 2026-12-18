@@ -1378,6 +1378,154 @@ fn bfs_shortest_path(
     (total_hops, sample)
 }
 
+#[derive(Debug, Clone)]
+pub struct HvdcLine {
+    pub osm_id: i64,
+    pub nodes: Vec<i64>,
+    pub start_grids: Vec<String>,
+    pub end_grids: Vec<String>,
+    pub start_transition: Option<(char, i64)>,
+    pub end_transition: Option<(char, i64)>,
+}
+
+/// Assigns a synchronous AC `grid_id` to active HVDC transmission corridors when
+/// every terminal endpoint of the DC component connects unambiguously to the
+/// same single AC grid.
+///
+/// Runs as a post-solve pass after synchronous AC grids are finalized so HVDC
+/// corridors can never bridge distinct AC grids during the primary solve.
+pub fn resolve_intra_grid_hvdc(
+    hvdc_lines: &[HvdcLine],
+    blocked_nodes: &HashSet<i64>,
+    crossing_nodes: &HashSet<i64>,
+) -> Vec<(i64, String)> {
+    if hvdc_lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut dsu = Dsu::new(hvdc_lines.len());
+    let mut normal_incidence: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut crossing_endpoints: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut transition_hits: HashMap<(char, i64), Vec<(usize, bool)>> = HashMap::new();
+
+    for (idx, line) in hvdc_lines.iter().enumerate() {
+        let mut seen_nodes: HashSet<i64> = HashSet::with_capacity(line.nodes.len());
+        let first = line.nodes.first().copied();
+        let last = line.nodes.last().copied();
+
+        for &nid in &line.nodes {
+            if !seen_nodes.insert(nid) || blocked_nodes.contains(&nid) {
+                continue;
+            }
+            if crossing_nodes.contains(&nid) {
+                if first == Some(nid) || last == Some(nid) {
+                    crossing_endpoints.entry(nid).or_default().push(idx);
+                }
+                continue;
+            }
+            normal_incidence.entry(nid).or_default().push(idx);
+        }
+
+        if let Some(tr) = line.start_transition {
+            transition_hits.entry(tr).or_default().push((idx, true));
+        }
+        if let Some(tr) = line.end_transition {
+            transition_hits.entry(tr).or_default().push((idx, false));
+        }
+    }
+
+    let mut node_degree: HashMap<i64, usize> = HashMap::new();
+    for (nid, ways) in normal_incidence {
+        let deg = ways.len();
+        node_degree.insert(nid, deg);
+        if deg >= 2 {
+            let first = ways[0];
+            for &other in &ways[1..] {
+                dsu.union(first, other);
+            }
+        }
+    }
+    for (nid, ways) in crossing_endpoints {
+        if ways.len() == 2 {
+            dsu.union(ways[0], ways[1]);
+            node_degree.insert(nid, 2);
+        }
+    }
+
+    let mut bridged_endpoints: HashSet<(usize, bool)> = HashSet::new();
+    for hits in transition_hits.values() {
+        if hits.len() >= 2 {
+            let first = hits[0].0;
+            for &(idx, is_start) in hits {
+                dsu.union(first, idx);
+                bridged_endpoints.insert((idx, is_start));
+            }
+        }
+    }
+
+    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+    for idx in 0..hvdc_lines.len() {
+        components.entry(dsu.find(idx)).or_default().push(idx);
+    }
+
+    let mut assignments: Vec<(i64, String)> = Vec::new();
+    for ways in components.into_values() {
+        let mut terminals: Vec<&[String]> = Vec::new();
+        for &idx in &ways {
+            let line = &hvdc_lines[idx];
+            let first = line.nodes.first().copied();
+            let last = line.nodes.last().copied();
+            let is_unblocked_closed_ring = line.nodes.len() >= 2
+                && first.is_some()
+                && first == last
+                && !blocked_nodes.contains(&first.unwrap());
+            if is_unblocked_closed_ring {
+                continue;
+            }
+
+            let check_end = |is_start: bool, nid: Option<i64>| -> bool {
+                if bridged_endpoints.contains(&(idx, is_start)) {
+                    return false;
+                }
+                if let Some(n) = nid
+                    && !blocked_nodes.contains(&n)
+                    && node_degree.get(&n).copied().unwrap_or(0) >= 2
+                {
+                    return false;
+                }
+                true
+            };
+
+            if check_end(true, first) {
+                terminals.push(line.start_grids.as_slice());
+            }
+            if check_end(false, last) {
+                terminals.push(line.end_grids.as_slice());
+            }
+        }
+
+        if terminals.len() < 2 {
+            continue;
+        }
+        let first_term = terminals[0];
+        if first_term.len() != 1 {
+            continue;
+        }
+        let candidate = &first_term[0];
+        if terminals[1..]
+            .iter()
+            .all(|t| t.len() == 1 && &t[0] == candidate)
+        {
+            for &idx in &ways {
+                assignments.push((hvdc_lines[idx].osm_id, candidate.clone()));
+            }
+        }
+    }
+
+    assignments.sort_unstable_by_key(|(osm_id, _)| *osm_id);
+    assignments
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct GridRunSummary {
     pub grids: usize,
@@ -1421,6 +1569,7 @@ fn copy_escape_text_array(items: &[String]) -> String {
 }
 
 pub(crate) struct GridGraph {
+    pub has_slim_ways: bool,
     pub lines: Vec<BulkLine>,
     pub blocked_nodes: HashSet<i64>,
     pub crossing_nodes: HashSet<i64>,
@@ -1926,6 +2075,7 @@ pub(crate) async fn fetch_grid_graph(
     }
 
     Ok(GridGraph {
+        has_slim_ways,
         lines,
         blocked_nodes,
         crossing_nodes,
@@ -1946,6 +2096,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
         .context("acquiring connection for grid computation")?;
 
     let GridGraph {
+        has_slim_ways,
         lines,
         blocked_nodes,
         crossing_nodes,
@@ -2196,6 +2347,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          SELECT grid_id, ST_StartPoint(geom) AS pt FROM labeled_geoms
          UNION ALL
          SELECT grid_id, ST_EndPoint(geom) AS pt FROM labeled_geoms;
+         CREATE INDEX ON tmp_labeled_line_endpoints USING gist (pt);
          ANALYZE tmp_labeled_line_endpoints;",
     )
     .execute(&mut *conn)
@@ -2258,6 +2410,188 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     .execute(&mut *conn)
     .await
     .context("attaching point substations, plants, and generators to grids")?;
+
+    // (d) Post-solve intra-grid HVDC tagging: group active >=40 kV DC ways into
+    //     DC corridors and tag every way in a corridor with `grid_id` iff every
+    //     terminal endpoint connects unambiguously to the same single AC grid.
+    macro_rules! hvdc_corridor_sql {
+        ($dc_lines_cte:literal) => {
+            concat!(
+                $dc_lines_cte,
+                "
+                 dc_pts AS MATERIALIZED (
+                     SELECT osm_id, true  AS is_start, start_pt AS pt FROM dc_lines
+                     UNION ALL
+                     SELECT osm_id, false AS is_start, end_pt   AS pt FROM dc_lines
+                 ),
+                 dc_subs AS MATERIALIZED (
+                     SELECT DISTINCT
+                         d.osm_id,
+                         d.is_start,
+                         poly.osm_type AS sub_type,
+                         poly.osm_id   AS sub_id,
+                         poly.geom     AS sub_geom
+                     FROM dc_pts d
+                     JOIN power_polygon poly
+                       ON poly.kind = 'substation'
+                      AND NOT poly.disused
+                      AND NOT poly.construction
+                      AND COALESCE(poly.substation, '') NOT IN ('traction', 'transition')
+                      AND ST_DWithin(poly.geom, d.pt, 30)
+                 ),
+                 sub_grids AS MATERIALIZED (
+                     SELECT
+                         s.sub_type,
+                         s.sub_id,
+                         array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
+                     FROM (SELECT DISTINCT sub_type, sub_id, sub_geom FROM dc_subs) s
+                     JOIN tmp_labeled_line_endpoints e
+                       ON ST_DWithin(s.sub_geom, e.pt, 30)
+                     GROUP BY s.sub_type, s.sub_id
+                 ),
+                 pt_sub_grids AS MATERIALIZED (
+                     SELECT
+                         ds.osm_id,
+                         ds.is_start,
+                         array_agg(DISTINCT g ORDER BY g) AS grids
+                     FROM dc_subs ds
+                     JOIN sub_grids sg
+                       ON sg.sub_type = ds.sub_type AND sg.sub_id = ds.sub_id
+                     CROSS JOIN LATERAL unnest(sg.grids) AS g
+                     GROUP BY ds.osm_id, ds.is_start
+                 ),
+                 pt_direct_grids AS (
+                     SELECT
+                         d.osm_id,
+                         d.is_start,
+                         array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
+                     FROM dc_pts d
+                     JOIN tmp_labeled_line_endpoints e
+                       ON ST_DWithin(d.pt, e.pt, 50)
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM pt_sub_grids psg
+                         WHERE psg.osm_id = d.osm_id AND psg.is_start = d.is_start
+                     )
+                     GROUP BY d.osm_id, d.is_start
+                 ),
+                 pt_grids AS (
+                     SELECT osm_id, is_start, grids FROM pt_sub_grids
+                     UNION ALL
+                     SELECT osm_id, is_start, grids FROM pt_direct_grids
+                 ),
+                 pt_transitions AS (
+                     SELECT DISTINCT ON (d.osm_id, d.is_start)
+                         d.osm_id,
+                         d.is_start,
+                         poly.osm_type::text AS trans_type,
+                         poly.osm_id         AS trans_id
+                     FROM dc_pts d
+                     JOIN power_polygon poly
+                       ON poly.kind = 'substation'
+                      AND NOT poly.disused
+                      AND NOT poly.construction
+                      AND COALESCE(poly.substation, '') = 'transition'
+                      AND ST_DWithin(poly.geom, d.pt, 30)
+                     ORDER BY d.osm_id, d.is_start, ST_Distance(poly.geom, d.pt)
+                 )
+                 SELECT
+                     dl.osm_id,
+                     dl.nodes,
+                     COALESCE(sg.grids, ARRAY[]::text[]) AS start_grids,
+                     COALESCE(eg.grids, ARRAY[]::text[]) AS end_grids,
+                     st.trans_type                       AS start_trans_type,
+                     st.trans_id                         AS start_trans_id,
+                     et.trans_type                       AS end_trans_type,
+                     et.trans_id                         AS end_trans_id
+                 FROM dc_lines dl
+                 LEFT JOIN pt_grids sg ON sg.osm_id = dl.osm_id AND sg.is_start
+                 LEFT JOIN pt_grids eg ON eg.osm_id = dl.osm_id AND NOT eg.is_start
+                 LEFT JOIN pt_transitions st ON st.osm_id = dl.osm_id AND st.is_start
+                 LEFT JOIN pt_transitions et ON et.osm_id = dl.osm_id AND NOT et.is_start"
+            )
+        };
+    }
+
+    let hvdc_sql: &'static str = if has_slim_ways {
+        hvdc_corridor_sql!(
+            "WITH dc_lines AS MATERIALIZED (
+                 SELECT
+                     l.osm_id,
+                     ST_StartPoint(l.geom) AS start_pt,
+                     ST_EndPoint(l.geom)   AS end_pt,
+                     w.nodes               AS nodes
+                 FROM power_line l
+                 LEFT JOIN planet_osm_ways w ON w.id = l.osm_id
+                 WHERE l.kind IN ('line', 'cable')
+                   AND l.is_dc
+                   AND NOT l.disused
+                   AND NOT l.construction
+                   AND NOT l.normally_open
+                   AND l.max_voltage >= $1
+             ),"
+        )
+    } else {
+        hvdc_corridor_sql!(
+            "WITH dc_lines AS MATERIALIZED (
+                 SELECT
+                     l.osm_id,
+                     ST_StartPoint(l.geom) AS start_pt,
+                     ST_EndPoint(l.geom)   AS end_pt,
+                     ARRAY[
+                         ((round(ST_X(ST_StartPoint(l.geom)) / 5.0)::bigint) << 32)
+                             | (round(ST_Y(ST_StartPoint(l.geom)) / 5.0)::bigint & x'ffffffff'::bigint),
+                         ((round(ST_X(ST_EndPoint(l.geom)) / 5.0)::bigint) << 32)
+                             | (round(ST_Y(ST_EndPoint(l.geom)) / 5.0)::bigint & x'ffffffff'::bigint)
+                     ] AS nodes
+                 FROM power_line l
+                 WHERE l.kind IN ('line', 'cable')
+                   AND l.is_dc
+                   AND NOT l.disused
+                   AND NOT l.construction
+                   AND NOT l.normally_open
+                   AND l.max_voltage >= $1
+             ),"
+        )
+    };
+    let hvdc_rows = sqlx::query(hvdc_sql)
+        .bind(CORE_MIN_VOLTAGE)
+        .fetch_all(&mut *conn)
+        .await
+        .context("fetching HVDC corridors for post-solve grid tagging")?;
+
+    let parse_transition = |t: Option<String>, id: Option<i64>| -> Option<(char, i64)> {
+        let ch = t?.chars().next()?;
+        Some((ch, id?))
+    };
+    let hvdc_lines: Vec<HvdcLine> = hvdc_rows
+        .into_iter()
+        .map(|r| HvdcLine {
+            osm_id: r.get("osm_id"),
+            nodes: r.get::<Option<Vec<i64>>, _>("nodes").unwrap_or_default(),
+            start_grids: r.get("start_grids"),
+            end_grids: r.get("end_grids"),
+            start_transition: parse_transition(r.get("start_trans_type"), r.get("start_trans_id")),
+            end_transition: parse_transition(r.get("end_trans_type"), r.get("end_trans_id")),
+        })
+        .collect();
+
+    let hvdc_assignments = resolve_intra_grid_hvdc(&hvdc_lines, &blocked_nodes, &crossing_nodes);
+    let hvdc_tagged = hvdc_assignments.len();
+    if !hvdc_assignments.is_empty() {
+        let hvdc_ids: Vec<i64> = hvdc_assignments.iter().map(|(id, _)| *id).collect();
+        let hvdc_grids: Vec<String> = hvdc_assignments.into_iter().map(|(_, g)| g).collect();
+        sqlx::query(
+            "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
+             SELECT 'W', u.osm_id, u.grid_id
+             FROM unnest($1::bigint[], $2::text[]) AS u(osm_id, grid_id)
+             ON CONFLICT (osm_type, osm_id) DO NOTHING",
+        )
+        .bind(&hvdc_ids)
+        .bind(&hvdc_grids)
+        .execute(&mut *conn)
+        .await
+        .context("staging intra-grid HVDC line memberships")?;
+    }
 
     let staged_members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM power_grid_membership_stage")
@@ -2364,6 +2698,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
         circuit_partitioned_nodes = solved.circuit_partitioned_nodes,
         grids = solved.stats.len(),
         members = staged_members,
+        hvdc_tagged,
         multi_grid_members = staged_multi_grid_members,
         split_ways = staged_split_ways,
         split_parts = staged_split_parts,
@@ -3452,6 +3787,131 @@ mod tests {
         assert_eq!(
             copy_escape_text_array(&["A\"B".to_owned(), "C\\D".to_owned()]),
             "{\"A\\\\\"B\",\"C\\\\\\\\D\"}"
+        );
+    }
+
+    #[test]
+    fn resolve_intra_grid_hvdc_tags_only_unambiguous_same_grid_corridors() {
+        let g = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let blocked: HashSet<i64> = [100, 200, 300, 400].into_iter().collect();
+        let crossing: HashSet<i64> = HashSet::new();
+
+        let hvdc_lines = vec![
+            // 1. Multi-way intra-grid HVDC corridor (WECC <-> WECC via transition station)
+            HvdcLine {
+                osm_id: 1,
+                nodes: vec![100, 101],
+                start_grids: g(&["WECC"]),
+                end_grids: g(&[]),
+                start_transition: None,
+                end_transition: Some(('W', 9001)),
+            },
+            HvdcLine {
+                osm_id: 2,
+                nodes: vec![102, 103],
+                start_grids: g(&[]),
+                end_grids: g(&[]),
+                start_transition: Some(('W', 9001)),
+                end_transition: None,
+            },
+            HvdcLine {
+                osm_id: 3,
+                nodes: vec![103, 200],
+                start_grids: g(&[]),
+                end_grids: g(&["WECC"]),
+                start_transition: None,
+                end_transition: None,
+            },
+            // 2. Inter-grid HVDC corridor sharing converter node 100 (WECC <-> Eastern) -> untagged
+            HvdcLine {
+                osm_id: 4,
+                nodes: vec![100, 300],
+                start_grids: g(&["WECC"]),
+                end_grids: g(&["Eastern"]),
+                start_transition: None,
+                end_transition: None,
+            },
+            // 3. Offshore / one-ended HVDC (RGCE <-> none) -> untagged
+            HvdcLine {
+                osm_id: 5,
+                nodes: vec![400, 401],
+                start_grids: g(&["RGCE"]),
+                end_grids: g(&[]),
+                start_transition: None,
+                end_transition: None,
+            },
+            // 4. Back-to-back DC bus inside a dual-grid converter polygon -> untagged
+            HvdcLine {
+                osm_id: 6,
+                nodes: vec![500, 501],
+                start_grids: g(&["Eastern", "WECC"]),
+                end_grids: g(&["Eastern", "WECC"]),
+                start_transition: None,
+                end_transition: None,
+            },
+            // 5. 3-terminal intra-grid HVDC (SGCC, SGCC, SGCC) -> all 3 ways tagged SGCC
+            HvdcLine {
+                osm_id: 7,
+                nodes: vec![600, 610],
+                start_grids: g(&["SGCC"]),
+                end_grids: g(&[]),
+                start_transition: None,
+                end_transition: None,
+            },
+            HvdcLine {
+                osm_id: 8,
+                nodes: vec![610, 601],
+                start_grids: g(&[]),
+                end_grids: g(&["SGCC"]),
+                start_transition: None,
+                end_transition: None,
+            },
+            HvdcLine {
+                osm_id: 9,
+                nodes: vec![610, 602],
+                start_grids: g(&[]),
+                end_grids: g(&["SGCC"]),
+                start_transition: None,
+                end_transition: None,
+            },
+            // 6. 3-terminal mixed HVDC (SGCC, SGCC, CSG) -> untagged
+            HvdcLine {
+                osm_id: 10,
+                nodes: vec![700, 710],
+                start_grids: g(&["SGCC"]),
+                end_grids: g(&[]),
+                start_transition: None,
+                end_transition: None,
+            },
+            HvdcLine {
+                osm_id: 11,
+                nodes: vec![710, 701],
+                start_grids: g(&[]),
+                end_grids: g(&["SGCC"]),
+                start_transition: None,
+                end_transition: None,
+            },
+            HvdcLine {
+                osm_id: 12,
+                nodes: vec![710, 702],
+                start_grids: g(&[]),
+                end_grids: g(&["CSG"]),
+                start_transition: None,
+                end_transition: None,
+            },
+        ];
+
+        let tagged = resolve_intra_grid_hvdc(&hvdc_lines, &blocked, &crossing);
+        assert_eq!(
+            tagged,
+            vec![
+                (1, "WECC".to_owned()),
+                (2, "WECC".to_owned()),
+                (3, "WECC".to_owned()),
+                (7, "SGCC".to_owned()),
+                (8, "SGCC".to_owned()),
+                (9, "SGCC".to_owned()),
+            ]
         );
     }
 }

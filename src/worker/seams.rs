@@ -587,6 +587,7 @@ pub async fn trace_grid_seams(
         .context("acquiring connection for seam tracing")?;
 
     let GridGraph {
+        has_slim_ways: _,
         lines,
         blocked_nodes,
         crossing_nodes,
