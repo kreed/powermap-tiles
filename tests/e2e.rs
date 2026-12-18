@@ -686,6 +686,21 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
             grid_115.as_str(),
             "converter building yard grid_115 feed",
         ),
+        (
+            2072_i64,
+            grid_400.as_str(),
+            "radial 138kV line bridged across coarse yard with untagged internal line & exterior loopback",
+        ),
+        (
+            2073_i64,
+            grid_400.as_str(),
+            "untagged internal line attached to bridged coarse yard",
+        ),
+        (
+            2074_i64,
+            grid_400.as_str(),
+            "exterior 138kV loopback bridged across coarse yard",
+        ),
     ] {
         let g: Option<String> = sqlx::query_scalar(
             "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = $1",
@@ -700,6 +715,18 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
             "{label} (way {wid}) got unexpected grid_id"
         );
     }
+
+    let sub_2070: Option<(String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT grid_id, grid_ids FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2070",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sub_2070,
+        Some((grid_400.clone(), None)),
+        "coarse substation 2070 with untagged internal line & exterior loopback must report a single grid"
+    );
 
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",

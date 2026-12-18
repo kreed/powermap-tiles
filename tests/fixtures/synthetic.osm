@@ -178,6 +178,21 @@
   <node id="1024" version="1" lat="49.781" lon="6.141"/>
   <node id="1025" version="1" lat="49.781" lon="6.142"/>
   <node id="1030" version="1" lat="49.761" lon="6.120"/>
+  <!-- Coarse substation (way 2070) with an untagged internal line (2073) and exterior 138 kV loopback (2074) -->
+  <node id="1040" version="1" lat="49.750" lon="6.200"/>
+  <node id="1041" version="1" lat="49.750" lon="6.206"/>
+  <node id="1042" version="1" lat="49.754" lon="6.206"/>
+  <node id="1043" version="1" lat="49.754" lon="6.200"/>
+  <node id="1044" version="1" lat="49.751" lon="6.205"/>
+  <node id="1045" version="1" lat="49.751" lon="6.201"/>
+  <node id="1046" version="1" lat="49.751" lon="6.190"/>
+  <node id="1047" version="1" lat="49.752" lon="6.202"/>
+  <node id="1048" version="1" lat="49.752" lon="6.204"/>
+  <node id="1049" version="1" lat="49.753" lon="6.201"/>
+  <node id="1050" version="1" lat="49.7535" lon="6.198">
+    <tag k="power" v="tower"/>
+  </node>
+  <node id="1051" version="1" lat="49.7538" lon="6.201"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -569,6 +584,33 @@
     <tag k="voltage" v="500000"/>
     <tag k="frequency" v="0"/>
     <tag k="name" v="Test Inter-Grid HVDC Tie"/>
+  </way>
+
+  <!-- Coarse substation with untagged internal line (2073) and exterior 138 kV loopback (2074): must still bridge 2071 & 2072 -->
+  <way id="2070" version="1">
+    <nd ref="1040"/><nd ref="1041"/><nd ref="1042"/><nd ref="1043"/><nd ref="1040"/>
+    <tag k="power" v="substation"/>
+    <tag k="voltage" v="345000;138000"/>
+    <tag k="name" v="Test Coarse Loopback Yard"/>
+  </way>
+  <way id="2071" version="1">
+    <nd ref="103"/><nd ref="1044"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="345000"/>
+  </way>
+  <way id="2072" version="1">
+    <nd ref="1045"/><nd ref="1046"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="138000"/>
+  </way>
+  <way id="2073" version="1">
+    <nd ref="1047"/><nd ref="1048"/>
+    <tag k="power" v="line"/>
+  </way>
+  <way id="2074" version="1">
+    <nd ref="1049"/><nd ref="1050"/><nd ref="1051"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="138000"/>
   </way>
 
   <!-- Relations -->
