@@ -1389,8 +1389,13 @@ pub struct HvdcLine {
 }
 
 /// Assigns a synchronous AC `grid_id` to active HVDC transmission corridors when
-/// every terminal endpoint of the DC component connects unambiguously to the
-/// same single AC grid.
+/// every terminal endpoint of the DC component shares the exact same unique AC
+/// grid (i.e. exact set intersection across all terminals has cardinality 1).
+///
+/// Using set intersection tolerates local unbridged radial AC stubs terminating
+/// inside an opaque converter substation alongside the main synchronous grid,
+/// while still rejecting inter-grid ties (empty intersection), offshore/one-ended
+/// links (empty intersection), and dual-grid back-to-back converters (>=2 shared grids).
 ///
 /// Runs as a post-solve pass after synchronous AC grids are finalized so HVDC
 /// corridors can never bridge distinct AC grids during the primary solve.
@@ -1507,17 +1512,21 @@ pub fn resolve_intra_grid_hvdc(
         if terminals.len() < 2 {
             continue;
         }
-        let first_term = terminals[0];
-        if first_term.len() != 1 {
-            continue;
+        // Intersect AC grids across all terminals: local unbridged radial stubs
+        // inside a converter yard cancel out across opposite ends, leaving a
+        // unique shared synchronous grid iff every terminal connects to it.
+        let mut common: HashSet<&str> = terminals[0].iter().map(String::as_str).collect();
+        for term in &terminals[1..] {
+            if common.is_empty() {
+                break;
+            }
+            let term_set: HashSet<&str> = term.iter().map(String::as_str).collect();
+            common.retain(|g| term_set.contains(g));
         }
-        let candidate = &first_term[0];
-        if terminals[1..]
-            .iter()
-            .all(|t| t.len() == 1 && &t[0] == candidate)
-        {
+        if common.len() == 1 {
+            let grid_id = (*common.iter().next().unwrap()).to_owned();
             for &idx in &ways {
-                assignments.push((hvdc_lines[idx].osm_id, candidate.clone()));
+                assignments.push((hvdc_lines[idx].osm_id, grid_id.clone()));
             }
         }
     }
@@ -3902,6 +3911,16 @@ mod tests {
                 start_transition: None,
                 end_transition: None,
             },
+            // 7. Intra-grid HVDC whose converter yards also have local unbridged AC stubs
+            //    (models Belo Monte / Talcher-Kolar) -> intersection is uniquely ONS-SIN
+            HvdcLine {
+                osm_id: 13,
+                nodes: vec![800, 801],
+                start_grids: g(&["#515552867", "#515552868", "ONS-SIN"]),
+                end_grids: g(&["#1102666544", "ONS-SIN"]),
+                start_transition: None,
+                end_transition: None,
+            },
         ];
 
         let tagged = resolve_intra_grid_hvdc(&hvdc_lines, &blocked, &crossing);
@@ -3914,6 +3933,7 @@ mod tests {
                 (7, "SGCC".to_owned()),
                 (8, "SGCC".to_owned()),
                 (9, "SGCC".to_owned()),
+                (13, "ONS-SIN".to_owned()),
             ]
         );
     }
