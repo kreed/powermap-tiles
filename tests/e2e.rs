@@ -715,14 +715,36 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         .expect("count power_grid_stats");
     assert!(stats_count >= 1, "expected >= 1 row in power_grid_stats");
 
-    // Verify grid_id, multi-grid grid_ids, and split line features flow through
-    // lowzoom (z0/z7), raw line (z8), and polygon/outline (z11) MVT tiles.
+    let (grid_400_km, grid_400_name): (i32, Option<String>) = sqlx::query_as(
+        "SELECT round(approx_km)::integer, name FROM power_grid_stats WHERE grid_id = $1",
+    )
+    .bind(&grid_400)
+    .fetch_one(&pool)
+    .await
+    .expect("query power_grid_stats for grid_400");
+    assert!(
+        grid_400_km > 0,
+        "expected positive approx_km for {grid_400}, got {grid_400_km}"
+    );
+
+    // Verify grid_id, grid_km/grid_name, multi-grid grid_ids, and split line features
+    // flow through lowzoom (z0/z7), raw line (z8), and polygon/outline (z11) MVT tiles.
     let mvt_z0 = fetch_tile(&pool, 0, 0, 0).await;
     let lines_z0 = layer_features(&mvt_z0, "power-line");
     assert!(
         has_str(&lines_z0, "grid_id", &grid_400),
         "z0 lowzoom MVT missing grid_id {grid_400}"
     );
+    assert!(
+        has_int(&lines_z0, "grid_km", i64::from(grid_400_km)),
+        "z0 lowzoom MVT missing grid_km {grid_400_km} for {grid_400}"
+    );
+    if let Some(ref expected_name) = grid_400_name {
+        assert!(
+            has_str(&lines_z0, "grid_name", expected_name),
+            "z0 lowzoom MVT missing grid_name {expected_name} for {grid_400}"
+        );
+    }
 
     let (x7, y7) = tile_coords(49.660, 6.195, 7);
     let mvt_z7 = fetch_tile(&pool, 7, x7, y7).await;
@@ -751,6 +773,25 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     assert!(
         !way_2001_z8.contains_key("grid_ids"),
         "single-grid way 2001 should omit grid_ids property in MVT"
+    );
+    assert!(
+        matches!(
+            way_2001_z8.get("grid_km"),
+            Some(Value::Int(v) | Value::SInt(v)) if *v == i64::from(grid_400_km)
+        ) || matches!(
+            way_2001_z8.get("grid_km"),
+            Some(Value::UInt(v)) if i64::try_from(*v).ok() == Some(i64::from(grid_400_km))
+        ),
+        "z8 raw MVT way 2001 missing expected grid_km {grid_400_km}: {:?}",
+        way_2001_z8.get("grid_km")
+    );
+    assert_eq!(
+        way_2001_z8.get("grid_name"),
+        grid_400_name
+            .as_ref()
+            .map(|n| Value::String(n.clone()))
+            .as_ref(),
+        "z8 raw MVT way 2001 grid_name mismatch"
     );
     let way_2030_z8 = lines_z8
         .iter()

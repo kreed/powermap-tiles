@@ -52,10 +52,14 @@ BEGIN
         SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt
         FROM (
             SELECT
-                kind, max_voltage, is_dc, construction, grid_id, grid_ids,
-                ST_AsMVTGeom(ST_Simplify(geom, simplify_tol), bounds, 4096, buf, true) AS geom
-            FROM filtered
-            ORDER BY max_voltage NULLS FIRST
+                f.kind, f.max_voltage, f.is_dc, f.construction, f.grid_id, f.grid_ids,
+                round(gs.approx_km)::integer AS grid_km,
+                gs.name AS grid_name,
+                ST_AsMVTGeom(ST_Simplify(f.geom, simplify_tol), bounds, 4096, buf, true) AS geom
+            FROM filtered f
+            LEFT JOIN power_grid_stats gs
+                ON gs.grid_id = f.grid_id
+            ORDER BY f.max_voltage NULLS FIRST
         ) q
         WHERE q.geom IS NOT NULL;
 
@@ -103,6 +107,8 @@ BEGIN
                         THEN ';' || array_to_string(g.grid_ids, ';') || ';'
                     END
             END AS grid_ids,
+            round(gs.approx_km)::integer AS grid_km,
+            gs.name AS grid_name,
             ST_AsMVTGeom(
                 CASE
                     WHEN simplify_tol > 0 THEN ST_Simplify(COALESCE(sp.geom, l.geom), simplify_tol)
@@ -118,6 +124,8 @@ BEGIN
             ON sp.osm_id = l.osm_id
         LEFT JOIN power_grid_membership g
             ON g.osm_type = 'W' AND g.osm_id = l.osm_id AND sp.osm_id IS NULL
+        LEFT JOIN power_grid_stats gs
+            ON gs.grid_id = CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_id ELSE g.grid_id END
         ORDER BY l.max_voltage NULLS FIRST
     ) q
     WHERE q.geom IS NOT NULL;
@@ -210,10 +218,14 @@ BEGIN
                 WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
                 THEN ';' || array_to_string(g.grid_ids, ';') || ';'
             END AS grid_ids,
+            round(gs.approx_km)::integer AS grid_km,
+            gs.name AS grid_name,
             ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
         FROM filtered p
         LEFT JOIN power_grid_membership g
             ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
+        LEFT JOIN power_grid_stats gs
+            ON gs.grid_id = g.grid_id
         ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
     ) q
     WHERE q.geom IS NOT NULL;
@@ -253,12 +265,16 @@ BEGIN
             CASE
                 WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
                 THEN ';' || array_to_string(g.grid_ids, ';') || ';'
-            END AS grid_ids
+            END AS grid_ids,
+            round(gs.approx_km)::integer AS grid_km,
+            gs.name AS grid_name
         FROM power_polygon poly
         LEFT JOIN power_point p
             ON p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id
         LEFT JOIN power_grid_membership g
             ON g.osm_type = poly.osm_type AND g.osm_id = poly.osm_id
+        LEFT JOIN power_grid_stats gs
+            ON gs.grid_id = g.grid_id
         WHERE poly.geom && bounds
           AND power_polygon_visible(z, poly.kind)
     )
@@ -277,6 +293,8 @@ BEGIN
                     (p).operator, (p).operator_wikidata, (p).start_date, (p).wikidata, (p).wikipedia, (p).website,
                     grid_id,
                     grid_ids,
+                    grid_km,
+                    grid_name,
                     ST_AsMVTGeom(
                         (poly).geom,
                         bounds,
