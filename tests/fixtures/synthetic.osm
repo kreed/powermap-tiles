@@ -157,6 +157,27 @@
   <node id="988" version="1" lat="49.741" lon="6.201"/>
   <node id="989" version="1" lat="49.741" lon="6.195"/>
   <node id="990" version="1" lat="49.743" lon="6.205"/>
+  <!-- Intra-grid (grid_400 <-> grid_400) and inter-grid (grid_400 <-> grid_115) HVDC test converters -->
+  <node id="1000" version="1" lat="49.760" lon="6.100"/>
+  <node id="1001" version="1" lat="49.760" lon="6.103"/>
+  <node id="1002" version="1" lat="49.762" lon="6.103"/>
+  <node id="1003" version="1" lat="49.762" lon="6.100"/>
+  <node id="1004" version="1" lat="49.761" lon="6.101"/>
+  <node id="1005" version="1" lat="49.761" lon="6.102"/>
+  <node id="1010" version="1" lat="49.760" lon="6.140"/>
+  <node id="1011" version="1" lat="49.760" lon="6.143"/>
+  <node id="1012" version="1" lat="49.762" lon="6.143"/>
+  <node id="1013" version="1" lat="49.762" lon="6.140"/>
+  <node id="1014" version="1" lat="49.761" lon="6.141"/>
+  <node id="1015" version="1" lat="49.761" lon="6.142"/>
+  <node id="1016" version="1" lat="49.7615" lon="6.142"/>
+  <node id="1020" version="1" lat="49.780" lon="6.140"/>
+  <node id="1021" version="1" lat="49.780" lon="6.143"/>
+  <node id="1022" version="1" lat="49.782" lon="6.143"/>
+  <node id="1023" version="1" lat="49.782" lon="6.140"/>
+  <node id="1024" version="1" lat="49.781" lon="6.141"/>
+  <node id="1025" version="1" lat="49.781" lon="6.142"/>
+  <node id="1030" version="1" lat="49.761" lon="6.120"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -489,6 +510,65 @@
     <nd ref="990"/><nd ref="113"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="230000"/>
+  </way>
+
+  <!-- Intra-grid HVDC corridor (ways 2066+2067: grid_400 <-> grid_400) & inter-grid HVDC (way 2068: grid_400 <-> grid_115) -->
+  <way id="2060" version="1">
+    <nd ref="1000"/><nd ref="1001"/><nd ref="1002"/><nd ref="1003"/><nd ref="1000"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="converter"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="name" v="Test HVDC Converter A"/>
+  </way>
+  <way id="2061" version="1">
+    <nd ref="1010"/><nd ref="1011"/><nd ref="1012"/><nd ref="1013"/><nd ref="1010"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="converter"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="name" v="Test HVDC Converter B"/>
+  </way>
+  <way id="2062" version="1">
+    <nd ref="1020"/><nd ref="1021"/><nd ref="1022"/><nd ref="1023"/><nd ref="1020"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="converter"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="name" v="Test HVDC Converter C"/>
+  </way>
+  <way id="2063" version="1">
+    <nd ref="103"/><nd ref="1004"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="400000"/>
+  </way>
+  <way id="2064" version="1">
+    <nd ref="103"/><nd ref="1014"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="400000"/>
+  </way>
+  <way id="2065" version="1">
+    <nd ref="113"/><nd ref="1024"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+  <way id="2066" version="1">
+    <nd ref="1005"/><nd ref="1030"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="frequency" v="0"/>
+    <tag k="name" v="Test Intra-Grid HVDC Overhead"/>
+  </way>
+  <way id="2067" version="1">
+    <nd ref="1030"/><nd ref="1015"/>
+    <tag k="power" v="cable"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="frequency" v="0"/>
+    <tag k="name" v="Test Intra-Grid HVDC Cable"/>
+  </way>
+  <way id="2068" version="1">
+    <nd ref="1016"/><nd ref="1025"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="frequency" v="0"/>
+    <tag k="name" v="Test Inter-Grid HVDC Tie"/>
   </way>
 
   <!-- Relations -->

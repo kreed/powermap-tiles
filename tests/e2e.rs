@@ -707,7 +707,36 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     .fetch_optional(&pool)
     .await
     .expect("query power_grid_membership for HVDC way 2003");
-    assert!(grid_dc.is_none(), "HVDC way 2003 must not have a grid_id");
+    assert!(
+        grid_dc.is_none(),
+        "unconnected HVDC way 2003 must not have a grid_id"
+    );
+
+    // Post-solve intra-grid HVDC tagging: ways 2066+2067 connect Converter A (grid_400)
+    // to Converter B (grid_400), so both receive grid_400; way 2068 connects Converter B
+    // (grid_400) to Converter C (grid_115), so it stays untagged and does not merge grids.
+    for (wid, expected, label) in [
+        (
+            2066_i64,
+            Some(grid_400.as_str()),
+            "intra-grid HVDC overhead",
+        ),
+        (2067_i64, Some(grid_400.as_str()), "intra-grid HVDC cable"),
+        (2068_i64, None, "inter-grid HVDC tie"),
+    ] {
+        let g: Option<String> = sqlx::query_scalar(
+            "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = $1",
+        )
+        .bind(wid)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            g.as_deref(),
+            expected,
+            "{label} (way {wid}) got unexpected grid_id"
+        );
+    }
 
     let stats_count: i64 = sqlx::query_scalar("SELECT count(*) FROM power_grid_stats")
         .fetch_one(&pool)
