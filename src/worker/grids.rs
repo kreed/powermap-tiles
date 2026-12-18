@@ -1892,8 +1892,11 @@ pub(crate) async fn fetch_grid_graph(
     // 3. Fetch safe AC substation polygons touching >=40 kV AC endpoints.
     //    Probe power_polygon from line start/end points (tiny 30m bboxes instead of
     //    full line bboxes), and disable coarse polygon bridging whenever a yard has
-    //    mapped internal wiring (any active line/cable with both endpoints inside the
-    //    polygon, or any intersecting busbar/bay) or any normally-open barrier.
+    //    mapped internal wiring (an intersecting busbar/bay, a >=40 kV line/cable
+    //    entirely covered by the polygon, or any normally-open line/barrier).
+    //    Requiring >=40 kV + full containment for unlabeled lines avoids false
+    //    positives from untagged internal lines or exterior transmission loopbacks
+    //    whose endpoints re-enter the same coarse yard.
     let sub_rows = sqlx::query(
         "WITH bulk_endpoints AS (
              SELECT l.osm_id, true AS is_start, ST_StartPoint(l.geom) AS pt
@@ -1951,8 +1954,8 @@ pub(crate) async fn fetch_grid_graph(
                        COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
                        OR b.normally_open
                        OR (
-                           ST_Covers(s.geom, ST_StartPoint(b.geom))
-                           AND ST_Covers(s.geom, ST_EndPoint(b.geom))
+                           b.max_voltage >= $1
+                           AND ST_Covers(s.geom, b.geom)
                        )
                    )
              )
