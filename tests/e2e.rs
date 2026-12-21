@@ -1092,9 +1092,14 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
     assert_eq!(unlabeled_join_summary.pending_high_signal, 1);
     assert_eq!(unlabeled_join_summary.pending_barriers, 0);
 
-    // 3b. Topological mid-air crossing rejection: a line whose geometry crosses grid_115
-    //     (way 2002) in mid-span without sharing a node in planet_osm_ways must be pruned,
-    //     while sharing a node with way 2002 must promote it.
+    // 3b. Topological mid-air crossing rejection: a line anchored to single-grid node 807
+    //     (way 2025, grid_400) whose geometry crosses grid_115 (way 2002) in mid-span without
+    //     sharing a node in planet_osm_ways must be pruned, while sharing node 112 with way 2002
+    //     must promote it.
+    sqlx::query("DELETE FROM power_line WHERE osm_id = 990010")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM power_grid_dirty")
         .execute(&pool)
         .await
@@ -1103,8 +1108,22 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
         "INSERT INTO power_line (
              osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
          )
-         SELECT 990014, 'line', false, false, false, ARRAY[400000], 400000, false, geom
-         FROM power_line WHERE osm_id = 2001",
+         SELECT
+             990014,
+             'line',
+             false,
+             false,
+             false,
+             ARRAY[400000],
+             400000,
+             false,
+             ST_MakeLine(ARRAY[
+                 ST_EndPoint(a.geom),
+                 ST_LineInterpolatePoint(b.geom, 0.5),
+                 ST_Translate(ST_LineInterpolatePoint(b.geom, 0.5), 1000, 0)
+             ])
+         FROM power_line a, power_line b
+         WHERE a.osm_id = 2025 AND b.osm_id = 2002",
     )
     .execute(&pool)
     .await
@@ -1118,7 +1137,7 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
     .expect("label 990014 on grid_400");
     sqlx::query(
         "INSERT INTO planet_osm_ways (id, nodes, tags)
-         VALUES (990014, ARRAY[101::bigint, 999999::bigint], '{}'::jsonb)",
+         VALUES (990014, ARRAY[807::bigint, 999999::bigint], '{}'::jsonb)",
     )
     .execute(&pool)
     .await
@@ -1141,7 +1160,7 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
     assert_eq!(crossing_summary.pending_high_signal, 0);
 
     sqlx::query(
-        "UPDATE planet_osm_ways SET nodes = ARRAY[101::bigint, 112::bigint] WHERE id = 990014",
+        "UPDATE planet_osm_ways SET nodes = ARRAY[807::bigint, 112::bigint] WHERE id = 990014",
     )
     .execute(&pool)
     .await
