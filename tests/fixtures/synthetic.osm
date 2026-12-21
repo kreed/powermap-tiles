@@ -193,6 +193,14 @@
     <tag k="power" v="tower"/>
   </node>
   <node id="1051" version="1" lat="49.7538" lon="6.201"/>
+  <!-- Transition substation (way 2075) carrying grid_400 (2076->2077) and grid_115 (2078) without bridging -->
+  <node id="1060" version="1" lat="49.770" lon="6.260"/>
+  <node id="1061" version="1" lat="49.770" lon="6.263"/>
+  <node id="1062" version="1" lat="49.772" lon="6.263"/>
+  <node id="1063" version="1" lat="49.772" lon="6.260"/>
+  <node id="1064" version="1" lat="49.771" lon="6.261"/>
+  <node id="1065" version="1" lat="49.775" lon="6.261"/>
+  <node id="1066" version="1" lat="49.771" lon="6.262"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -611,6 +619,30 @@
     <nd ref="1049"/><nd ref="1050"/><nd ref="1051"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="138000"/>
+  </way>
+
+  <!-- Transition substation (way 2075): non-bridging, tagged with both touching AC grids in secondary pass -->
+  <way id="2075" version="1">
+    <nd ref="1060"/><nd ref="1061"/><nd ref="1062"/><nd ref="1063"/><nd ref="1060"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="transition"/>
+    <tag k="voltage" v="115000"/>
+    <tag k="name" v="Test Cable Transition Station"/>
+  </way>
+  <way id="2076" version="1">
+    <nd ref="103"/><nd ref="1064"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+  <way id="2077" version="1">
+    <nd ref="1064"/><nd ref="1065"/>
+    <tag k="power" v="cable"/>
+    <tag k="voltage" v="115000"/>
+  </way>
+  <way id="2078" version="1">
+    <nd ref="113"/><nd ref="1066"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="115000"/>
   </way>
 
   <!-- Relations -->
