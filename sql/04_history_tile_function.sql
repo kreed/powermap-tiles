@@ -86,7 +86,8 @@ BEGIN
         SELECT
             l.osm_id, l.kind, l.line_subtype, l.location, l.construction, l.disused,
             l.max_voltage, l.voltages[1] AS voltage1, l.voltages[2] AS voltage2,
-            l.voltages[3] AS voltage3, cardinality(l.voltages) AS voltage_count,
+            l.voltages[3] AS voltage3, l.voltages[4] AS voltage4,
+            cardinality(l.voltages) AS voltage_count,
             l.voltage_pretty, l.frequency, l.is_dc, l.cables, l.circuits,
             l.name, l.ref, l.refs::text AS refs,
             l.operator, l.operator_wikidata, l.start_date, l.wikidata, l.wikipedia, l.website,
