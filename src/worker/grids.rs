@@ -1586,6 +1586,7 @@ pub(crate) struct GridGraph {
     pub has_slim_ways: bool,
     pub lines: Vec<BulkLine>,
     pub blocked_nodes: HashSet<i64>,
+    pub dc_blocked_nodes: HashSet<i64>,
     pub crossing_nodes: HashSet<i64>,
     pub substations: Vec<SubstationBridge>,
     pub circuits: Vec<CircuitRelation>,
@@ -1749,16 +1750,33 @@ pub(crate) async fn fetch_grid_graph(
     .await
     .context("materializing HVDC substation temp table")?;
 
-    // Collect converter nodes & converter building perimeter nodes, normally-open
-    // switch / jumper=no nodes, and ANY node (tagged power_point OR untagged way
-    // vertex) inside opaque converter substation yards.
-    let blocked_node_rows: Vec<i64> = if has_slim_ways {
+    // Collect explicit barrier nodes (converter nodes/building perimeters and
+    // normally-open switch / jumper=no nodes) plus, for the primary AC solve,
+    // ANY node (tagged power_point OR untagged AC way vertex) inside opaque
+    // converter substation yards. Keeping `dc_blocked_nodes` restricted to
+    // explicit barriers lets post-solve HVDC corridors stay continuous through
+    // DC filter/portal yards (`substation=converter`) on their way to the
+    // converter station.
+    let dc_blocked_node_rows: Vec<i64> = if has_slim_ways {
         sqlx::query_scalar(
             "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier
              UNION
-             SELECT nid FROM tmp_conv_barrier_nodes
-             UNION
-             SELECT pt.osm_id
+             SELECT nid FROM tmp_conv_barrier_nodes",
+        )
+        .fetch_all(&mut **conn)
+        .await
+        .context("fetching explicit HVDC barrier node IDs")?
+    } else {
+        sqlx::query_scalar("SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier")
+            .fetch_all(&mut **conn)
+            .await
+            .context("fetching explicit HVDC barrier node IDs")?
+    };
+    let dc_blocked_nodes: HashSet<i64> = dc_blocked_node_rows.into_iter().collect();
+
+    let conv_poly_node_rows: Vec<i64> = if has_slim_ways {
+        sqlx::query_scalar(
+            "SELECT pt.osm_id
              FROM tmp_conv_polys cp
              JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
              WHERE pt.osm_type = 'N'
@@ -1781,21 +1799,20 @@ pub(crate) async fn fetch_grid_graph(
         .bind(CORE_MIN_VOLTAGE)
         .fetch_all(&mut **conn)
         .await
-        .context("fetching converter barrier node IDs")?
+        .context("fetching opaque converter polygon barrier node IDs")?
     } else {
         sqlx::query_scalar(
-            "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier
-             UNION
-             SELECT pt.osm_id
+            "SELECT pt.osm_id
              FROM tmp_conv_polys cp
              JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
              WHERE pt.osm_type = 'N'",
         )
         .fetch_all(&mut **conn)
         .await
-        .context("fetching converter barrier node IDs")?
+        .context("fetching opaque converter polygon barrier node IDs")?
     };
-    let blocked_nodes: HashSet<i64> = blocked_node_rows.into_iter().collect();
+    let mut blocked_nodes = dc_blocked_nodes.clone();
+    blocked_nodes.extend(conv_poly_node_rows);
 
     let crossing_node_rows: Vec<i64> = if has_slim_ways {
         sqlx::query_scalar("SELECT osm_id FROM tmp_barrier_pts WHERE is_crossing")
@@ -2095,6 +2112,7 @@ pub(crate) async fn fetch_grid_graph(
         has_slim_ways,
         lines,
         blocked_nodes,
+        dc_blocked_nodes,
         crossing_nodes,
         substations,
         circuits,
@@ -2163,6 +2181,7 @@ async fn compute_and_store_grids_locked(
         has_slim_ways,
         lines,
         blocked_nodes,
+        dc_blocked_nodes,
         crossing_nodes,
         substations,
         circuits,
@@ -2670,7 +2689,7 @@ async fn compute_and_store_grids_locked(
         })
         .collect();
 
-    let hvdc_assignments = resolve_intra_grid_hvdc(&hvdc_lines, &blocked_nodes, &crossing_nodes);
+    let hvdc_assignments = resolve_intra_grid_hvdc(&hvdc_lines, &dc_blocked_nodes, &crossing_nodes);
     let hvdc_tagged = hvdc_assignments.len();
     if !hvdc_assignments.is_empty() {
         let hvdc_ids: Vec<i64> = hvdc_assignments.iter().map(|(id, _)| *id).collect();

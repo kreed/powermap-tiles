@@ -590,6 +590,7 @@ pub async fn trace_grid_seams(
         has_slim_ways: _,
         lines,
         blocked_nodes,
+        dc_blocked_nodes: _,
         crossing_nodes,
         substations,
         circuits,
