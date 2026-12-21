@@ -1954,7 +1954,11 @@ pub(crate) async fn fetch_grid_graph(
                  poly.osm_id,
                  poly.geom,
                  array_agg(e.osm_id ORDER BY e.osm_id, e.is_start) AS way_ids,
-                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start) AS way_is_start
+                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start) AS way_is_start,
+                 array_agg(e.osm_id ORDER BY e.osm_id, e.is_start)
+                     FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_ids,
+                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start)
+                     FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_is_start
              FROM bulk_endpoints e
              JOIN power_polygon poly
                ON poly.kind = 'substation'
@@ -1971,36 +1975,53 @@ pub(crate) async fn fetch_grid_graph(
                  WHERE ds.osm_type = poly.osm_type AND ds.osm_id = poly.osm_id
              )
              GROUP BY poly.osm_type, poly.osm_id, poly.geom
+         ),
+         sub_classified AS (
+             SELECT
+                 s.osm_type::text AS osm_type,
+                 s.osm_id,
+                 NOT EXISTS (
+                     SELECT 1 FROM power_line b
+                     WHERE b.kind IN ('line', 'cable')
+                       AND NOT b.disused
+                       AND NOT b.construction
+                       AND ST_Intersects(s.geom, b.geom)
+                       AND (
+                           COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
+                           OR b.normally_open
+                           OR (
+                               b.max_voltage >= $1
+                               AND ST_Covers(s.geom, b.geom)
+                           )
+                       )
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM tmp_barrier_pts bp
+                     WHERE bp.is_barrier
+                       AND (
+                           ST_Intersects(s.geom, bp.geom)
+                           OR (bp.kind = 'converter' AND ST_DWithin(s.geom, bp.geom, 30))
+                       )
+                 ) AS bridge_lines,
+                 s.way_ids,
+                 s.way_is_start,
+                 s.inner_way_ids,
+                 s.inner_way_is_start
+             FROM sub_hits s
          )
          SELECT
-             s.osm_type::text AS osm_type,
-             s.osm_id,
-             NOT EXISTS (
-                 SELECT 1 FROM power_line b
-                 WHERE b.kind IN ('line', 'cable')
-                   AND NOT b.disused
-                   AND NOT b.construction
-                   AND ST_Intersects(s.geom, b.geom)
-                   AND (
-                       COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
-                       OR b.normally_open
-                       OR (
-                           b.max_voltage >= $1
-                           AND ST_Covers(s.geom, b.geom)
-                       )
-                   )
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM tmp_barrier_pts bp
-                 WHERE bp.is_barrier
-                   AND (
-                       ST_Intersects(s.geom, bp.geom)
-                       OR (bp.kind = 'converter' AND ST_DWithin(s.geom, bp.geom, 30))
-                   )
-             ) AS bridge_lines,
-             s.way_ids,
-             s.way_is_start
-         FROM sub_hits s",
+             osm_type,
+             osm_id,
+             bridge_lines,
+             CASE
+                 WHEN NOT bridge_lines AND inner_way_ids IS NOT NULL THEN inner_way_ids
+                 ELSE way_ids
+             END AS way_ids,
+             CASE
+                 WHEN NOT bridge_lines AND inner_way_ids IS NOT NULL THEN inner_way_is_start
+                 ELSE way_is_start
+             END AS way_is_start
+         FROM sub_classified",
     )
     .bind(CORE_MIN_VOLTAGE)
     .fetch_all(&mut **conn)

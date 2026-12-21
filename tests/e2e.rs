@@ -772,6 +772,31 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "substation=transition 2075 should be labeled with both touching AC grids without bridging them"
     );
 
+    // Detailed substation 2079 (with internal busbar 2080 fed by grid_400 way 2081) must
+    // ignore unrelated grid_115 way 2082 terminating ~10 m outside its south fence.
+    let sub_2079: Option<(String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT grid_id, grid_ids FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2079",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sub_2079,
+        Some((grid_400.clone(), None)),
+        "detailed substation 2079 must only inherit grids from endpoints inside its polygon"
+    );
+    let grid_2082: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2082",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        grid_2082.as_deref(),
+        Some(grid_115.as_str()),
+        "exterior disconnected line 2082 must stay on grid_115"
+    );
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )

@@ -208,6 +208,16 @@
   <node id="1064" version="1" lat="49.771" lon="6.261"/>
   <node id="1065" version="1" lat="49.775" lon="6.261"/>
   <node id="1066" version="1" lat="49.771" lon="6.262"/>
+  <!-- Detailed substation (way 2079) fed internally by grid_400 (2080/2081) with an unrelated grid_115 line (2082) ending ~10m outside its south fence -->
+  <node id="1070" version="1" lat="49.770" lon="6.270"/>
+  <node id="1071" version="1" lat="49.770" lon="6.273"/>
+  <node id="1072" version="1" lat="49.772" lon="6.273"/>
+  <node id="1073" version="1" lat="49.772" lon="6.270"/>
+  <node id="1074" version="1" lat="49.771" lon="6.271"/>
+  <node id="1075" version="1" lat="49.771" lon="6.272"/>
+  <node id="1076" version="1" lat="49.76994" lon="6.2715">
+    <tag k="power" v="pole"/>
+  </node>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -657,6 +667,30 @@
     <nd ref="113"/><nd ref="1066"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="115000"/>
+  </way>
+
+  <!-- Detailed substation (way 2079) with internal grid_400 busbar/feed and an unrelated grid_115 pole ~10m outside the fence -->
+  <way id="2079" version="1">
+    <nd ref="1070"/><nd ref="1071"/><nd ref="1072"/><nd ref="1073"/><nd ref="1070"/>
+    <tag k="power" v="substation"/>
+    <tag k="voltage" v="138000"/>
+    <tag k="name" v="Detailed Single-Grid Yard"/>
+  </way>
+  <way id="2080" version="1">
+    <nd ref="1074"/><nd ref="1075"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="138000"/>
+  </way>
+  <way id="2081" version="1">
+    <nd ref="103"/><nd ref="1074"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="138000"/>
+  </way>
+  <way id="2082" version="1">
+    <nd ref="113"/><nd ref="1076"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="138000"/>
   </way>
 
   <!-- Relations -->
