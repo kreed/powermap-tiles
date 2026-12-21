@@ -195,103 +195,47 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
              FROM power_grid_dirty
              WHERE NOT high_signal
          ),
-         spatial_probes AS (
-             SELECT u.table_kind, u.osm_type, u.osm_id, (ST_Dump(u.geom)).geom AS probe_geom
+         touched AS (
+             -- Self membership (covers deleted/moved lines and dual-grid substations)
+             SELECT
+                 table_kind,
+                 osm_type,
+                 osm_id,
+                 osm_type::char(1) AS ref_type,
+                 osm_id            AS ref_id,
+                 false             AS is_line
+             FROM unclassified
+             WHERE table_kind IN ('L', 'G')
+             UNION
+             -- Active >=40 kV / DC lines within 50 m of captured (or live) line/substation geometry
+             SELECT
+                 u.table_kind,
+                 u.osm_type,
+                 u.osm_id,
+                 'W'::char(1),
+                 l.osm_id,
+                 true
              FROM unclassified u
-             WHERE u.table_kind IN ('L', 'G') AND u.geom IS NOT NULL
-             UNION ALL
-             SELECT u.table_kind, u.osm_type, u.osm_id, l.geom AS probe_geom
-             FROM unclassified u
-             JOIN power_line l ON u.table_kind = 'L' AND l.osm_id = u.osm_id
-             UNION ALL
-             SELECT u.table_kind, u.osm_type, u.osm_id, p.geom AS probe_geom
-             FROM unclassified u
-             JOIN power_polygon p
-               ON u.table_kind = 'G' AND p.osm_type = u.osm_type AND p.osm_id = u.osm_id
-         ),
-         spatial_line_hits AS (
-             SELECT DISTINCT
-                 sp.table_kind,
-                 sp.osm_type,
-                 sp.osm_id,
-                 l.osm_id        AS hit_way_id,
-                 l.is_dc         AS hit_is_dc,
-                 l.max_voltage   AS hit_max_voltage,
-                 l.normally_open AS hit_normally_open
-             FROM spatial_probes sp
+             LEFT JOIN power_line cur_l ON u.table_kind = 'L' AND cur_l.osm_id = u.osm_id
+             LEFT JOIN power_polygon cur_p
+               ON u.table_kind = 'G' AND cur_p.osm_type = u.osm_type AND cur_p.osm_id = u.osm_id
+             CROSS JOIN LATERAL ST_Dump(COALESCE(u.geom, cur_l.geom, cur_p.geom)) AS d
              JOIN power_line l
-               ON l.kind IN ('line', 'cable')
+               ON u.table_kind IN ('L', 'G')
+              AND l.kind IN ('line', 'cable')
               AND (l.max_voltage >= $1 OR l.is_dc)
               AND NOT l.disused
               AND NOT l.construction
-              AND ST_DWithin(l.geom, sp.probe_geom, $2)
-         ),
-         spatial_grids AS (
-             SELECT
-                 h.table_kind,
-                 h.osm_type,
-                 h.osm_id,
-                 unnest(COALESCE(m.grid_ids, ARRAY[m.grid_id])) AS gid
-             FROM spatial_line_hits h
-             JOIN power_grid_membership m
-               ON m.osm_type = 'W' AND m.osm_id = h.hit_way_id
+              AND ST_DWithin(l.geom, d.geom, $2)
              UNION
-             SELECT
-                 h.table_kind,
-                 h.osm_type,
-                 h.osm_id,
-                 unnest(COALESCE(sp.grid_ids, ARRAY[sp.grid_id])) AS gid
-             FROM spatial_line_hits h
-             JOIN power_grid_line_split sp
-               ON sp.osm_id = h.hit_way_id AND sp.grid_id IS NOT NULL
-             UNION
+             -- Circuit member ways (old + live)
              SELECT
                  u.table_kind,
                  u.osm_type,
                  u.osm_id,
-                 unnest(COALESCE(m.grid_ids, ARRAY[m.grid_id])) AS gid
-             FROM unclassified u
-             JOIN power_grid_membership m
-               ON u.table_kind IN ('L', 'G')
-              AND m.osm_type = u.osm_type::char(1)
-              AND m.osm_id = u.osm_id
-             UNION
-             SELECT
-                 u.table_kind,
-                 u.osm_type,
-                 u.osm_id,
-                 unnest(COALESCE(sp.grid_ids, ARRAY[sp.grid_id])) AS gid
-             FROM unclassified u
-             JOIN power_grid_line_split sp
-               ON u.table_kind = 'L'
-              AND sp.osm_id = u.osm_id
-              AND sp.grid_id IS NOT NULL
-         ),
-         spatial_unlabeled AS (
-             SELECT
-                 h.table_kind,
-                 h.osm_type,
-                 h.osm_id
-             FROM spatial_line_hits h
-             WHERE NOT h.hit_normally_open
-               AND h.hit_max_voltage >= $1
-               AND (NOT h.hit_is_dc OR (h.table_kind = 'L' AND h.hit_way_id = h.osm_id))
-               AND NOT EXISTS (
-                   SELECT 1 FROM power_grid_membership m
-                   WHERE m.osm_type = 'W' AND m.osm_id = h.hit_way_id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM power_grid_line_split sp
-                   WHERE sp.osm_id = h.hit_way_id AND sp.grid_id IS NOT NULL
-               )
-             GROUP BY h.table_kind, h.osm_type, h.osm_id
-         ),
-         circuit_ways AS (
-             SELECT DISTINCT
-                 u.table_kind,
-                 u.osm_type,
-                 u.osm_id,
-                 wid
+                 'W'::char(1),
+                 wid,
+                 true
              FROM unclassified u
              LEFT JOIN power_circuit c ON c.osm_id = u.osm_id
              CROSS JOIN LATERAL unnest(
@@ -299,108 +243,75 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
              ) AS wid
              WHERE u.table_kind = 'C'
          ),
-         circuit_grids AS (
-             SELECT
-                 cw.table_kind,
-                 cw.osm_type,
-                 cw.osm_id,
-                 unnest(COALESCE(m.grid_ids, ARRAY[m.grid_id])) AS gid
-             FROM circuit_ways cw
-             JOIN power_grid_membership m
-               ON m.osm_type = 'W' AND m.osm_id = cw.wid
-             UNION
-             SELECT
-                 cw.table_kind,
-                 cw.osm_type,
-                 cw.osm_id,
-                 unnest(COALESCE(sp.grid_ids, ARRAY[sp.grid_id])) AS gid
-             FROM circuit_ways cw
-             JOIN power_grid_line_split sp
-               ON sp.osm_id = cw.wid AND sp.grid_id IS NOT NULL
-         ),
-         circuit_unlabeled AS (
-             SELECT
-                 cw.table_kind,
-                 cw.osm_type,
-                 cw.osm_id
-             FROM circuit_ways cw
-             JOIN power_line l
-               ON l.osm_id = cw.wid
-              AND l.kind IN ('line', 'cable')
-              AND NOT l.is_dc
-              AND NOT l.disused
-              AND NOT l.construction
-              AND NOT l.normally_open
-              AND l.max_voltage >= $1
-             WHERE NOT EXISTS (
-                   SELECT 1 FROM power_grid_membership m
-                   WHERE m.osm_type = 'W' AND m.osm_id = cw.wid
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM power_grid_line_split sp
-                   WHERE sp.osm_id = cw.wid AND sp.grid_id IS NOT NULL
-               )
-             GROUP BY cw.table_kind, cw.osm_type, cw.osm_id
-         ),
-         all_grids AS (
-             SELECT table_kind, osm_type, osm_id, count(DISTINCT gid) AS n_grids
-             FROM (
-                 SELECT * FROM spatial_grids
-                 UNION
-                 SELECT * FROM circuit_grids
-             ) g
-             GROUP BY table_kind, osm_type, osm_id
-         ),
-         all_unlabeled AS (
-             SELECT table_kind, osm_type, osm_id FROM spatial_unlabeled
-             UNION
-             SELECT table_kind, osm_type, osm_id FROM circuit_unlabeled
-         ),
-         classified AS (
+         evaluated AS (
              SELECT
                  u.table_kind,
                  u.osm_type,
                  u.osm_id,
                  u.dirty_at,
                  (
-                     COALESCE(ag.n_grids, 0) >= 2
-                     OR (COALESCE(ag.n_grids, 0) >= 1 AND au.osm_id IS NOT NULL)
+                     count(DISTINCT g.gid) >= 2
+                     OR (
+                         count(DISTINCT g.gid) >= 1
+                         AND COALESCE(
+                             bool_or(
+                                 g.gid IS NULL
+                                 AND l.osm_id IS NOT NULL
+                                 AND NOT l.normally_open
+                                 AND l.max_voltage >= $1
+                                 AND (NOT l.is_dc OR (u.table_kind = 'L' AND l.osm_id = u.osm_id))
+                             ),
+                             false
+                         )
+                     )
                  ) AS is_high_signal
              FROM unclassified u
-             LEFT JOIN all_grids ag
-               ON ag.table_kind = u.table_kind
-              AND ag.osm_type = u.osm_type
-              AND ag.osm_id = u.osm_id
-             LEFT JOIN all_unlabeled au
-               ON au.table_kind = u.table_kind
-              AND au.osm_type = u.osm_type
-              AND au.osm_id = u.osm_id
+             LEFT JOIN touched t
+               ON t.table_kind = u.table_kind
+              AND t.osm_type = u.osm_type
+              AND t.osm_id = u.osm_id
+             LEFT JOIN power_line l
+               ON t.is_line
+              AND l.osm_id = t.ref_id
+              AND l.kind IN ('line', 'cable')
+              AND NOT l.disused
+              AND NOT l.construction
+             LEFT JOIN LATERAL (
+                 SELECT unnest(COALESCE(m.grid_ids, ARRAY[m.grid_id])) AS gid
+                 FROM power_grid_membership m
+                 WHERE m.osm_type = t.ref_type AND m.osm_id = t.ref_id
+                 UNION
+                 SELECT unnest(COALESCE(sp.grid_ids, ARRAY[sp.grid_id])) AS gid
+                 FROM power_grid_line_split sp
+                 WHERE t.ref_type = 'W' AND sp.osm_id = t.ref_id AND sp.grid_id IS NOT NULL
+             ) g ON true
+             GROUP BY u.table_kind, u.osm_type, u.osm_id, u.dirty_at
          ),
          promoted AS (
              UPDATE power_grid_dirty d
              SET high_signal = true
-             FROM classified c
-             WHERE c.is_high_signal
-               AND d.table_kind = c.table_kind
-               AND d.osm_type = c.osm_type
-               AND d.osm_id = c.osm_id
-             RETURNING d.table_kind, d.osm_type, d.osm_id
+             FROM evaluated e
+             WHERE e.is_high_signal
+               AND d.table_kind = e.table_kind
+               AND d.osm_type = e.osm_type
+               AND d.osm_id = e.osm_id
+             RETURNING 1
          ),
          pruned AS (
              DELETE FROM power_grid_dirty d
-             USING classified c
-             WHERE NOT c.is_high_signal
-               AND d.table_kind = c.table_kind
-               AND d.osm_type = c.osm_type
-               AND d.osm_id = c.osm_id
+             USING evaluated e
+             WHERE NOT e.is_high_signal
+               AND d.table_kind = e.table_kind
+               AND d.osm_type = e.osm_type
+               AND d.osm_id = e.osm_id
                AND NOT d.high_signal
-               AND d.dirty_at = c.dirty_at
-             RETURNING d.table_kind, d.osm_type, d.osm_id
+               AND d.dirty_at = e.dirty_at
+             RETURNING 1
          )
          SELECT
-             (SELECT count(*)::bigint FROM classified) AS evaluated,
-             (SELECT count(*)::bigint FROM promoted)   AS promoted,
-             (SELECT count(*)::bigint FROM pruned)     AS pruned",
+             (SELECT count(*)::bigint FROM evaluated) AS evaluated,
+             (SELECT count(*)::bigint FROM promoted)  AS promoted,
+             (SELECT count(*)::bigint FROM pruned)    AS pruned",
     )
     .bind(CORE_MIN_VOLTAGE)
     .bind(NEIGHBOR_RADIUS_METERS)
