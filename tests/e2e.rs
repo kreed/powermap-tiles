@@ -728,6 +728,50 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "coarse substation 2070 with untagged internal line & exterior loopback must report a single grid"
     );
 
+    // Transition substation 2075 must stay non-bridging (2076/2077 on grid_400, 2078 on grid_115)
+    // while still receiving grid_id/grid_ids in the non-bridging secondary attachment pass.
+    for (wid, expected, label) in [
+        (
+            2076_i64,
+            grid_400.as_str(),
+            "transition station grid_400 overhead",
+        ),
+        (
+            2077_i64,
+            grid_400.as_str(),
+            "transition station grid_400 cable",
+        ),
+        (
+            2078_i64,
+            grid_115.as_str(),
+            "transition station grid_115 line",
+        ),
+    ] {
+        let g: Option<String> = sqlx::query_scalar(
+            "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = $1",
+        )
+        .bind(wid)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            g.as_deref(),
+            Some(expected),
+            "{label} (way {wid}) got unexpected grid_id"
+        );
+    }
+    let sub_2075: Option<(String, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT grid_id, grid_ids FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2075",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sub_2075,
+        Some((expected_dual[0].clone(), Some(expected_dual.clone()))),
+        "substation=transition 2075 should be labeled with both touching AC grids without bridging them"
+    );
+
     let grid_dc: Option<String> = sqlx::query_scalar(
         "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2003",
     )
@@ -1074,7 +1118,9 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
     assert_eq!(single_grid_summary.pruned, 1);
     assert_eq!(single_grid_summary.pending_high_signal, 0);
 
-    // Remove grid membership so 990010 becomes an unlabeled >=40 kV line touching grid_400 (way 2001).
+    // Remove grid membership so 990010 becomes a newly added unlabeled >=40 kV line touching
+    // only grid_400 (way 2025): single-grid unlabeled additions must also be pruned so routine
+    // single-grid mapping does not trigger accelerated solves.
     sqlx::query("DELETE FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 990010")
         .execute(&pool)
         .await
@@ -1083,14 +1129,14 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
         .execute(&pool)
         .await
         .expect("unlabeled bulk line update on 990010");
-    let unlabeled_join_summary = classify_dirty_outbox(&pool)
+    let unlabeled_single_grid_summary = classify_dirty_outbox(&pool)
         .await
-        .expect("classify unlabeled bulk line touching grid_400");
-    assert_eq!(unlabeled_join_summary.evaluated, 1);
-    assert_eq!(unlabeled_join_summary.promoted, 1);
-    assert_eq!(unlabeled_join_summary.pruned, 0);
-    assert_eq!(unlabeled_join_summary.pending_high_signal, 1);
-    assert_eq!(unlabeled_join_summary.pending_barriers, 0);
+        .expect("classify unlabeled bulk line touching only grid_400");
+    assert_eq!(unlabeled_single_grid_summary.evaluated, 1);
+    assert_eq!(unlabeled_single_grid_summary.promoted, 0);
+    assert_eq!(unlabeled_single_grid_summary.pruned, 1);
+    assert_eq!(unlabeled_single_grid_summary.pending_high_signal, 0);
+    assert_eq!(unlabeled_single_grid_summary.pending_barriers, 0);
 
     // 3b. Topological mid-air crossing rejection: a line anchored to single-grid node 807
     //     (way 2025, grid_400) whose geometry crosses grid_115 (way 2002) in mid-span without

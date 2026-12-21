@@ -2444,6 +2444,37 @@ async fn compute_and_store_grids_locked(
     .await
     .context("attaching plant polygons to grids")?;
 
+    // Non-bridging attachment for cable transition substations (`substation=transition`):
+    // kept out of coarse Union-Find bridging so multi-circuit transition compounds never
+    // merge independent circuits, while still inheriting grid_id/grid_ids from the AC
+    // lines terminating in them.
+    sqlx::query(
+        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
+         SELECT
+             osm_type,
+             osm_id,
+             grids[1],
+             CASE WHEN cardinality(grids) > 1 THEN grids END
+         FROM (
+             SELECT
+                 p.osm_type,
+                 p.osm_id,
+                 array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
+             FROM tmp_labeled_line_endpoints e
+             JOIN power_polygon p
+               ON p.kind = 'substation'
+              AND COALESCE(p.substation, '') = 'transition'
+              AND NOT p.disused
+              AND NOT p.construction
+              AND ST_DWithin(p.geom, e.pt, 15)
+             GROUP BY p.osm_type, p.osm_id
+         ) q
+         ON CONFLICT (osm_type, osm_id) DO NOTHING",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("attaching transition substation polygons to grids")?;
+
     sqlx::query(
         "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
          SELECT
@@ -2461,7 +2492,7 @@ async fn compute_and_store_grids_locked(
                ON pt.kind IN ('substation', 'plant', 'generator')
               AND NOT pt.disused
               AND NOT pt.construction
-              AND COALESCE(pt.substation, '') NOT IN ('converter', 'traction', 'transition')
+              AND COALESCE(pt.substation, '') NOT IN ('converter', 'traction')
               AND ST_DWithin(pt.geom, e.pt, 30)
              WHERE NOT EXISTS (
                  SELECT 1 FROM power_grid_membership_stage ex

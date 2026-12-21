@@ -174,9 +174,13 @@ async fn has_slim_ways_table(pool: &PgPool) -> Result<bool> {
 }
 
 /// Classify pending `NOT high_signal` rows in `power_grid_dirty` using stateless
-/// Rule 1 (topological multi-grid touch or labeled-grid + unlabeled >=40 kV line
-/// touch), promote qualifying rows to `high_signal = true`, prune non-high-signal
-/// rows, and return current pending outbox counts and ages.
+/// Rule 1 (topological multi-grid touch: `>= 2` distinct existing `grid_id`s),
+/// promote qualifying rows to `high_signal = true`, prune non-high-signal rows,
+/// and return current pending outbox counts and ages.
+///
+/// Routine single-grid edits (including newly added unlabeled lines/busbars on a
+/// single grid) are pruned so the solver only accelerates on cross-grid seams,
+/// merges, multi-grid substations/circuits, and Rule 2 barriers.
 ///
 /// Topological adjacency mirrors `solve_grids`:
 /// - Dirty lines (`'L'`) match lines sharing an OSM node via `planet_osm_ways`
@@ -254,14 +258,13 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
                       AND ST_DWithin(p.geom, e.pt, $2)
                  ),
                  touched AS (
-                     -- Self membership (covers deleted/moved lines, unlabeled self, and dual-grid substations)
+                     -- Self membership (covers deleted/moved lines and dual-grid substations)
                      SELECT
                          table_kind,
                          osm_type,
                          osm_id,
-                         osm_type::char(1)    AS ref_type,
-                         osm_id               AS ref_id,
-                         (table_kind = 'L')   AS is_line
+                         osm_type::char(1) AS ref_type,
+                         osm_id            AS ref_id
                      FROM unclassified
                      WHERE table_kind IN ('L', 'G')
                      UNION
@@ -275,8 +278,7 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
                          s.osm_type,
                          s.osm_id,
                          s.sub_type::char(1),
-                         s.sub_id,
-                         false
+                         s.sub_id
                      FROM line_endpoint_subs s
                      UNION
                      SELECT
@@ -284,8 +286,7 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
                          s.osm_type,
                          s.osm_id,
                          'W'::char(1),
-                         l.osm_id,
-                         true
+                         l.osm_id
                      FROM line_endpoint_subs s
                      JOIN power_line l
                        ON l.kind IN ('line', 'cable')
@@ -304,8 +305,7 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
                          u.osm_type,
                          u.osm_id,
                          'W'::char(1),
-                         l.osm_id,
-                         true
+                         l.osm_id
                      FROM unclassified u
                      LEFT JOIN power_polygon cur_p
                        ON u.table_kind = 'G' AND cur_p.osm_type = u.osm_type AND cur_p.osm_id = u.osm_id
@@ -328,8 +328,7 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
                          u.osm_type,
                          u.osm_id,
                          'W'::char(1),
-                         wid,
-                         true
+                         wid
                      FROM unclassified u
                      LEFT JOIN power_circuit c ON c.osm_id = u.osm_id
                      CROSS JOIN LATERAL unnest(
@@ -343,34 +342,12 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
                          u.osm_type,
                          u.osm_id,
                          u.dirty_at,
-                         (
-                             count(DISTINCT g.gid) >= 2
-                             OR (
-                                 count(DISTINCT g.gid) >= 1
-                                 AND COALESCE(
-                                     bool_or(
-                                         g.gid IS NULL
-                                         AND l.osm_id IS NOT NULL
-                                         AND NOT l.normally_open
-                                         AND l.max_voltage >= $1
-                                         AND lower(trim(COALESCE(l.frequency, ''))) NOT IN ('0', '16.7', '16.67', '25', '50;60', '60;50')
-                                         AND (NOT l.is_dc OR (u.table_kind = 'L' AND l.osm_id = u.osm_id))
-                                     ),
-                                     false
-                                 )
-                             )
-                         ) AS is_high_signal
+                         (count(DISTINCT g.gid) >= 2) AS is_high_signal
                      FROM unclassified u
                      LEFT JOIN touched t
                        ON t.table_kind = u.table_kind
                       AND t.osm_type = u.osm_type
                       AND t.osm_id = u.osm_id
-                     LEFT JOIN power_line l
-                       ON t.is_line
-                      AND l.osm_id = t.ref_id
-                      AND l.kind IN ('line', 'cable')
-                      AND NOT l.disused
-                      AND NOT l.construction
                      LEFT JOIN LATERAL (
                          SELECT unnest(COALESCE(m.grid_ids, ARRAY[m.grid_id])) AS gid
                          FROM power_grid_membership m
@@ -414,7 +391,7 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
     let sql: &'static str = if has_slim_ways {
         classify_sql!(
             "-- Shared OSM node neighbors for live lines in planet_osm_ways (rejects mid-air crossings)
-             SELECT lg.table_kind, lg.osm_type, lg.osm_id, 'W'::char(1), l.osm_id, true
+             SELECT lg.table_kind, lg.osm_type, lg.osm_id, 'W'::char(1), l.osm_id
              FROM line_geoms lg
              JOIN planet_osm_ways w1 ON w1.id = lg.osm_id
              JOIN power_line l
@@ -426,7 +403,7 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
              JOIN planet_osm_ways w2 ON w2.id = l.osm_id AND w2.nodes && w1.nodes
              UNION
              -- Endpoint fallback for deleted lines (absent from planet_osm_ways)
-             SELECT e.table_kind, e.osm_type, e.osm_id, 'W'::char(1), l.osm_id, true
+             SELECT e.table_kind, e.osm_type, e.osm_id, 'W'::char(1), l.osm_id
              FROM line_endpoints e
              JOIN power_line l
                ON NOT EXISTS (SELECT 1 FROM planet_osm_ways w1 WHERE w1.id = e.osm_id)
@@ -439,7 +416,7 @@ pub async fn classify_dirty_outbox(pool: &PgPool) -> Result<DirtyOutboxSummary> 
     } else {
         classify_sql!(
             "-- Endpoint fallback on non-slim databases without planet_osm_ways
-             SELECT e.table_kind, e.osm_type, e.osm_id, 'W'::char(1), l.osm_id, true
+             SELECT e.table_kind, e.osm_type, e.osm_id, 'W'::char(1), l.osm_id
              FROM line_endpoints e
              JOIN power_line l
                ON l.kind IN ('line', 'cable')
