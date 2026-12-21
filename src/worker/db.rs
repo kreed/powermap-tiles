@@ -173,7 +173,8 @@ mod tests {
                 "02_lowzoom.sql",
                 "03_tile_function.sql",
                 "04_history_tile_function.sql",
-                "05_history_outbox.sql"
+                "05_history_outbox.sql",
+                "06_grid_outbox.sql"
             ]
         );
     }

@@ -61,6 +61,9 @@ worker:
   replicationIntervalSecs: 60
   lowzoomRefreshIntervalSecs: 900
   gridRefreshIntervalSecs: 21600
+  gridFastDebounceSecs: 120
+  gridFastMaxWaitSecs: 600
+  gridFastCooldownSecs: 900
   historySyncIntervalSecs: 300
   historyLowzoomRefreshIntervalSecs: 21600
   disableReplication: false
