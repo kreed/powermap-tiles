@@ -45,6 +45,12 @@ spec:
               value: {{ .Values.worker.lowzoomRefreshIntervalSecs | quote }}
             - name: GRID_REFRESH_INTERVAL_SECS
               value: {{ .Values.worker.gridRefreshIntervalSecs | quote }}
+            - name: GRID_FAST_DEBOUNCE_SECS
+              value: {{ .Values.worker.gridFastDebounceSecs | quote }}
+            - name: GRID_FAST_MAX_WAIT_SECS
+              value: {{ .Values.worker.gridFastMaxWaitSecs | quote }}
+            - name: GRID_FAST_COOLDOWN_SECS
+              value: {{ .Values.worker.gridFastCooldownSecs | quote }}
             - name: HISTORY_SYNC_INTERVAL_SECS
               value: {{ .Values.worker.historySyncIntervalSecs | quote }}
             - name: HISTORY_LOWZOOM_REFRESH_INTERVAL_SECS

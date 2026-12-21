@@ -1,4 +1,5 @@
 mod db;
+pub mod grid_outbox;
 pub mod grids;
 mod metrics;
 mod replication;
@@ -89,6 +90,30 @@ pub enum Command {
         #[arg(long, env = "GRID_REFRESH_INTERVAL_SECS", default_value_t = 21600)]
         grid_refresh_interval_secs: u64,
 
+        /// Quiet debounce window (seconds) after the last high-signal dirty edit before accelerated grid solve
+        #[arg(
+            long,
+            env = "GRID_FAST_DEBOUNCE_SECS",
+            default_value_t = grid_outbox::DEFAULT_FAST_DEBOUNCE_SECS
+        )]
+        grid_fast_debounce_secs: u64,
+
+        /// Maximum wait (seconds) from the first high-signal dirty edit before accelerated grid solve
+        #[arg(
+            long,
+            env = "GRID_FAST_MAX_WAIT_SECS",
+            default_value_t = grid_outbox::DEFAULT_FAST_MAX_WAIT_SECS
+        )]
+        grid_fast_max_wait_secs: u64,
+
+        /// Minimum cooldown (seconds) between accelerated grid solves (0 = accelerated trigger disabled)
+        #[arg(
+            long,
+            env = "GRID_FAST_COOLDOWN_SECS",
+            default_value_t = grid_outbox::DEFAULT_FAST_COOLDOWN_SECS
+        )]
+        grid_fast_cooldown_secs: u64,
+
         /// Interval between continuous history outbox sync passes in seconds (0 = disabled)
         #[arg(long, env = "HISTORY_SYNC_INTERVAL_SECS", default_value_t = 300)]
         history_sync_interval_secs: u64,
@@ -162,6 +187,85 @@ pub enum Command {
 
 fn require_database_url(database_url: Option<&str>) -> Result<&str> {
     database_url.context("--database-url / DATABASE_URL is required for this command")
+}
+
+async fn execute_worker_grid_pass(
+    client: &sqlx::PgPool,
+    metrics: &Metrics,
+    grid_fast_scheduler: &mut grid_outbox::GridFastScheduler,
+    grid_tick: &mut tokio::time::Interval,
+    accelerated: bool,
+) {
+    match grids::try_compute_and_store_grids(client).await {
+        Ok(Some(summary)) => {
+            metrics.grid_refresh_total.fetch_add(1, Ordering::Relaxed);
+            if accelerated {
+                metrics
+                    .grid_accelerated_refresh_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            metrics
+                .grid_refresh_duration_ms
+                .store(summary.elapsed_ms, Ordering::Relaxed);
+            metrics
+                .grid_seed_collisions
+                .store(summary.collisions as u64, Ordering::Relaxed);
+            grid_fast_scheduler.record_run(Instant::now());
+            grid_tick.reset();
+            if let Ok(remaining) = grid_outbox::pending_high_signal_count(client).await {
+                metrics.grid_dirty_count.store(remaining, Ordering::Relaxed);
+            }
+            if let Err(err) = db::refresh_lowzoom(client).await {
+                warn!(%err, "lowzoom refresh after grid pass failed");
+            }
+        }
+        Ok(None) => {
+            // Another session holds the advisory lock; retry on a later tick.
+        }
+        Err(err) => {
+            warn!(%err, accelerated, "synchronous grid pass failed; will retry on next tick");
+        }
+    }
+}
+
+async fn check_grid_outbox_and_maybe_run(
+    client: &sqlx::PgPool,
+    metrics: &Metrics,
+    grid_fast_cfg: grid_outbox::GridFastConfig,
+    grid_fast_scheduler: &mut grid_outbox::GridFastScheduler,
+    grid_tick: &mut tokio::time::Interval,
+) {
+    match grid_outbox::classify_dirty_outbox(client).await {
+        Ok(summary) => {
+            metrics
+                .grid_dirty_count
+                .store(summary.pending_high_signal, Ordering::Relaxed);
+            if summary.promoted > 0 || summary.pruned > 0 {
+                info!(
+                    evaluated = summary.evaluated,
+                    promoted = summary.promoted,
+                    pruned = summary.pruned,
+                    pending_high_signal = summary.pending_high_signal,
+                    pending_barriers = summary.pending_barriers,
+                    "classified power_grid_dirty outbox"
+                );
+            }
+            if grid_fast_scheduler.should_trigger(grid_fast_cfg, &summary, Instant::now()) {
+                info!(
+                    pending_high_signal = summary.pending_high_signal,
+                    pending_barriers = summary.pending_barriers,
+                    oldest_age_secs = ?summary.oldest_high_signal_age_secs,
+                    newest_age_secs = ?summary.newest_high_signal_age_secs,
+                    "triggering accelerated synchronous grid pass"
+                );
+                execute_worker_grid_pass(client, metrics, grid_fast_scheduler, grid_tick, true)
+                    .await;
+            }
+        }
+        Err(err) => {
+            warn!(%err, "failed to classify power_grid_dirty outbox");
+        }
+    }
 }
 
 pub async fn run(cli: CliArgs) -> Result<()> {
@@ -266,6 +370,9 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             replication_interval_secs,
             lowzoom_refresh_interval_secs,
             grid_refresh_interval_secs,
+            grid_fast_debounce_secs,
+            grid_fast_max_wait_secs,
+            grid_fast_cooldown_secs,
             history_sync_interval_secs,
             history_lowzoom_refresh_interval_secs,
             disable_replication,
@@ -411,6 +518,9 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                     .history_dirty_count
                     .store(pending, Ordering::Relaxed);
             }
+            if let Ok(pending) = grid_outbox::pending_high_signal_count(&client).await {
+                metrics.grid_dirty_count.store(pending, Ordering::Relaxed);
+            }
 
             metrics.ready.store(true, Ordering::Relaxed);
             info!("worker ready");
@@ -429,6 +539,17 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             lowzoom_tick.tick().await; // skip immediate tick; SQL just created/populated the matview
 
             let grid_enabled = grid_refresh_interval_secs > 0;
+            let grid_fast_cfg = grid_outbox::GridFastConfig {
+                debounce: Duration::from_secs(grid_fast_debounce_secs),
+                max_wait: Duration::from_secs(grid_fast_max_wait_secs),
+                cooldown: Duration::from_secs(grid_fast_cooldown_secs),
+            };
+            let grid_fast_enabled = grid_enabled && grid_fast_cfg.is_enabled();
+            let mut grid_fast_scheduler = grid_outbox::GridFastScheduler::new();
+            let mut grid_fast_tick =
+                tokio::time::interval(Duration::from_secs(grid_outbox::FAST_CHECK_INTERVAL_SECS));
+            grid_fast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             let mut grid_tick =
                 tokio::time::interval(Duration::from_secs(grid_refresh_interval_secs.max(1)));
             grid_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -474,19 +595,24 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         break;
                     }
                     _ = grid_tick.tick(), if grid_enabled && replication_caught_up => {
-                        match grids::compute_and_store_grids(&client).await {
-                            Ok(summary) => {
-                                metrics.grid_refresh_total.fetch_add(1, Ordering::Relaxed);
-                                metrics.grid_refresh_duration_ms.store(summary.elapsed_ms, Ordering::Relaxed);
-                                metrics.grid_seed_collisions.store(summary.collisions as u64, Ordering::Relaxed);
-                                if let Err(err) = db::refresh_lowzoom(&client).await {
-                                    warn!(%err, "lowzoom refresh after grid pass failed");
-                                }
-                            }
-                            Err(err) => {
-                                warn!(%err, "synchronous grid pass failed; will retry on next tick");
-                            }
-                        }
+                        execute_worker_grid_pass(
+                            &client,
+                            &metrics,
+                            &mut grid_fast_scheduler,
+                            &mut grid_tick,
+                            false,
+                        )
+                        .await;
+                    }
+                    _ = grid_fast_tick.tick(), if grid_fast_enabled && replication_caught_up => {
+                        check_grid_outbox_and_maybe_run(
+                            &client,
+                            &metrics,
+                            grid_fast_cfg,
+                            &mut grid_fast_scheduler,
+                            &mut grid_tick,
+                        )
+                        .await;
                     }
                     _ = history_sync_tick.tick(), if history_sync_enabled && replication_caught_up => {
                         if !history_indexes_ensured {
@@ -614,6 +740,16 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                                         warn!(%err, %target_server, "failed to switch replication server after catch-up");
                                     }
                                 }
+                                if grid_fast_enabled && replication_caught_up {
+                                    check_grid_outbox_and_maybe_run(
+                                        &client,
+                                        &metrics,
+                                        grid_fast_cfg,
+                                        &mut grid_fast_scheduler,
+                                        &mut grid_tick,
+                                    )
+                                    .await;
+                                }
                             }
                             Err(err) => {
                                 metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -683,6 +819,49 @@ mod tests {
             Command::History(crate::history::CliArgs {
                 command: crate::history::Command::Extract { .. }
             })
+        ));
+    }
+
+    #[test]
+    fn parses_grid_fast_schedule_flags() {
+        let defaults = Cli::try_parse_from([
+            "powermap-worker",
+            "--database-url",
+            "postgres://u:p@h/db",
+            "run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            defaults.args.command,
+            Command::Run {
+                grid_fast_debounce_secs: grid_outbox::DEFAULT_FAST_DEBOUNCE_SECS,
+                grid_fast_max_wait_secs: grid_outbox::DEFAULT_FAST_MAX_WAIT_SECS,
+                grid_fast_cooldown_secs: grid_outbox::DEFAULT_FAST_COOLDOWN_SECS,
+                ..
+            }
+        ));
+
+        let custom = Cli::try_parse_from([
+            "powermap-worker",
+            "--database-url",
+            "postgres://u:p@h/db",
+            "run",
+            "--grid-fast-debounce-secs",
+            "60",
+            "--grid-fast-max-wait-secs",
+            "300",
+            "--grid-fast-cooldown-secs",
+            "0",
+        ])
+        .unwrap();
+        assert!(matches!(
+            custom.args.command,
+            Command::Run {
+                grid_fast_debounce_secs: 60,
+                grid_fast_max_wait_secs: 300,
+                grid_fast_cooldown_secs: 0,
+                ..
+            }
         ));
     }
 }

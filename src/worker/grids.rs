@@ -10,7 +10,12 @@ use tracing::{info, warn};
 /// `flex/power.lua` and `power_line_40kv_idx`. Keeping <40 kV and untagged
 /// lines in the non-bridging secondary pass avoids distribution feeders
 /// bridging distinct interconnections.
-const CORE_MIN_VOLTAGE: i32 = 40_000;
+pub(crate) const CORE_MIN_VOLTAGE: i32 = 40_000;
+
+/// Session-level Postgres advisory lock key ("PMGRIDSL" in ASCII) ensuring
+/// worker scheduled/accelerated runs and manual `compute-grids` CLI runs
+/// never execute concurrently.
+pub const GRID_SOLVE_ADVISORY_LOCK_KEY: i64 = 0x504D_4752_4944_534C;
 
 /// Minimum corridor length (km) for an unseeded connected component to receive
 /// a deterministic `#<osm_id>` grid identifier (drops isolated substation busbar stubs).
@@ -2099,13 +2104,60 @@ pub(crate) async fn fetch_grid_graph(
 /// Compute synchronous AC grid membership from live PostGIS tables and
 /// atomically diff-upsert `power_grid_membership` and `power_grid_stats`
 /// without taking ACCESS EXCLUSIVE locks on Martin's read tables.
-pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
-    let start = Instant::now();
-
+///
+/// Acquires a session-level Postgres advisory lock (`GRID_SOLVE_ADVISORY_LOCK_KEY`)
+/// so manual CLI runs and worker scheduled/accelerated runs never overlap.
+/// Returns `Ok(None)` immediately if another session currently holds the lock.
+pub async fn try_compute_and_store_grids(pool: &PgPool) -> Result<Option<GridRunSummary>> {
     let mut conn = pool
         .acquire()
         .await
         .context("acquiring connection for grid computation")?;
+
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
+        .fetch_one(&mut *conn)
+        .await
+        .context("acquiring grid solver advisory lock")?;
+    if !locked {
+        info!("another compute-grids pass holds the advisory lock; skipping");
+        return Ok(None);
+    }
+
+    let result = compute_and_store_grids_locked(&mut conn).await;
+
+    if result.is_err() {
+        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+    }
+    let unlock_res = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
+        .execute(&mut *conn)
+        .await;
+    if let Err(err) = unlock_res {
+        warn!(%err, "failed to release grid solver advisory lock; closing connection");
+        let _ = conn.close().await;
+    }
+
+    result.map(Some)
+}
+
+/// Like [`try_compute_and_store_grids`], but returns an error if another
+/// session already holds the solver advisory lock.
+pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
+    try_compute_and_store_grids(pool)
+        .await?
+        .context("another compute-grids pass is already running")
+}
+
+async fn compute_and_store_grids_locked(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+) -> Result<GridRunSummary> {
+    let start = Instant::now();
+
+    let solve_started_at: String = sqlx::query_scalar("SELECT now()::text")
+        .fetch_one(&mut **conn)
+        .await
+        .context("capturing grid solve start timestamp")?;
 
     let GridGraph {
         has_slim_ways,
@@ -2114,7 +2166,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
         crossing_nodes,
         substations,
         circuits,
-    } = fetch_grid_graph(&mut conn).await?;
+    } = fetch_grid_graph(conn).await?;
 
     let fetch_ms = start.elapsed().as_millis();
     let solve_start = Instant::now();
@@ -2164,7 +2216,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
              max_voltage integer
          );",
     )
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("creating temp grid staging tables")?;
 
@@ -2248,7 +2300,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
                AND r.v_end > r.v_start
                AND r.v_end <= ST_NPoints(l.geom);",
         )
-        .execute(&mut *conn)
+        .execute(&mut **conn)
         .await
         .context("materializing split line geometries")?;
     }
@@ -2293,7 +2345,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          ANALYZE power_grid_line_split_stage;
          ANALYZE power_grid_stats_stage;",
     )
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("analyzing grid staging tables")?;
 
@@ -2333,7 +2385,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          ON CONFLICT (osm_type, osm_id) DO NOTHING",
     )
     .bind(CORE_MIN_VOLTAGE)
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("attaching secondary <40 kV lines to grids")?;
 
@@ -2362,7 +2414,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          CREATE INDEX ON tmp_labeled_line_endpoints USING gist (pt);
          ANALYZE tmp_labeled_line_endpoints;",
     )
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("materializing labeled line endpoints for secondary attachment")?;
 
@@ -2388,7 +2440,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          ) q
          ON CONFLICT (osm_type, osm_id) DO NOTHING",
     )
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("attaching plant polygons to grids")?;
 
@@ -2419,7 +2471,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          ) q
          ON CONFLICT (osm_type, osm_id) DO NOTHING",
     )
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("attaching point substations, plants, and generators to grids")?;
 
@@ -2567,7 +2619,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     };
     let hvdc_rows = sqlx::query(hvdc_sql)
         .bind(CORE_MIN_VOLTAGE)
-        .fetch_all(&mut *conn)
+        .fetch_all(&mut **conn)
         .await
         .context("fetching HVDC corridors for post-solve grid tagging")?;
 
@@ -2600,27 +2652,27 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
         )
         .bind(&hvdc_ids)
         .bind(&hvdc_grids)
-        .execute(&mut *conn)
+        .execute(&mut **conn)
         .await
         .context("staging intra-grid HVDC line memberships")?;
     }
 
     let staged_members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM power_grid_membership_stage")
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut **conn)
             .await?;
     let staged_multi_grid_members: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM power_grid_membership_stage WHERE grid_ids IS NOT NULL",
     )
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut **conn)
     .await?;
     let staged_split_parts: i64 =
         sqlx::query_scalar("SELECT count(*) FROM power_grid_line_split_stage")
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut **conn)
             .await?;
     let staged_split_ways: i64 =
         sqlx::query_scalar("SELECT count(DISTINCT osm_id) FROM power_grid_line_split_stage")
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut **conn)
             .await?;
 
     // Diff-upsert inside a single transaction (zero ACCESS EXCLUSIVE lock, preserves table OID).
@@ -2670,9 +2722,21 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
              updated_at  = now();
          COMMIT;",
     )
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("swapping grid membership, splits, and stats")?;
+
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.power_grid_dirty') IS NOT NULL")
+        .fetch_one(&mut **conn)
+        .await
+        .unwrap_or(false)
+    {
+        sqlx::query("DELETE FROM power_grid_dirty WHERE dirty_at <= $1::timestamptz")
+            .bind(&solve_started_at)
+            .execute(&mut **conn)
+            .await
+            .context("draining processed power_grid_dirty rows")?;
+    }
 
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
@@ -2686,7 +2750,7 @@ pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
          ANALYZE power_grid_line_split;
          ANALYZE power_grid_stats;",
     )
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await
     .context("cleaning up temp tables and analyzing grid tables")?;
 

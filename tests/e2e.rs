@@ -900,3 +900,331 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "z11 power-polygon-outline missing grid_ids {expected_dual_mvt} for dual-grid substation 2016"
     );
 }
+
+#[tokio::test]
+async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
+    use powermap::worker::grid_outbox::{classify_dirty_outbox, pending_high_signal_count};
+    use powermap::worker::grids::{GRID_SOLVE_ADVISORY_LOCK_KEY, try_compute_and_store_grids};
+
+    let pool = connect().await;
+
+    // Look up existing fixture grid_ids for way 2001 (400 kV grid) and way 2033 (115 kV grid).
+    let grid_400: String = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2001",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("fixture way 2001 must have a grid_id");
+    let grid_115: String = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2033",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("fixture way 2033 must have a grid_id");
+    assert_ne!(
+        grid_400, grid_115,
+        "fixture ways 2001 and 2033 must be on distinct grids"
+    );
+
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .expect("clear power_grid_dirty");
+
+    // 1. Noise rejection: <40 kV line, minor_line, non-barrier tower, and pure metadata UPDATE
+    //    must not enqueue rows into power_grid_dirty.
+    sqlx::query(
+        "INSERT INTO power_line (
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
+         )
+         SELECT 990001, 'line', false, false, false, ARRAY[20000], 20000, false, geom
+         FROM power_line WHERE osm_id = 2001",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert <40 kV line");
+
+    sqlx::query(
+        "INSERT INTO power_line (
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
+         )
+         SELECT 990002, 'minor_line', false, false, false, ARRAY[110000], 110000, false, geom
+         FROM power_line WHERE osm_id = 2001",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert minor_line");
+
+    sqlx::query(
+        "INSERT INTO power_point (
+             osm_type, osm_id, kind, construction, disused, normally_open, is_dc, geom
+         ) VALUES (
+             'N', 990004, 'tower', false, false, false, false,
+             ST_Transform(ST_SetSRID(ST_MakePoint(6.13, 49.61), 4326), 3857)
+         )",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert non-barrier tower");
+
+    let dirty_after_noise: i64 = sqlx::query_scalar("SELECT count(*) FROM power_grid_dirty")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        dirty_after_noise, 0,
+        "noise inserts (<40 kV, minor_line, plain tower) must not enqueue into power_grid_dirty"
+    );
+
+    // Insert a >=40 kV line touching the isolated grid_400 stub (way 2025), clear outbox,
+    // then verify pure metadata UPDATE is ignored.
+    sqlx::query(
+        "INSERT INTO power_line (
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
+         )
+         SELECT
+             990010,
+             'line',
+             false,
+             false,
+             false,
+             ARRAY[230000],
+             230000,
+             false,
+             ST_MakeLine(ST_EndPoint(geom), ST_Translate(ST_EndPoint(geom), -100, -100))
+         FROM power_line WHERE osm_id = 2025",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert 230 kV test line");
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE power_line SET name = 'Metadata Only Rename' WHERE osm_id = 990010")
+        .execute(&pool)
+        .await
+        .expect("metadata-only update on 230 kV line");
+    let dirty_after_meta: i64 = sqlx::query_scalar("SELECT count(*) FROM power_grid_dirty")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        dirty_after_meta, 0,
+        "metadata-only UPDATE on power_line must not enqueue into power_grid_dirty"
+    );
+
+    // 2. Rule 2: Barrier / split primitives immediately enqueue as is_barrier=true, high_signal=true.
+    sqlx::query(
+        "INSERT INTO power_point (
+             osm_type, osm_id, kind, construction, disused, normally_open, line_management, is_dc, geom
+         ) VALUES
+             ('N', 990005, 'switch', false, false, true, NULL, false,
+              ST_Transform(ST_SetSRID(ST_MakePoint(0.01, 0.01), 4326), 3857)),
+             ('N', 990006, 'converter', false, false, false, NULL, false,
+              ST_Transform(ST_SetSRID(ST_MakePoint(0.02, 0.01), 4326), 3857)),
+             ('N', 990007, 'tower', false, false, false, 'cross', false,
+              ST_Transform(ST_SetSRID(ST_MakePoint(0.03, 0.01), 4326), 3857))",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert barrier points");
+
+    sqlx::query(
+        "INSERT INTO power_line (
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
+         )
+         SELECT 990008, 'line', false, false, true, ARRAY[20000], 20000, false, geom
+         FROM power_line WHERE osm_id = 2001",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert normally_open line");
+
+    let barrier_summary = classify_dirty_outbox(&pool)
+        .await
+        .expect("classify barrier outbox");
+    assert_eq!(barrier_summary.evaluated, 0);
+    assert_eq!(barrier_summary.pending_high_signal, 4);
+    assert_eq!(barrier_summary.pending_barriers, 4);
+
+    // 3. Rule 1a (spatial): Single-grid >=40 kV edit is pruned; unlabeled >=40 kV line near a grid is promoted.
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO power_grid_membership (osm_type, osm_id, grid_id) VALUES ('W', 990010, $1)",
+    )
+    .bind(&grid_400)
+    .execute(&pool)
+    .await
+    .expect("label 990010 on grid_400");
+
+    sqlx::query("UPDATE power_line SET max_voltage = 220000 WHERE osm_id = 990010")
+        .execute(&pool)
+        .await
+        .expect("single-grid voltage update on 990010");
+    let single_grid_summary = classify_dirty_outbox(&pool)
+        .await
+        .expect("classify single-grid line edit");
+    assert_eq!(single_grid_summary.evaluated, 1);
+    assert_eq!(single_grid_summary.promoted, 0);
+    assert_eq!(single_grid_summary.pruned, 1);
+    assert_eq!(single_grid_summary.pending_high_signal, 0);
+
+    // Remove grid membership so 990010 becomes an unlabeled >=40 kV line touching grid_400 (way 2001).
+    sqlx::query("DELETE FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 990010")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE power_line SET max_voltage = 230000 WHERE osm_id = 990010")
+        .execute(&pool)
+        .await
+        .expect("unlabeled bulk line update on 990010");
+    let unlabeled_join_summary = classify_dirty_outbox(&pool)
+        .await
+        .expect("classify unlabeled bulk line touching grid_400");
+    assert_eq!(unlabeled_join_summary.evaluated, 1);
+    assert_eq!(unlabeled_join_summary.promoted, 1);
+    assert_eq!(unlabeled_join_summary.pruned, 0);
+    assert_eq!(unlabeled_join_summary.pending_high_signal, 1);
+    assert_eq!(unlabeled_join_summary.pending_barriers, 0);
+
+    // 4. Rule 1b (circuits): Single-grid circuit is pruned; multi-grid circuit is promoted.
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO power_circuit (
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, way_ids
+         ) VALUES
+             (990011, 'circuit', false, false, false, ARRAY[400000], 400000, false, ARRAY[2001::bigint, 2031::bigint]),
+             (990012, 'circuit', false, false, false, ARRAY[400000], 400000, false, ARRAY[2001::bigint, 2033::bigint])",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert single-grid and dual-grid circuits");
+
+    let circuit_summary = classify_dirty_outbox(&pool)
+        .await
+        .expect("classify circuit edits");
+    assert_eq!(circuit_summary.evaluated, 2);
+    assert_eq!(circuit_summary.promoted, 1);
+    assert_eq!(circuit_summary.pruned, 1);
+    assert_eq!(circuit_summary.pending_high_signal, 1);
+    let remaining_circuit: i64 = sqlx::query_scalar(
+        "SELECT osm_id FROM power_grid_dirty WHERE table_kind = 'C' AND high_signal",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("dual-grid circuit 990012 should remain high_signal");
+    assert_eq!(remaining_circuit, 990012);
+
+    // 5. Rule 1a (substation polygon): Dual-grid substation polygon is promoted.
+    //    Insert matching power_point first so parallel polygon/label invariant checks stay green.
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO power_point (
+             osm_type, osm_id, kind, construction, disused, normally_open, is_dc, geom
+         )
+         SELECT 'W', 990013, 'substation', false, false, false, false, ST_StartPoint(geom)
+         FROM power_line WHERE osm_id = 2001",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert label point for dual-grid substation");
+    sqlx::query(
+        "INSERT INTO power_polygon (
+             osm_type, osm_id, kind, construction, disused, geom
+         )
+         SELECT
+             'W',
+             990013,
+             'substation',
+             false,
+             false,
+             ST_Multi(ST_Buffer(ST_MakeLine(ST_StartPoint(a.geom), ST_StartPoint(b.geom)), 20))
+         FROM power_line a, power_line b
+         WHERE a.osm_id = 2001 AND b.osm_id = 2033",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert dual-grid substation polygon");
+
+    let sub_summary = classify_dirty_outbox(&pool)
+        .await
+        .expect("classify dual-grid substation");
+    assert_eq!(sub_summary.evaluated, 1);
+    assert_eq!(sub_summary.promoted, 1);
+    assert_eq!(sub_summary.pending_high_signal, 1);
+
+    // Clean up all synthetic live rows (deleting barrier points keeps high-signal rows in power_grid_dirty).
+    sqlx::query("DELETE FROM power_polygon WHERE osm_type = 'W' AND osm_id = 990013")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM power_point WHERE osm_id IN (990004, 990005, 990006, 990007, 990013)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM power_line WHERE osm_id IN (990001, 990002, 990008, 990010)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM power_circuit WHERE osm_id IN (990011, 990012)")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert!(
+        pending_high_signal_count(&pool).await.unwrap() >= 1,
+        "expected pending high-signal dirty rows before solve"
+    );
+
+    // 6. Advisory lock prevents overlapping grid passes, and releasing it allows solve + outbox drain.
+    let mut lock_conn = pool
+        .acquire()
+        .await
+        .expect("acquire second connection for advisory lock test");
+    let got_lock: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
+        .fetch_one(&mut *lock_conn)
+        .await
+        .expect("acquire advisory lock");
+    assert!(got_lock, "test connection should acquire advisory lock");
+
+    let skipped = try_compute_and_store_grids(&pool)
+        .await
+        .expect("try_compute_and_store_grids while locked should not error");
+    assert!(
+        skipped.is_none(),
+        "try_compute_and_store_grids must return None when another session holds the advisory lock"
+    );
+
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
+        .execute(&mut *lock_conn)
+        .await
+        .expect("release advisory lock");
+    drop(lock_conn);
+
+    let solved = try_compute_and_store_grids(&pool)
+        .await
+        .expect("try_compute_and_store_grids after unlock should succeed");
+    assert!(
+        solved.is_some(),
+        "try_compute_and_store_grids should run once advisory lock is released"
+    );
+
+    assert_eq!(
+        pending_high_signal_count(&pool).await.unwrap(),
+        0,
+        "successful grid solve must drain power_grid_dirty up to solve start"
+    );
+}
