@@ -1092,6 +1092,71 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
     assert_eq!(unlabeled_join_summary.pending_high_signal, 1);
     assert_eq!(unlabeled_join_summary.pending_barriers, 0);
 
+    // 3b. Topological mid-air crossing rejection: a line whose geometry crosses grid_115
+    //     (way 2002) in mid-span without sharing a node in planet_osm_ways must be pruned,
+    //     while sharing a node with way 2002 must promote it.
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO power_line (
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
+         )
+         SELECT 990014, 'line', false, false, false, ARRAY[400000], 400000, false, geom
+         FROM power_line WHERE osm_id = 2001",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert crossing line 990014");
+    sqlx::query(
+        "INSERT INTO power_grid_membership (osm_type, osm_id, grid_id) VALUES ('W', 990014, $1)",
+    )
+    .bind(&grid_400)
+    .execute(&pool)
+    .await
+    .expect("label 990014 on grid_400");
+    sqlx::query(
+        "INSERT INTO planet_osm_ways (id, nodes, tags)
+         VALUES (990014, ARRAY[101::bigint, 999999::bigint], '{}'::jsonb)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert slim nodes for 990014");
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE power_line SET max_voltage = 380000 WHERE osm_id = 990014")
+        .execute(&pool)
+        .await
+        .expect("update crossing line 990014 without shared node on grid_115");
+    let crossing_summary = classify_dirty_outbox(&pool)
+        .await
+        .expect("classify mid-air crossing edit");
+    assert_eq!(crossing_summary.evaluated, 1);
+    assert_eq!(crossing_summary.promoted, 0);
+    assert_eq!(crossing_summary.pruned, 1);
+    assert_eq!(crossing_summary.pending_high_signal, 0);
+
+    sqlx::query(
+        "UPDATE planet_osm_ways SET nodes = ARRAY[101::bigint, 112::bigint] WHERE id = 990014",
+    )
+    .execute(&pool)
+    .await
+    .expect("connect 990014 to way 2002 node 112");
+    sqlx::query("UPDATE power_line SET max_voltage = 400000 WHERE osm_id = 990014")
+        .execute(&pool)
+        .await
+        .expect("update 990014 after sharing node with grid_115");
+    let shared_node_summary = classify_dirty_outbox(&pool)
+        .await
+        .expect("classify shared-node cross-grid edit");
+    assert_eq!(shared_node_summary.evaluated, 1);
+    assert_eq!(shared_node_summary.promoted, 1);
+    assert_eq!(shared_node_summary.pending_high_signal, 1);
+
     // 4. Rule 1b (circuits): Single-grid circuit is pruned; multi-grid circuit is promoted.
     sqlx::query("DELETE FROM power_grid_dirty")
         .execute(&pool)
@@ -1164,16 +1229,71 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
     assert_eq!(sub_summary.promoted, 1);
     assert_eq!(sub_summary.pending_high_signal, 1);
 
+    // 5b. Overhead flyover substation rejection: a substation touching grid_400's endpoint
+    //     plus the mid-span of grid_115 (way 2002, not terminating) must be pruned.
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO power_point (
+             osm_type, osm_id, kind, construction, disused, normally_open, is_dc, geom
+         )
+         SELECT 'W', 990015, 'substation', false, false, false, false, ST_EndPoint(geom)
+         FROM power_line WHERE osm_id = 2025",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert label point for flyover substation");
+    sqlx::query(
+        "INSERT INTO power_polygon (
+             osm_type, osm_id, kind, construction, disused, geom
+         )
+         SELECT
+             'W',
+             990015,
+             'substation',
+             false,
+             false,
+             ST_Multi(ST_Union(
+                 ST_Buffer(ST_EndPoint(a.geom), 20),
+                 ST_Buffer(ST_LineInterpolatePoint(b.geom, 0.25), 20)
+             ))
+         FROM power_line a, power_line b
+         WHERE a.osm_id = 2025 AND b.osm_id = 2002",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert flyover substation polygon");
+
+    let flyover_summary = classify_dirty_outbox(&pool)
+        .await
+        .expect("classify flyover substation");
+    assert_eq!(flyover_summary.evaluated, 1);
+    assert_eq!(flyover_summary.promoted, 0);
+    assert_eq!(flyover_summary.pruned, 1);
+    assert_eq!(flyover_summary.pending_high_signal, 0);
+
     // Clean up all synthetic live rows (deleting barrier points keeps high-signal rows in power_grid_dirty).
-    sqlx::query("DELETE FROM power_polygon WHERE osm_type = 'W' AND osm_id = 990013")
+    sqlx::query("DELETE FROM power_polygon WHERE osm_type = 'W' AND osm_id IN (990013, 990015)")
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM power_point WHERE osm_id IN (990004, 990005, 990006, 990007, 990013)")
+    sqlx::query(
+        "DELETE FROM power_point WHERE osm_id IN (990004, 990005, 990006, 990007, 990013, 990015)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM power_line WHERE osm_id IN (990001, 990002, 990008, 990010, 990014)")
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM power_line WHERE osm_id IN (990001, 990002, 990008, 990010)")
+    sqlx::query("DELETE FROM planet_osm_ways WHERE id = 990014")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 990014")
         .execute(&pool)
         .await
         .unwrap();
