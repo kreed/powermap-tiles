@@ -177,7 +177,14 @@
   <node id="1023" version="1" lat="49.782" lon="6.140"/>
   <node id="1024" version="1" lat="49.781" lon="6.141"/>
   <node id="1025" version="1" lat="49.781" lon="6.142"/>
-  <node id="1030" version="1" lat="49.761" lon="6.120"/>
+  <!-- DC-only filter/portal yard (way 2069) around portal node 1030 on intra-grid HVDC corridor (models HVDC Intermountain Delta DC yard) -->
+  <node id="1030" version="1" lat="49.761" lon="6.120">
+    <tag k="power" v="portal"/>
+  </node>
+  <node id="1031" version="1" lat="49.7605" lon="6.1195"/>
+  <node id="1032" version="1" lat="49.7605" lon="6.1205"/>
+  <node id="1033" version="1" lat="49.7615" lon="6.1205"/>
+  <node id="1034" version="1" lat="49.7615" lon="6.1195"/>
   <!-- Coarse substation (way 2070) with an untagged internal line (2073) and exterior 138 kV loopback (2074) -->
   <node id="1040" version="1" lat="49.750" lon="6.200"/>
   <node id="1041" version="1" lat="49.750" lon="6.206"/>
@@ -592,6 +599,13 @@
     <tag k="voltage" v="500000"/>
     <tag k="frequency" v="0"/>
     <tag k="name" v="Test Inter-Grid HVDC Tie"/>
+  </way>
+  <way id="2069" version="1">
+    <nd ref="1031"/><nd ref="1032"/><nd ref="1033"/><nd ref="1034"/><nd ref="1031"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="converter"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="name" v="Test HVDC DC Filter Yard"/>
   </way>
 
   <!-- Coarse substation with untagged internal line (2073) and exterior 138 kV loopback (2074): must still bridge 2071 & 2072 -->
