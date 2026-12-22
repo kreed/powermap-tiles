@@ -45,6 +45,16 @@
   <node id="302" version="1" lat="49.615" lon="6.138"/>
   <node id="303" version="1" lat="49.617" lon="6.138"/>
   <node id="304" version="1" lat="49.617" lon="6.135"/>
+  <!-- Closed-way traction substation (way 2083, HV/DC, hidden until z12) -->
+  <node id="1080" version="1" lat="49.624" lon="6.079"/>
+  <node id="1081" version="1" lat="49.624" lon="6.081"/>
+  <node id="1082" version="1" lat="49.626" lon="6.081"/>
+  <node id="1083" version="1" lat="49.626" lon="6.079"/>
+  <!-- Closed-way minor_distribution substation (way 2084, hidden until z12) -->
+  <node id="1084" version="1" lat="49.624" lon="6.084"/>
+  <node id="1085" version="1" lat="49.624" lon="6.086"/>
+  <node id="1086" version="1" lat="49.626" lon="6.086"/>
+  <node id="1087" version="1" lat="49.626" lon="6.084"/>
 
   <!-- Member node for type=site plant (relation 1002) -->
   <node id="401" version="1" lat="49.620" lon="6.140">
@@ -697,6 +707,25 @@
     <nd ref="113"/><nd ref="1076"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="138000"/>
+  </way>
+
+  <!-- Traction substation (HV + DC tagged, must stay hidden until z12 like minor_distribution) -->
+  <way id="2083" version="1">
+    <nd ref="1080"/><nd ref="1081"/><nd ref="1082"/><nd ref="1083"/><nd ref="1080"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="traction"/>
+    <tag k="voltage" v="220000;3000"/>
+    <tag k="frequency" v="0"/>
+    <tag k="name" v="Test Traction Substation"/>
+  </way>
+
+  <!-- Minor distribution substation (hidden until z12) -->
+  <way id="2084" version="1">
+    <nd ref="1084"/><nd ref="1085"/><nd ref="1086"/><nd ref="1087"/><nd ref="1084"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="minor_distribution"/>
+    <tag k="voltage" v="20000"/>
+    <tag k="name" v="Test Minor Distribution Substation"/>
   </way>
 
   <!-- Relations -->

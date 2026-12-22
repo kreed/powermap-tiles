@@ -330,6 +330,12 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(has_str(&pts_z5, "name", "Test 230kV Substation"));
     assert!(has_str(&pts_z5, "name", "Test Site Plant"));
     assert!(!has_str(&pts_z5, "name", "Horizon Solar Fixture"));
+    assert!(!has_str(&pts_z5, "name", "Test Traction Substation"));
+    assert!(!has_str(
+        &pts_z5,
+        "name",
+        "Test Minor Distribution Substation"
+    ));
 
     let (x7, y7) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 7);
     let mvt_z7 = fetch_tile(&pool, 7, x7, y7).await;
@@ -338,6 +344,8 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(has_int(&lines_z7, "max_voltage", 115_000));
     assert!(has_int(&lines_z7, "max_voltage", 40_000));
     assert!(has_bool(&lines_z7, "is_dc", true));
+    let pts_z7 = layer_features(&mvt_z7, "power-point");
+    assert!(!has_str(&pts_z7, "name", "Test Traction Substation"));
 
     // z8: full-metadata power_line (>= 40kV + DC) seamlessly continues from z7, plus >30 MW plants
     let (x8, y8) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 8);
@@ -350,24 +358,70 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(!has_str(&lines_z8, "name", "Test 20kV Minor Line"));
     let pts_z8 = layer_features(&mvt_z8, "power-point");
     assert!(has_str(&pts_z8, "name", "Horizon Solar Fixture"));
+    assert!(!has_str(&pts_z8, "name", "Test Traction Substation"));
+    assert!(!has_str(
+        &pts_z8,
+        "name",
+        "Test Minor Distribution Substation"
+    ));
+
+    // z10: traction & minor_distribution substations remain hidden
+    let (x10, y10) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 10);
+    let mvt_z10 = fetch_tile(&pool, 10, x10, y10).await;
+    let pts_z10 = layer_features(&mvt_z10, "power-point");
+    assert!(has_str(&pts_z10, "name", "Test 230kV Substation"));
+    assert!(!has_str(&pts_z10, "name", "Test Traction Substation"));
+    assert!(!has_str(
+        &pts_z10,
+        "name",
+        "Test Minor Distribution Substation"
+    ));
 
     // z11: power-polygon and power-polygon-outline layers appear with joined metadata
+    // (traction & minor_distribution substations stay hidden in both points and polygons until z12)
     let (x11, y11) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 11);
     let mvt_z11 = fetch_tile(&pool, 11, x11, y11).await;
+    let pts_z11 = layer_features(&mvt_z11, "power-point");
+    assert!(!has_str(&pts_z11, "name", "Test Traction Substation"));
+    assert!(!has_str(
+        &pts_z11,
+        "name",
+        "Test Minor Distribution Substation"
+    ));
     let polys_z11 = layer_features(&mvt_z11, "power-polygon");
     assert!(has_str(&polys_z11, "name", "Horizon Solar Fixture"));
     assert!(has_str(&polys_z11, "name", "Test 230kV Substation"));
     assert!(has_int(&polys_z11, "max_voltage", 230_000));
+    assert!(!has_str(&polys_z11, "name", "Test Traction Substation"));
+    assert!(!has_str(
+        &polys_z11,
+        "name",
+        "Test Minor Distribution Substation"
+    ));
     let outlines_z11 = layer_features(&mvt_z11, "power-polygon-outline");
     assert!(has_str(&outlines_z11, "outline_kind", "substation"));
     assert!(has_int(&outlines_z11, "outline_max_voltage", 230_000));
     assert!(has_str(&outlines_z11, "outline_kind", "plant"));
 
-    // z12: minor_line appears
+    // z12: minor_line, traction substations, and minor_distribution substations appear
     let (x12, y12) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 12);
     let mvt_z12 = fetch_tile(&pool, 12, x12, y12).await;
     let lines_z12 = layer_features(&mvt_z12, "power-line");
     assert!(has_str(&lines_z12, "name", "Test 20kV Minor Line"));
+    let pts_z12 = layer_features(&mvt_z12, "power-point");
+    assert!(has_str(&pts_z12, "name", "Test Traction Substation"));
+    assert!(has_str(
+        &pts_z12,
+        "name",
+        "Test Minor Distribution Substation"
+    ));
+    let polys_z12 = layer_features(&mvt_z12, "power-polygon");
+    assert!(has_str(&polys_z12, "name", "Test Traction Substation"));
+    assert!(has_str(
+        &polys_z12,
+        "name",
+        "Test Minor Distribution Substation"
+    ));
 
     // z13: tower appears, pole still hidden
     let (x13, y13) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 13);
