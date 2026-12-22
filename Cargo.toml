@@ -5,7 +5,7 @@ edition = "2024"
 description = "Bootstrap, minutely OSM replication, synchronous grid solver, and historical archive ETL for powermap"
 
 [features]
-e2e = ["dep:mvt-reader"]
+e2e = []
 
 [[bin]]
 name = "powermap"
@@ -16,7 +16,6 @@ anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 fs4 = "1"
-mvt-reader = { version = "2.5", optional = true }
 osmpbf = "0.3"
 sqlx = { version = "0.9", default-features = false, features = [
     "macros",
@@ -28,3 +27,6 @@ sqlx = { version = "0.9", default-features = false, features = [
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+mvt-reader = "2.5"
