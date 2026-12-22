@@ -94,6 +94,7 @@ pub struct ParsedPower {
     pub capacity: Option<i64>,
     pub capacity_pretty: Option<String>,
     pub substation: Option<String>,
+    pub compensator: Option<String>,
     pub name: Option<String>,
     pub ref_tag: Option<String>,
     pub refs: BTreeMap<String, String>,
@@ -310,6 +311,7 @@ where
     let mut gen_output: Option<&str> = None;
     let mut capacity_tag: Option<&str> = None;
     let mut substation: Option<&str> = None;
+    let mut compensator: Option<&str> = None;
     let mut transformer: Option<&str> = None;
     let mut name: Option<&str> = None;
     let mut ref_tag: Option<&str> = None;
@@ -341,6 +343,7 @@ where
             "generator:output:electricity" => gen_output = Some(v),
             "capacity" => capacity_tag = Some(v),
             "substation" => substation = Some(v),
+            "compensator" => compensator = Some(v),
             "transformer" => transformer = Some(v),
             "name" => name = Some(v),
             "ref" => ref_tag = Some(v),
@@ -422,6 +425,7 @@ where
         capacity,
         capacity_pretty,
         substation: trim_non_empty(substation).map(str::to_owned),
+        compensator: trim_non_empty(compensator).map(str::to_owned),
         name: trim_non_empty(name).map(str::to_owned),
         ref_tag: trim_non_empty(ref_tag).map(str::to_owned),
         refs,
@@ -475,6 +479,14 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(vft.kind, PowerKind::Converter);
+
+        let comp = parse_power_tags([
+            ("power", "compensator"),
+            ("compensator", "synchronous_condenser"),
+        ])
+        .unwrap();
+        assert_eq!(comp.kind, PowerKind::Compensator);
+        assert_eq!(comp.compensator.as_deref(), Some("synchronous_condenser"));
 
         let disused_flag = parse_power_tags([("power", "line"), ("disused", "yes")]).unwrap();
         assert_eq!(disused_flag.kind, PowerKind::Line);

@@ -42,6 +42,7 @@ local power_point = osm2pgsql.define_table({
     columns = {
         { column = 'kind',            type = 'text', not_null = true },
         { column = 'substation',      type = 'text' },
+        { column = 'compensator',     type = 'text' },
         { column = 'location',        type = 'text' },
         { column = 'construction',    type = 'bool', not_null = true },
         { column = 'disused',         type = 'bool', not_null = true },
@@ -384,6 +385,7 @@ local function build_point_row(kind, construction, disused, tags, geom)
     return {
         kind = kind,
         substation = trim(tags.substation),
+        compensator = (kind == 'compensator') and trim(tags.compensator) or nil,
         location = trim(tags.location),
         construction = construction,
         disused = disused,
@@ -495,7 +497,7 @@ function osm2pgsql.process_way(object)
         return
     end
 
-    if object.is_closed and (AREA_KINDS[kind] or kind == 'converter') then
+    if object.is_closed and (AREA_KINDS[kind] or kind == 'converter' or kind == 'compensator') then
         if is_non_electric(kind, object.tags) then
             return
         end
@@ -591,7 +593,7 @@ function osm2pgsql.process_relation(object)
         return
     end
 
-    if rel_type == 'multipolygon' and (AREA_KINDS[kind] or kind == 'converter') then
+    if rel_type == 'multipolygon' and (AREA_KINDS[kind] or kind == 'converter' or kind == 'compensator') then
         local mp = object:as_multipolygon()
         if not mp or mp:is_null() then
             return
