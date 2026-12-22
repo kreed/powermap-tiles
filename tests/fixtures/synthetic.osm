@@ -45,16 +45,6 @@
   <node id="302" version="1" lat="49.615" lon="6.138"/>
   <node id="303" version="1" lat="49.617" lon="6.138"/>
   <node id="304" version="1" lat="49.617" lon="6.135"/>
-  <!-- Closed-way traction substation (way 2083, HV/DC, hidden until z12) -->
-  <node id="1080" version="1" lat="49.624" lon="6.079"/>
-  <node id="1081" version="1" lat="49.624" lon="6.081"/>
-  <node id="1082" version="1" lat="49.626" lon="6.081"/>
-  <node id="1083" version="1" lat="49.626" lon="6.079"/>
-  <!-- Closed-way minor_distribution substation (way 2084, hidden until z12) -->
-  <node id="1084" version="1" lat="49.624" lon="6.084"/>
-  <node id="1085" version="1" lat="49.624" lon="6.086"/>
-  <node id="1086" version="1" lat="49.626" lon="6.086"/>
-  <node id="1087" version="1" lat="49.626" lon="6.084"/>
 
   <!-- Member node for type=site plant (relation 1002) -->
   <node id="401" version="1" lat="49.620" lon="6.140">
@@ -75,12 +65,6 @@
     <tag k="power" v="transformer"/>
     <tag k="transformer" v="variable_frequency"/>
   </node>
-  <!-- Bare power=substation node: intentionally ignored (substations must be ways/relations) -->
-  <node id="506" version="1" lat="49.6145" lon="6.1345">
-    <tag k="power" v="substation"/>
-    <tag k="voltage" v="230000"/>
-    <tag k="name" v="Ignored Node Substation"/>
-  </node>
   <!-- Normally-open switch node (IEC 61970 normalOpen) isolating way 2012 from way 2013 -->
   <node id="504" version="1" lat="49.740" lon="6.285">
     <tag k="power" v="switch"/>
@@ -92,6 +76,12 @@
     <tag k="power" v="switch"/>
     <tag k="switch" v="disconnector"/>
     <tag k="normally_open" v="yes"/>
+  </node>
+  <!-- Bare power=substation node: intentionally ignored (substations must be ways/relations) -->
+  <node id="506" version="1" lat="49.6145" lon="6.1345">
+    <tag k="power" v="substation"/>
+    <tag k="voltage" v="230000"/>
+    <tag k="name" v="Ignored Node Substation"/>
   </node>
   <!-- Detailed substation polygon (way 2016) with unlabeled internal line (way 2017) -->
   <node id="601" version="1" lat="49.710" lon="6.310"/>
@@ -234,6 +224,16 @@
   <node id="1076" version="1" lat="49.76994" lon="6.2715">
     <tag k="power" v="pole"/>
   </node>
+  <!-- Closed-way traction substation (way 2083, HV/DC, hidden until z12) -->
+  <node id="1080" version="1" lat="49.624" lon="6.079"/>
+  <node id="1081" version="1" lat="49.624" lon="6.081"/>
+  <node id="1082" version="1" lat="49.626" lon="6.081"/>
+  <node id="1083" version="1" lat="49.626" lon="6.079"/>
+  <!-- Closed-way minor_distribution substation (way 2084, hidden until z12) -->
+  <node id="1084" version="1" lat="49.624" lon="6.084"/>
+  <node id="1085" version="1" lat="49.624" lon="6.086"/>
+  <node id="1086" version="1" lat="49.626" lon="6.086"/>
+  <node id="1087" version="1" lat="49.626" lon="6.084"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
