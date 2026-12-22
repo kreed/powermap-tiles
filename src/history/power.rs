@@ -67,6 +67,13 @@ impl PowerKind {
     pub fn is_point_kind(self) -> bool {
         self.is_area_kind() || self.is_equipment()
     }
+
+    /// Bare OSM nodes (`osm_type = 'N'`) emit all point kinds except substations,
+    /// which are imported only from closed ways, multipolygons, and `type=site`
+    /// relations (matching `POINT_KINDS` in `flex/power.lua`).
+    pub fn is_node_point_kind(self) -> bool {
+        self.is_point_kind() && !matches!(self, Self::Substation)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,9 +106,15 @@ pub struct ParsedPower {
 }
 
 impl ParsedPower {
-    /// Whether this feature belongs in `power_point_history` as a rendered point.
+    /// Whether this feature belongs in `power_point_history` as a rendered point
+    /// (area/site label point or equipment).
     pub fn include_in_history_points(&self) -> bool {
         self.kind.is_point_kind()
+    }
+
+    /// Whether a bare OSM node (`osm_type = 'N'`) belongs in `power_point_history`.
+    pub fn include_in_history_node_points(&self) -> bool {
+        self.kind.is_node_point_kind()
     }
 
     /// Whether a closed way or multipolygon relation belongs in `power_polygon_history`.
@@ -495,7 +508,19 @@ mod tests {
             let parsed =
                 parse_power_tags([("power", "generator"), ("generator:source", fuel)]).unwrap();
             assert!(parsed.include_in_history_points(), "fuel={fuel}");
+            assert!(parsed.include_in_history_node_points(), "fuel={fuel}");
             assert!(parsed.include_in_history_polygons(), "fuel={fuel}");
         }
+    }
+
+    #[test]
+    fn node_substations_excluded_while_area_substations_kept() {
+        let sub = parse_power_tags([("power", "substation"), ("voltage", "230000")]).unwrap();
+        assert!(!sub.include_in_history_node_points());
+        assert!(sub.include_in_history_points());
+        assert!(sub.include_in_history_polygons());
+
+        let plant = parse_power_tags([("power", "plant"), ("plant:source", "solar")]).unwrap();
+        assert!(plant.include_in_history_node_points());
     }
 }

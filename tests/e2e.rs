@@ -201,6 +201,17 @@ async fn site_relation_and_closed_way_substation_imported() {
     assert_eq!(sub.get::<i32, _>("max_voltage"), 230_000);
     assert_eq!(sub.get::<String, _>("location"), "indoor");
     assert_eq!(sub.get::<String, _>("start_date"), "2012-06");
+
+    let node_sub_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM power_point WHERE osm_type = 'N' AND kind = 'substation'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count node substations in power_point");
+    assert_eq!(
+        node_sub_count, 0,
+        "bare power=substation nodes (e.g. N506) must not be imported into power_point"
+    );
 }
 
 #[tokio::test]

@@ -122,8 +122,9 @@ local AREA_KINDS = {
     generator = true,
 }
 
+-- Substations are intentionally omitted from POINT_KINDS so only closed ways,
+-- multipolygons (AREA_KINDS), and type=site relations (SITE_KINDS) are imported.
 local POINT_KINDS = {
-    substation = true,
     plant = true,
     generator = true,
     tower = true,

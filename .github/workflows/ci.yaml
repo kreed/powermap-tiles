@@ -159,7 +159,11 @@ jobs:
               END IF;
               SELECT count(*) INTO hist_sub_cnt FROM power_point_history WHERE osm_id = 3 AND vt < 4102444800;
               IF hist_sub_cnt <> 1 THEN
-                RAISE EXCEPTION 'expected 1 closed historical interval for deleted substation 3, got %', hist_sub_cnt;
+                RAISE EXCEPTION 'expected 1 closed historical interval for deleted plant node 3, got %', hist_sub_cnt;
+              END IF;
+              IF EXISTS (SELECT 1 FROM power_point WHERE osm_type = 'N' AND osm_id = 4)
+                 OR EXISTS (SELECT 1 FROM power_point_history WHERE osm_type = 'N' AND osm_id = 4) THEN
+                RAISE EXCEPTION 'expected bare power=substation node 4 to be excluded from live and history tables';
               END IF;
               SELECT count(*) INTO hist_poly_cnt FROM power_polygon_history WHERE osm_id = 200;
               IF hist_poly_cnt <> 1 THEN
@@ -180,7 +184,7 @@ jobs:
             INSERT INTO power_point (
               osm_type, osm_id, kind, construction, disused, normally_open, is_dc, name, geom
             ) VALUES (
-              'N', 999, 'substation', false, false, false, false, 'Temp Sub',
+              'N', 999, 'plant', false, false, false, false, 'Temp Plant',
               ST_Transform(ST_SetSRID(ST_MakePoint(6.1, 49.6), 4326), 3857)
             );
             DELETE FROM power_polygon WHERE osm_type = 'W' AND osm_id = 200;

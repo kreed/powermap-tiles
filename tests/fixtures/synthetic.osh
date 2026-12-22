@@ -4,13 +4,21 @@
   <node id="1" version="1" timestamp="2016-01-01T00:00:00Z" uid="1" user="u" changeset="1" visible="true" lat="49.500" lon="6.000"/>
   <node id="2" version="1" timestamp="2016-01-01T00:00:00Z" uid="1" user="u" changeset="1" visible="true" lat="49.700" lon="6.250"/>
 
-  <!-- Node for a substation that existed 2016-2021 and was deleted in 2021 -->
+  <!-- Node for a plant that existed 2016-2021 and was deleted in 2021 -->
   <node id="3" version="1" timestamp="2016-01-01T00:00:00Z" uid="1" user="u" changeset="1" visible="true" lat="49.610" lon="6.130">
-    <tag k="power" v="substation"/>
-    <tag k="voltage" v="220000"/>
-    <tag k="name" v="Retired Substation"/>
+    <tag k="power" v="plant"/>
+    <tag k="plant:source" v="gas"/>
+    <tag k="plant:output:electricity" v="100 MW"/>
+    <tag k="name" v="Retired Plant"/>
   </node>
   <node id="3" version="2" timestamp="2021-06-01T00:00:00Z" uid="1" user="u" changeset="3" visible="false"/>
+
+  <!-- Bare node substation: must be excluded from both live power_point and power_point_history -->
+  <node id="4" version="1" timestamp="2016-01-01T00:00:00Z" uid="1" user="u" changeset="1" visible="true" lat="49.612" lon="6.132">
+    <tag k="power" v="substation"/>
+    <tag k="voltage" v="220000"/>
+    <tag k="name" v="Ignored Node Substation"/>
+  </node>
 
   <!-- Live solar plant polygon added in 2022 -->
   <node id="10" version="1" timestamp="2022-01-01T00:00:00Z" uid="1" user="u" changeset="4" visible="true" lat="49.600" lon="6.120"/>
