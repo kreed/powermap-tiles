@@ -45,6 +45,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS power_point_history_next (
     osm_id            bigint NOT NULL,
     kind              text NOT NULL,
     substation        text,
+    compensator       text,
     location          text,
     construction      boolean NOT NULL,
     disused           boolean NOT NULL,

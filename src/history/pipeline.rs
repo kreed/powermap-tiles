@@ -19,12 +19,12 @@ pub const OSMIUM_TAG_FILTERS: &[&str] = &[
     "w/power=line,minor_line,cable,minor_cable,construction,disused",
     "w/construction:power=line,minor_line,cable,minor_cable",
     "w/disused:power=line,minor_line,cable,minor_cable",
-    "nwr/power=substation,sub_station,station,plant,generator,construction,disused",
-    "nwr/construction:power=substation,sub_station,station,plant,generator",
-    "nwr/disused:power=substation,sub_station,station,plant,generator",
-    "n/power=tower,pole,portal,switch,transformer,compensator,converter",
-    "n/construction:power=tower,pole,portal,switch,transformer,compensator,converter",
-    "n/disused:power=tower,pole,portal,switch,transformer,compensator,converter",
+    "nwr/power=substation,sub_station,station,plant,generator,compensator,converter,construction,disused",
+    "nwr/construction:power=substation,sub_station,station,plant,generator,compensator,converter",
+    "nwr/disused:power=substation,sub_station,station,plant,generator,compensator,converter",
+    "n/power=tower,pole,portal,switch,transformer",
+    "n/construction:power=tower,pole,portal,switch,transformer",
+    "n/disused:power=tower,pole,portal,switch,transformer",
 ];
 
 #[derive(Debug, Clone)]

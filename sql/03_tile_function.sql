@@ -211,7 +211,7 @@ BEGIN
     SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
     FROM (
         SELECT
-            p.osm_type, p.osm_id, p.kind, p.substation, p.location, p.construction, p.disused,
+            p.osm_type, p.osm_id, p.kind, p.substation, p.compensator, p.location, p.construction, p.disused,
             p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
             p.fuel, p.capacity, p.capacity_pretty,
             p.name, p.ref, p.refs::text AS refs,

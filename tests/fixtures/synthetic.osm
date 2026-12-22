@@ -234,6 +234,16 @@
   <node id="1085" version="1" lat="49.624" lon="6.086"/>
   <node id="1086" version="1" lat="49.626" lon="6.086"/>
   <node id="1087" version="1" lat="49.626" lon="6.084"/>
+  <!-- Compensator node & closed-way compensator for z14 MVT and subtype tests -->
+  <node id="1088" version="1" lat="49.6125" lon="6.1325">
+    <tag k="power" v="compensator"/>
+    <tag k="compensator" v="synchronous_condenser"/>
+    <tag k="voltage" v="230000"/>
+  </node>
+  <node id="1089" version="1" lat="49.6130" lon="6.1325"/>
+  <node id="1090" version="1" lat="49.6130" lon="6.1330"/>
+  <node id="1091" version="1" lat="49.6135" lon="6.1330"/>
+  <node id="1092" version="1" lat="49.6135" lon="6.1325"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -726,6 +736,14 @@
     <tag k="substation" v="minor_distribution"/>
     <tag k="voltage" v="20000"/>
     <tag k="name" v="Test Minor Distribution Substation"/>
+  </way>
+
+  <!-- Closed-way compensator (STATCOM building) -->
+  <way id="2085" version="1">
+    <nd ref="1089"/><nd ref="1090"/><nd ref="1091"/><nd ref="1092"/><nd ref="1089"/>
+    <tag k="power" v="compensator"/>
+    <tag k="compensator" v="statcom"/>
+    <tag k="voltage" v="230000"/>
   </way>
 
   <!-- Relations -->

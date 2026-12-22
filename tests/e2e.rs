@@ -430,11 +430,13 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(has_str(&pts_z13, "kind", "tower"));
     assert!(!has_str(&pts_z13, "kind", "pole"));
 
-    // z14: pole appears
+    // z14: pole and compensator equipment (including compensator=* subtypes) appear
     let (x14, y14) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 14);
     let mvt_z14 = fetch_tile(&pool, 14, x14, y14).await;
     let pts_z14 = layer_features(&mvt_z14, "power-point");
     assert!(has_str(&pts_z14, "kind", "pole"));
+    assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
+    assert!(has_str(&pts_z14, "compensator", "statcom"));
 }
 
 #[tokio::test]
