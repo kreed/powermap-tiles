@@ -222,7 +222,7 @@ BEGIN
         SELECT poly, p
         FROM power_polygon_history poly
         LEFT JOIN power_point_history p
-            ON p.kind IN ('substation', 'plant', 'generator')
+            ON p.kind IN ('substation', 'plant', 'generator', 'switchgear')
            AND p.osm_type = poly.osm_type
            AND p.osm_id = poly.osm_id
            AND p.vf = poly.vf
@@ -267,7 +267,7 @@ BEGIN
                     (poly).vf, (poly).vt,
                     ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
                 FROM polys
-                WHERE (poly).kind IN ('substation', 'plant')
+                WHERE (poly).kind IN ('substation', 'plant', 'switchgear')
             ) q
             WHERE q.geom IS NOT NULL
         )

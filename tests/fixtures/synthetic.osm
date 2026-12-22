@@ -244,6 +244,16 @@
   <node id="1090" version="1" lat="49.6130" lon="6.1330"/>
   <node id="1091" version="1" lat="49.6135" lon="6.1330"/>
   <node id="1092" version="1" lat="49.6135" lon="6.1325"/>
+  <!-- Switchgear node & closed-way area (both imported; only area rendered in tiles for now) -->
+  <node id="1093" version="1" lat="49.6122" lon="6.1322">
+    <tag k="power" v="switchgear"/>
+    <tag k="voltage" v="138000"/>
+    <tag k="name" v="Test Switchgear Node"/>
+  </node>
+  <node id="1094" version="1" lat="49.6120" lon="6.1332"/>
+  <node id="1095" version="1" lat="49.6120" lon="6.1338"/>
+  <node id="1096" version="1" lat="49.6126" lon="6.1338"/>
+  <node id="1097" version="1" lat="49.6126" lon="6.1332"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -744,6 +754,15 @@
     <tag k="power" v="compensator"/>
     <tag k="compensator" v="statcom"/>
     <tag k="voltage" v="230000"/>
+  </way>
+
+  <!-- Closed-way switchgear (GIS hall) -->
+  <way id="2086" version="1">
+    <nd ref="1094"/><nd ref="1095"/><nd ref="1096"/><nd ref="1097"/><nd ref="1094"/>
+    <tag k="power" v="switchgear"/>
+    <tag k="voltage" v="138000"/>
+    <tag k="location" v="indoor"/>
+    <tag k="name" v="Test GIS Hall"/>
   </way>
 
   <!-- Relations -->

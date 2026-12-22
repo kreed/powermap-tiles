@@ -423,20 +423,38 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "Test Minor Distribution Substation"
     ));
 
-    // z13: tower appears, pole still hidden
+    // z13: tower appears, pole still hidden; switchgear areas render (points stay hidden)
     let (x13, y13) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 13);
     let mvt_z13 = fetch_tile(&pool, 13, x13, y13).await;
     let pts_z13 = layer_features(&mvt_z13, "power-point");
     assert!(has_str(&pts_z13, "kind", "tower"));
     assert!(!has_str(&pts_z13, "kind", "pole"));
+    assert!(!has_str(&pts_z13, "kind", "switchgear"));
+    let polys_z13 = layer_features(&mvt_z13, "power-polygon");
+    assert!(has_str(&polys_z13, "kind", "switchgear"));
+    assert!(has_str(&polys_z13, "name", "Test GIS Hall"));
+    let outlines_z13 = layer_features(&mvt_z13, "power-polygon-outline");
+    assert!(has_str(&outlines_z13, "outline_kind", "switchgear"));
 
-    // z14: pole and compensator equipment (including compensator=* subtypes) appear
+    // z14: pole and compensator equipment (including compensator=* subtypes) appear;
+    // switchgear points remain imported in DB but not emitted in power-point tiles yet.
     let (x14, y14) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 14);
     let mvt_z14 = fetch_tile(&pool, 14, x14, y14).await;
     let pts_z14 = layer_features(&mvt_z14, "power-point");
     assert!(has_str(&pts_z14, "kind", "pole"));
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
+    assert!(!has_str(&pts_z14, "kind", "switchgear"));
+    let sg_node_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM power_point WHERE osm_type = 'N' AND osm_id = 1093 AND kind = 'switchgear'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sg_node_count, 1,
+        "switchgear node N1093 must be imported into power_point"
+    );
 }
 
 #[tokio::test]

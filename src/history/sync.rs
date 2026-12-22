@@ -96,6 +96,13 @@ pub async fn ensure_sync_indexes(pool: &PgPool) -> Result<()> {
                  ON power_polygon_history (osm_type, osm_id) WHERE vt = {MAX_VT_TS}"
             ),
         ),
+        (
+            "power_point_history_area_join_idx",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS power_point_history_area_join_idx \
+             ON power_point_history (osm_type, osm_id, vf, vt) \
+             WHERE kind IN ('substation', 'plant', 'generator', 'switchgear')"
+                .to_owned(),
+        ),
     ];
 
     for (name, sql) in statements {

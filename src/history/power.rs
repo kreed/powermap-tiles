@@ -9,6 +9,7 @@ pub enum PowerKind {
     Cable,
     MinorCable,
     Substation,
+    Switchgear,
     Plant,
     Generator,
     Tower,
@@ -28,6 +29,7 @@ impl PowerKind {
             Self::Cable => "cable",
             Self::MinorCable => "minor_cable",
             Self::Substation => "substation",
+            Self::Switchgear => "switchgear",
             Self::Plant => "plant",
             Self::Generator => "generator",
             Self::Tower => "tower",
@@ -48,7 +50,10 @@ impl PowerKind {
     }
 
     pub fn is_area_kind(self) -> bool {
-        matches!(self, Self::Substation | Self::Plant | Self::Generator)
+        matches!(
+            self,
+            Self::Substation | Self::Switchgear | Self::Plant | Self::Generator
+        )
     }
 
     pub fn is_equipment(self) -> bool {
@@ -135,6 +140,7 @@ fn normalize_kind(raw: Option<&str>) -> Option<PowerKind> {
         "cable" => Some(PowerKind::Cable),
         "minor_cable" => Some(PowerKind::MinorCable),
         "substation" | "sub_station" | "station" => Some(PowerKind::Substation),
+        "switchgear" => Some(PowerKind::Switchgear),
         "plant" => Some(PowerKind::Plant),
         "generator" => Some(PowerKind::Generator),
         "tower" => Some(PowerKind::Tower),
@@ -534,5 +540,11 @@ mod tests {
 
         let plant = parse_power_tags([("power", "plant"), ("plant:source", "solar")]).unwrap();
         assert!(plant.include_in_history_node_points());
+
+        let sg = parse_power_tags([("power", "switchgear"), ("voltage", "138000")]).unwrap();
+        assert_eq!(sg.kind, PowerKind::Switchgear);
+        assert!(sg.include_in_history_node_points());
+        assert!(sg.include_in_history_points());
+        assert!(sg.include_in_history_polygons());
     }
 }
