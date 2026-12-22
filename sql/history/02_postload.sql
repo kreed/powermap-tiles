@@ -42,7 +42,7 @@ WHERE ST_IsEmpty(geom)
 -- (excludes high-volume tower/pole equipment rows).
 CREATE INDEX power_point_history_next_join_idx
     ON power_point_history_next (osm_type, osm_id, vf, vt)
-    WHERE kind IN ('substation', 'plant', 'generator');
+    WHERE kind IN ('substation', 'plant', 'generator', 'switchgear');
 
 -- Refine label points for substation & plant polygons using ST_PointOnSurface
 -- (single polygons) / ST_Centroid (multi-parcel MultiPolygons), matching flex/power.lua.

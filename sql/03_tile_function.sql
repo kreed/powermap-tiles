@@ -322,7 +322,7 @@ BEGIN
                     grid_ids,
                     ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
                 FROM polys
-                WHERE (poly).kind IN ('substation', 'plant')
+                WHERE (poly).kind IN ('substation', 'plant', 'switchgear')
             ) q
             WHERE q.geom IS NOT NULL
         )

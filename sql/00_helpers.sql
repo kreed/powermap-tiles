@@ -101,7 +101,7 @@ AS $$
 $$;
 
 -- Shared z11-z14 polygon visibility rules (major substations/plants at z11+,
--- minor_distribution/traction substations at z12+, generator polygons at z13+).
+-- minor_distribution/traction substations at z12+, generator/switchgear polygons at z13+).
 CREATE OR REPLACE FUNCTION power_polygon_visible(
     z integer,
     kind text,
@@ -114,7 +114,7 @@ PARALLEL SAFE
 AS $$
     SELECT kind = 'plant'
         OR (kind = 'substation' AND (z >= 12 OR COALESCE(substation, '') NOT IN ('minor_distribution', 'traction')))
-        OR (z >= 13 AND kind = 'generator');
+        OR (z >= 13 AND kind IN ('generator', 'switchgear'));
 $$;
 
 -- Polygon MVT tile-clipping buffer (solar arrays keep 32 for fill-outline-color).
