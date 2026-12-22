@@ -275,7 +275,7 @@ impl<WL: Write, WP: Write, WG: Write> Extractor<WL, WP, WG> {
                 .map(|v| {
                     let feature = if v.visible {
                         v.power.as_ref().and_then(|p| {
-                            p.include_in_history_points().then(|| VisualFeature {
+                            p.include_in_history_node_points().then(|| VisualFeature {
                                 power: p.clone(),
                                 geom: Geom::Point(v.lat_e7, v.lon_e7),
                             })

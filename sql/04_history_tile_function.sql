@@ -138,6 +138,7 @@ BEGIN
               (p.kind = 'substation' AND (p.max_voltage >= 200000 OR p.is_dc))
               OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 300000000)
           )
+          AND NOT (p.kind = 'substation' AND COALESCE(p.substation, '') IN ('minor_distribution', 'traction'))
         UNION ALL
         -- z8-z9: matches power_point_history_z8_idx
         SELECT p.*
@@ -148,6 +149,7 @@ BEGIN
               (p.kind = 'substation' AND (p.max_voltage >= 40000 OR p.is_dc))
               OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 30000000)
           )
+          AND NOT (p.kind = 'substation' AND COALESCE(p.substation, '') IN ('minor_distribution', 'traction'))
         UNION ALL
         -- z10-z12: matches power_point_history_major_idx (skips equipment & <100 kW rooftop solar)
         SELECT p.*
@@ -226,7 +228,7 @@ BEGIN
            AND p.vf = poly.vf
            AND p.vt = poly.vt
         WHERE poly.geom && bounds
-          AND power_polygon_visible(z, poly.kind)
+          AND power_polygon_visible(z, poly.kind, poly.substation)
     )
     SELECT
         (

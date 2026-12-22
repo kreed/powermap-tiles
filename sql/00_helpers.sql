@@ -85,7 +85,7 @@ IMMUTABLE
 PARALLEL SAFE
 AS $$
     SELECT
-        (kind = 'substation' AND (z >= 12 OR COALESCE(substation, '') <> 'minor_distribution'))
+        (kind = 'substation' AND (z >= 12 OR COALESCE(substation, '') NOT IN ('minor_distribution', 'traction')))
         OR (kind = 'plant' AND (
             z >= 12
             OR (z = 11 AND capacity IS NOT NULL)
@@ -100,17 +100,20 @@ AS $$
         OR (z >= 14 AND kind IN ('pole', 'portal', 'switch', 'transformer', 'compensator'));
 $$;
 
--- Shared z11-z14 polygon visibility rules (substations/plants at z11+, generator polygons at z13+).
+-- Shared z11-z14 polygon visibility rules (major substations/plants at z11+,
+-- minor_distribution/traction substations at z12+, generator polygons at z13+).
 CREATE OR REPLACE FUNCTION power_polygon_visible(
     z integer,
-    kind text
+    kind text,
+    substation text
 )
 RETURNS boolean
 LANGUAGE sql
 IMMUTABLE
 PARALLEL SAFE
 AS $$
-    SELECT kind IN ('substation', 'plant')
+    SELECT kind = 'plant'
+        OR (kind = 'substation' AND (z >= 12 OR COALESCE(substation, '') NOT IN ('minor_distribution', 'traction')))
         OR (z >= 13 AND kind = 'generator');
 $$;
 
