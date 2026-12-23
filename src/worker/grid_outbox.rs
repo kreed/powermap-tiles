@@ -153,6 +153,36 @@ async fn fetch_outbox_counts(pool: &PgPool) -> Result<(u64, u64, u64, Option<u64
     ))
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PendingOutboxCounts {
+    pub unclassified: u64,
+    pub high_signal: u64,
+    pub barriers: u64,
+    pub oldest_high_signal_age_secs: Option<u64>,
+    pub newest_high_signal_age_secs: Option<u64>,
+}
+
+/// Read-only snapshot of current pending `power_grid_dirty` counts (returns zeros if table absent).
+pub async fn pending_counts(pool: &PgPool) -> Result<PendingOutboxCounts> {
+    if !outbox_table_exists(pool).await? {
+        return Ok(PendingOutboxCounts::default());
+    }
+    let (
+        unclassified,
+        high_signal,
+        barriers,
+        oldest_high_signal_age_secs,
+        newest_high_signal_age_secs,
+    ) = fetch_outbox_counts(pool).await?;
+    Ok(PendingOutboxCounts {
+        unclassified,
+        high_signal,
+        barriers,
+        oldest_high_signal_age_secs,
+        newest_high_signal_age_secs,
+    })
+}
+
 /// Returns the number of currently pending high-signal rows in `power_grid_dirty`.
 pub async fn pending_high_signal_count(pool: &PgPool) -> Result<u64> {
     if !outbox_table_exists(pool).await? {

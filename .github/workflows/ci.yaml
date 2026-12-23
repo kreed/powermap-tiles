@@ -108,16 +108,19 @@ jobs:
             powermap-worker:ci run
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
-            powermap-worker:ci apply-sql
+            powermap-worker:ci ctl apply-sql
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
-            powermap-worker:ci compute-grids
+            powermap-worker:ci ctl compute-grids
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
-            powermap-worker:ci refresh-lowzoom
+            powermap-worker:ci ctl refresh-lowzoom
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci ctl status
           E2E_DATABASE_URL=postgres://power:power@127.0.0.1:5432/power_e2e \
             cargo test --features e2e --test e2e -- --nocapture
-      - name: Run backfill command E2E test
+      - name: Run ctl backfill E2E test
         run: |
           # Simulate missing compensator subtype and missing switchgear area/node before backfill.
           docker exec pg psql -U power -d power_e2e -v ON_ERROR_STOP=1 -c "
@@ -128,7 +131,7 @@ jobs:
           # Dry-run succeeds without touching the database.
           docker run --rm --network powermap-ci \
             -v "$PWD/tests/fixtures:/fixtures:ro" \
-            powermap-worker:ci backfill \
+            powermap-worker:ci ctl backfill \
               --file /fixtures/synthetic.osm \
               --tag power=compensator \
               --tag power=switchgear \
@@ -138,7 +141,7 @@ jobs:
             -v "$PWD/tests/fixtures:/fixtures:ro" \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             -e MIN_SCRATCH_FREE_MB=64 \
-            powermap-worker:ci backfill \
+            powermap-worker:ci ctl backfill \
               --file /fixtures/synthetic.osm \
               --tag power=compensator \
               --tag power=switchgear \
@@ -223,7 +226,7 @@ jobs:
           "
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
-            powermap-worker:ci sync-history --refresh-lowzoom
+            powermap-worker:ci ctl sync-history --refresh-lowzoom
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             DO \$\$
             DECLARE
@@ -259,7 +262,7 @@ jobs:
           "
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
-            powermap-worker:ci sync-history
+            powermap-worker:ci ctl sync-history
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             DO \$\$
             DECLARE
@@ -284,7 +287,7 @@ jobs:
           "
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
-            powermap-worker:ci sync-history --reconcile
+            powermap-worker:ci ctl sync-history --reconcile
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             DO \$\$
             DECLARE

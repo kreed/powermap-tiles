@@ -5,6 +5,7 @@ pub mod grids;
 mod metrics;
 mod replication;
 pub mod seams;
+pub mod status;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -143,10 +144,30 @@ pub enum Command {
         #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9101")]
         metrics_addr: SocketAddr,
     },
-    /// Idempotently apply SQL indexes, materialized views, and Martin tile functions
+    /// Operational maintenance and diagnostics (`status`, `backfill`, `compute-grids`, `refresh-lowzoom`, `sync-history`, `apply-sql`, `trace-seams`)
+    Ctl(CtlArgs),
+    /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
+    History(crate::history::CliArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct CtlArgs {
+    #[command(subcommand)]
+    pub command: CtlCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CtlCommand {
+    /// Print read-only worker/database status (replication lag, outboxes, grids, table sizes)
+    Status,
+    /// Idempotently apply SQL migrations, indexes, materialized views, and Martin tile functions
     ApplySql,
-    /// Refresh the power_line_lowzoom materialized view concurrently
-    RefreshLowzoom,
+    /// Refresh low-zoom materialized view(s) concurrently
+    RefreshLowzoom {
+        /// Also refresh power_line_history_lowzoom concurrently
+        #[arg(long, default_value_t = false)]
+        history: bool,
+    },
     /// Compute synchronous AC grid membership and refresh low-zoom tiles
     ComputeGrids,
     /// Drain the continuous history outbox (or reconcile live vs open history rows)
@@ -272,8 +293,6 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         compute_grids: bool,
     },
-    /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
-    History(crate::history::CliArgs),
 }
 
 fn require_database_url(database_url: Option<&str>) -> Result<&str> {
@@ -359,19 +378,28 @@ async fn check_grid_outbox_and_maybe_run(
     }
 }
 
-pub async fn run(cli: CliArgs) -> Result<()> {
-    match cli.command {
-        Command::History(history_args) => crate::history::run(history_args).await?,
-        Command::ApplySql => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+async fn run_ctl(
+    database_url: Option<String>,
+    flex_lua_path: PathBuf,
+    sql_dir: PathBuf,
+    ctl: CtlArgs,
+) -> Result<()> {
+    match ctl.command {
+        CtlCommand::Status => {
+            let db_url = require_database_url(database_url.as_deref())?;
+            let pool = db::connect_with_retry(db_url, 30).await?;
+            status::print_status(&pool).await?;
+        }
+        CtlCommand::ApplySql => {
+            let db_url = require_database_url(database_url.as_deref())?;
             let pool = db::connect_with_retry(db_url, 30).await?;
             db::ensure_postgis(&pool).await?;
             db::apply_migrations(&pool).await?;
-            db::apply_sql_dir(&pool, &cli.sql_dir).await?;
+            db::apply_sql_dir(&pool, &sql_dir).await?;
             info!("SQL scripts applied");
         }
-        Command::RefreshLowzoom => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+        CtlCommand::RefreshLowzoom { history } => {
+            let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
             let start = Instant::now();
             db::refresh_lowzoom(&client).await?;
@@ -379,9 +407,13 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 elapsed_ms = start.elapsed().as_millis(),
                 "lowzoom materialized view refreshed"
             );
+            if history {
+                history_sync::ensure_sync_indexes(&client).await?;
+                history_sync::refresh_history_lowzoom(&client, true).await?;
+            }
         }
-        Command::ComputeGrids => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+        CtlCommand::ComputeGrids => {
+            let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
             let summary = grids::compute_and_store_grids(&client).await?;
             db::refresh_lowzoom(&client).await?;
@@ -393,12 +425,12 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 "synchronous grids computed and lowzoom refreshed"
             );
         }
-        Command::SyncHistory {
+        CtlCommand::SyncHistory {
             reconcile,
             refresh_lowzoom,
             batch_size,
         } => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
             history_sync::ensure_sync_indexes(&client).await?;
             if reconcile {
@@ -429,7 +461,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 history_sync::refresh_history_lowzoom(&client, true).await?;
             }
         }
-        Command::Backfill {
+        CtlCommand::Backfill {
             tags,
             overpass,
             ids,
@@ -452,9 +484,9 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             compute_grids,
         } => {
             let (pool, db_url) = if dry_run {
-                (None, cli.database_url.unwrap_or_default())
+                (None, database_url.unwrap_or_default())
             } else {
-                let url = require_database_url(cli.database_url.as_deref())?.to_owned();
+                let url = require_database_url(database_url.as_deref())?.to_owned();
                 let pool = db::connect_with_retry(&url, 30).await?;
                 (Some(pool), url)
             };
@@ -478,7 +510,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 min_scratch_free_mb,
                 osm_cfg: Osm2pgsqlConfig {
                     database_url: db_url,
-                    flex_lua_path: cli.flex_lua_path,
+                    flex_lua_path,
                     flatnodes_path,
                     cache_mb,
                     processes,
@@ -487,7 +519,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             };
             backfill::run_backfill(pool.as_ref(), &opts).await?;
         }
-        Command::TraceSeams {
+        CtlCommand::TraceSeams {
             seed_a,
             seed_b,
             coord_a,
@@ -495,7 +527,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             radius_km,
             max_cut,
         } => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
             seams::trace_grid_seams(
                 &client,
@@ -507,6 +539,16 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 max_cut,
             )
             .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(cli: CliArgs) -> Result<()> {
+    match cli.command {
+        Command::History(history_args) => crate::history::run(history_args).await?,
+        Command::Ctl(ctl_args) => {
+            run_ctl(cli.database_url, cli.flex_lua_path, cli.sql_dir, ctl_args).await?
         }
         Command::Run {
             pbf_url,
@@ -948,25 +990,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_worker_and_history_subcommands() {
-        let worker_cli = Cli::try_parse_from([
+    fn parses_ctl_and_history_subcommands() {
+        let sync_cli = Cli::try_parse_from([
             "powermap-worker",
             "--database-url",
             "postgres://u:p@h/db",
+            "ctl",
             "sync-history",
             "--reconcile",
         ])
         .unwrap();
         assert_eq!(
-            worker_cli.args.database_url.as_deref(),
+            sync_cli.args.database_url.as_deref(),
             Some("postgres://u:p@h/db")
         );
         assert!(matches!(
-            worker_cli.args.command,
-            Command::SyncHistory {
-                reconcile: true,
-                ..
-            }
+            sync_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::SyncHistory {
+                    reconcile: true,
+                    ..
+                }
+            })
+        ));
+
+        let status_cli = Cli::try_parse_from(["powermap-worker", "ctl", "status"]).unwrap();
+        assert!(matches!(
+            status_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::Status
+            })
+        ));
+
+        let grids_cli = Cli::try_parse_from(["powermap-worker", "ctl", "compute-grids"]).unwrap();
+        assert!(matches!(
+            grids_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::ComputeGrids
+            })
+        ));
+
+        let lowzoom_cli =
+            Cli::try_parse_from(["powermap-worker", "ctl", "refresh-lowzoom", "--history"])
+                .unwrap();
+        assert!(matches!(
+            lowzoom_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::RefreshLowzoom { history: true }
+            })
         ));
 
         let extract_cli = Cli::try_parse_from([
@@ -1029,6 +1100,7 @@ mod tests {
         ));
         let backfill_cli = Cli::try_parse_from([
             "powermap-worker",
+            "ctl",
             "backfill",
             "--tag",
             "power=switchgear",
@@ -1041,11 +1113,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             backfill_cli.args.command,
-            Command::Backfill {
-                ref tags,
-                dry_run: true,
-                ..
-            } if tags == &["power=switchgear", "power=compensator"]
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::Backfill {
+                    ref tags,
+                    dry_run: true,
+                    ..
+                }
+            }) if tags == &["power=switchgear", "power=compensator"]
         ));
     }
 }
