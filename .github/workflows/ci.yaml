@@ -117,6 +117,38 @@ jobs:
             powermap-worker:ci refresh-lowzoom
           E2E_DATABASE_URL=postgres://power:power@127.0.0.1:5432/power_e2e \
             cargo test --features e2e --test e2e -- --nocapture
+      - name: Run backfill command E2E test
+        run: |
+          # Simulate missing compensator subtype and missing switchgear area/node before backfill.
+          docker exec pg psql -U power -d power_e2e -v ON_ERROR_STOP=1 -c "
+            UPDATE power_point SET compensator = NULL WHERE osm_type = 'N' AND osm_id = 1088;
+            DELETE FROM power_point WHERE kind = 'switchgear';
+            DELETE FROM power_polygon WHERE kind = 'switchgear';
+          "
+          # Dry-run succeeds without touching the database.
+          docker run --rm --network powermap-ci \
+            -v "$PWD/tests/fixtures:/fixtures:ro" \
+            powermap-worker:ci backfill \
+              --file /fixtures/synthetic.osm \
+              --tag power=compensator \
+              --tag power=switchgear \
+              --dry-run
+          # Live backfill reprocesses both existing and deleted features via osm2pgsql --append.
+          docker run --rm --network powermap-ci \
+            -v "$PWD/tests/fixtures:/fixtures:ro" \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            -e MIN_SCRATCH_FREE_MB=64 \
+            powermap-worker:ci backfill \
+              --file /fixtures/synthetic.osm \
+              --tag power=compensator \
+              --tag power=switchgear \
+              --cache-mb 128 \
+              --processes 2
+          docker exec pg psql -U power -d power_e2e -tAc "
+            SELECT (SELECT compensator FROM power_point WHERE osm_type = 'N' AND osm_id = 1088),
+                   (SELECT count(*) FROM power_point WHERE kind = 'switchgear'),
+                   (SELECT count(*) FROM power_polygon WHERE kind = 'switchgear');
+          " | grep -qx "synchronous_condenser|2|1"
       - name: Run unified .osh.pbf bootstrap E2E test
         run: |
           docker exec pg createdb -U power power_osh_e2e

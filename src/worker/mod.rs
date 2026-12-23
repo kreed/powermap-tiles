@@ -1,3 +1,4 @@
+pub mod backfill;
 mod db;
 pub mod grid_outbox;
 pub mod grids;
@@ -181,6 +182,96 @@ pub enum Command {
         #[arg(long, default_value_t = 25)]
         max_cut: usize,
     },
+    /// Backfill or reprocess specific OSM features through flex/power.lua via osm2pgsql --append
+    Backfill {
+        /// OSM tag filter (`key` or `key=value`, repeatable; uses Overpass unless --file is set)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+
+        /// Raw Overpass QL query or statement (e.g. 'nwr["power"="compensator"];')
+        #[arg(long)]
+        overpass: Option<String>,
+
+        /// Specific OSM element IDs (comma-separated or repeatable: n123,w456,r789 or way/456)
+        #[arg(long = "ids")]
+        ids: Vec<String>,
+
+        /// Local .osm, .osc, or .osm.pbf file to reprocess (optionally filtered with --tag)
+        #[arg(long)]
+        file: Option<PathBuf>,
+
+        /// Bounding box for Overpass queries as "south,west,north,east"
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+
+        /// Disable automatic construction:power / disused:power lifecycle expansion for --tag power=...
+        #[arg(long, default_value_t = false)]
+        exact_tags: bool,
+
+        /// Overpass API interpreter URL
+        #[arg(
+            long,
+            env = "OVERPASS_URL",
+            default_value = backfill::DEFAULT_OVERPASS_URL
+        )]
+        overpass_url: String,
+
+        /// Overpass query timeout in seconds
+        #[arg(long, default_value_t = backfill::DEFAULT_OVERPASS_TIMEOUT_SECS)]
+        overpass_timeout_secs: u32,
+
+        /// OSM v0.6 API base URL for --ids fetches
+        #[arg(
+            long,
+            env = "OSM_API_URL",
+            default_value = backfill::DEFAULT_OSM_API_URL
+        )]
+        osm_api_url: String,
+
+        /// Scratch directory for temporary .osc changefiles
+        #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap")]
+        work_dir: PathBuf,
+
+        /// Optional osm2pgsql --flat-nodes file path (must match the live worker)
+        #[arg(long, env = "FLATNODES_PATH")]
+        flatnodes_path: Option<PathBuf>,
+
+        /// osm2pgsql RAM cache in MB for --append
+        #[arg(long, default_value_t = 512)]
+        cache_mb: u32,
+
+        /// osm2pgsql worker processes
+        #[arg(long, env = "OSM2PGSQL_PROCESSES", default_value_t = 4)]
+        processes: u32,
+
+        /// Minimum free space (MiB) required on the flatnodes filesystem before running osm2pgsql
+        #[arg(long, env = "MIN_FLATNODES_FREE_MB", default_value_t = 4096)]
+        min_flatnodes_free_mb: u64,
+
+        /// Minimum free space (MiB) required on the scratch/temp filesystem before running osm2pgsql
+        #[arg(long, env = "MIN_SCRATCH_FREE_MB", default_value_t = 2048)]
+        min_scratch_free_mb: u64,
+
+        /// Write and retain the generated .osc changefile at this path
+        #[arg(long)]
+        keep_osc: Option<PathBuf>,
+
+        /// Fetch/convert elements and print counts without modifying the database
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Refresh power_line_lowzoom concurrently after appending
+        #[arg(long, default_value_t = false)]
+        refresh_lowzoom: bool,
+
+        /// Drain the history outbox immediately after appending
+        #[arg(long, default_value_t = false)]
+        sync_history: bool,
+
+        /// Recompute synchronous grids immediately after appending
+        #[arg(long, default_value_t = false)]
+        compute_grids: bool,
+    },
     /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
     History(crate::history::CliArgs),
 }
@@ -337,6 +428,64 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             if refresh_lowzoom {
                 history_sync::refresh_history_lowzoom(&client, true).await?;
             }
+        }
+        Command::Backfill {
+            tags,
+            overpass,
+            ids,
+            file,
+            bbox,
+            exact_tags,
+            overpass_url,
+            overpass_timeout_secs,
+            osm_api_url,
+            work_dir,
+            flatnodes_path,
+            cache_mb,
+            processes,
+            min_flatnodes_free_mb,
+            min_scratch_free_mb,
+            keep_osc,
+            dry_run,
+            refresh_lowzoom,
+            sync_history,
+            compute_grids,
+        } => {
+            let (pool, db_url) = if dry_run {
+                (None, cli.database_url.unwrap_or_default())
+            } else {
+                let url = require_database_url(cli.database_url.as_deref())?.to_owned();
+                let pool = db::connect_with_retry(&url, 30).await?;
+                (Some(pool), url)
+            };
+            let opts = backfill::BackfillOpts {
+                tags,
+                overpass,
+                ids,
+                file,
+                bbox,
+                exact_tags,
+                overpass_url,
+                overpass_timeout_secs,
+                osm_api_url,
+                work_dir,
+                keep_osc,
+                dry_run,
+                refresh_lowzoom,
+                sync_history,
+                compute_grids,
+                min_flatnodes_free_mb,
+                min_scratch_free_mb,
+                osm_cfg: Osm2pgsqlConfig {
+                    database_url: db_url,
+                    flex_lua_path: cli.flex_lua_path,
+                    flatnodes_path,
+                    cache_mb,
+                    processes,
+                    max_diff_size_mb: 0,
+                },
+            };
+            backfill::run_backfill(pool.as_ref(), &opts).await?;
         }
         Command::TraceSeams {
             seed_a,
@@ -692,6 +841,19 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                             continue;
                         }
 
+                        let lock_conn = match replication::try_acquire_osm2pgsql_lock(&client).await {
+                            Ok(Some(conn)) => conn,
+                            Ok(None) => {
+                                info!("osm2pgsql advisory lock held by another process (e.g. backfill); skipping replication tick");
+                                continue;
+                            }
+                            Err(err) => {
+                                metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
+                                warn!(%err, "failed to acquire osm2pgsql advisory lock; skipping replication tick");
+                                continue;
+                            }
+                        };
+
                         if let Ok(Some(state)) = db::replication_state(&client).await {
                             metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
                             if let Some(target_server) =
@@ -709,7 +871,9 @@ pub async fn run(cli: CliArgs) -> Result<()> {
 
                         metrics.replication_runs_total.fetch_add(1, Ordering::Relaxed);
                         let start = Instant::now();
-                        match replication::run_replication_update(&osm_cfg).await {
+                        let update_res = replication::run_replication_update(&osm_cfg).await;
+                        replication::release_osm2pgsql_lock(lock_conn).await;
+                        match update_res {
                             Ok(()) => {
                                 let ms = start.elapsed().as_millis() as u64;
                                 metrics.last_diff_duration_ms.store(ms, Ordering::Relaxed);
@@ -862,6 +1026,26 @@ mod tests {
                 grid_fast_cooldown_secs: 0,
                 ..
             }
+        ));
+        let backfill_cli = Cli::try_parse_from([
+            "powermap-worker",
+            "backfill",
+            "--tag",
+            "power=switchgear",
+            "--tag",
+            "power=compensator",
+            "--bbox",
+            "30.0,-100.0,32.0,-94.0",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            backfill_cli.args.command,
+            Command::Backfill {
+                ref tags,
+                dry_run: true,
+                ..
+            } if tags == &["power=switchgear", "power=compensator"]
         ));
     }
 }
