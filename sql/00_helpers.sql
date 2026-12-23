@@ -85,6 +85,37 @@ AS $$
         OR COALESCE(max_voltage < 40000, false);
 $$;
 
+-- True when a substation represents an HVDC facility for tile coloring.
+-- Matches explicit DC frequency (`0` or semicolon-delimited `0;50`/`60;0`) and HVDC converter
+-- substations (`substation=converter`), while excluding railway traction substations and
+-- AC-to-AC railway frequency converters (`16.7`/`25` Hz).
+CREATE OR REPLACE FUNCTION power_substation_is_dc(
+    substation text,
+    frequency text,
+    is_dc boolean
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT COALESCE(substation, '') <> 'traction'
+        AND (
+            COALESCE(is_dc, false)
+            OR (
+                frequency IS NOT NULL
+                AND '0' = ANY(string_to_array(replace(frequency, ' ', ''), ';'))
+            )
+            OR (
+                substation = 'converter'
+                AND NOT (
+                    frequency IS NOT NULL
+                    AND string_to_array(replace(frequency, ' ', ''), ';') && ARRAY['16.7', '25']
+                )
+            )
+        );
+$$;
+
 -- Shared z10-z14 point visibility rules across substations, plants, generators,
 -- and line/substation equipment.
 CREATE OR REPLACE FUNCTION power_point_visible_z10(

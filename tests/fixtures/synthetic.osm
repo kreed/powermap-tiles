@@ -258,6 +258,10 @@
   <node id="1099" version="1" lat="49.6130" lon="6.1338"/>
   <node id="1100" version="1" lat="49.6136" lon="6.1338"/>
   <node id="1101" version="1" lat="49.6136" lon="6.1332"/>
+  <node id="1102" version="1" lat="49.6140" lon="6.1332"/>
+  <node id="1103" version="1" lat="49.6140" lon="6.1338"/>
+  <node id="1104" version="1" lat="49.6146" lon="6.1338"/>
+  <node id="1105" version="1" lat="49.6146" lon="6.1332"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -776,6 +780,16 @@
     <tag k="substation" v="distribution"/>
     <tag k="voltage" v="20000"/>
     <tag k="name" v="Test 20kV Distribution Substation"/>
+  </way>
+
+  <!-- Mixed-frequency HVDC converter substation (must emit is_dc=true in MVT tiles) -->
+  <way id="2088" version="1">
+    <nd ref="1102"/><nd ref="1103"/><nd ref="1104"/><nd ref="1105"/><nd ref="1102"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="converter"/>
+    <tag k="voltage" v="500000"/>
+    <tag k="frequency" v="0;60"/>
+    <tag k="name" v="Test HVDC Converter Station"/>
   </way>
 
   <!-- Relations -->
