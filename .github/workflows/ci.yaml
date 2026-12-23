@@ -106,17 +106,75 @@ jobs:
             -e OSM2PGSQL_CACHE_MB=128 \
             -e OSM2PGSQL_PROCESSES=2 \
             powermap-worker:ci run
+          # Re-run startup path to verify migrations and sql/ idempotency after bootstrap.
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
-            powermap-worker:ci apply-sql
+            -e DISABLE_REPLICATION=true \
+            powermap-worker:ci run
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
-            powermap-worker:ci compute-grids
+            powermap-worker:ci ctl compute-grids
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
-            powermap-worker:ci refresh-lowzoom
+            powermap-worker:ci ctl refresh-lowzoom
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci ctl status
+          # Verify ctl query supports read-only SELECT/EXPLAIN and rejects writes/bypasses.
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci ctl query --format json "SELECT count(*) AS n, sum(way_count) AS ways FROM power_grid_stats" \
+            | grep -q '"ways":'
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci ctl query "EXPLAIN SELECT count(*) FROM power_line" \
+            | grep -q "QUERY PLAN"
+          ! docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci ctl query "DELETE FROM power_line"
+          ! docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci ctl query "COMMIT; DELETE FROM power_line"
+          ! docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci ctl query "SET TRANSACTION READ WRITE"
+          ! docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            powermap-worker:ci ctl query "SELECT set_config('transaction_read_only', 'off', true)"
           E2E_DATABASE_URL=postgres://power:power@127.0.0.1:5432/power_e2e \
             cargo test --features e2e --test e2e -- --nocapture
+      - name: Run ctl backfill E2E test
+        run: |
+          # Simulate missing compensator subtype and missing switchgear area/node before backfill.
+          docker exec pg psql -U power -d power_e2e -v ON_ERROR_STOP=1 -c "
+            UPDATE power_point SET compensator = NULL WHERE osm_type = 'N' AND osm_id = 1088;
+            DELETE FROM power_point WHERE kind = 'switchgear';
+            DELETE FROM power_polygon WHERE kind = 'switchgear';
+          "
+          # Dry-run succeeds without touching the database.
+          docker run --rm --network powermap-ci \
+            -v "$PWD/tests/fixtures:/fixtures:ro" \
+            powermap-worker:ci ctl backfill \
+              --file /fixtures/synthetic.osm \
+              --tag power=compensator \
+              --tag power=switchgear \
+              --dry-run
+          # Live backfill reprocesses both existing and deleted features via osm2pgsql --append.
+          docker run --rm --network powermap-ci \
+            -v "$PWD/tests/fixtures:/fixtures:ro" \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            -e MIN_SCRATCH_FREE_MB=64 \
+            powermap-worker:ci ctl backfill \
+              --file /fixtures/synthetic.osm \
+              --tag power=compensator \
+              --tag power=switchgear \
+              --cache-mb 128 \
+              --processes 2
+          docker exec pg psql -U power -d power_e2e -tAc "
+            SELECT (SELECT compensator FROM power_point WHERE osm_type = 'N' AND osm_id = 1088),
+                   (SELECT count(*) FROM power_point WHERE kind = 'switchgear'),
+                   (SELECT count(*) FROM power_polygon WHERE kind = 'switchgear');
+          " | grep -qx "synchronous_condenser|2|1"
       - name: Run unified .osh.pbf bootstrap E2E test
         run: |
           docker exec pg createdb -U power power_osh_e2e
@@ -191,7 +249,7 @@ jobs:
           "
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
-            powermap-worker:ci sync-history --refresh-lowzoom
+            powermap-worker:ci ctl sync-history --refresh-lowzoom
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             DO \$\$
             DECLARE
@@ -227,7 +285,7 @@ jobs:
           "
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
-            powermap-worker:ci sync-history
+            powermap-worker:ci ctl sync-history
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             DO \$\$
             DECLARE
@@ -252,7 +310,7 @@ jobs:
           "
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
-            powermap-worker:ci sync-history --reconcile
+            powermap-worker:ci ctl sync-history --reconcile
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             DO \$\$
             DECLARE

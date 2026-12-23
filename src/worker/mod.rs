@@ -1,9 +1,12 @@
+pub mod backfill;
 mod db;
 pub mod grid_outbox;
 pub mod grids;
 mod metrics;
+pub mod query;
 mod replication;
 pub mod seams;
+pub mod status;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -142,10 +145,42 @@ pub enum Command {
         #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9101")]
         metrics_addr: SocketAddr,
     },
-    /// Idempotently apply SQL indexes, materialized views, and Martin tile functions
-    ApplySql,
-    /// Refresh the power_line_lowzoom materialized view concurrently
-    RefreshLowzoom,
+    /// Operational maintenance and diagnostics (`status`, `query`, `backfill`, `compute-grids`, `refresh-lowzoom`, `sync-history`, `trace-seams`)
+    Ctl(CtlArgs),
+    /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
+    History(crate::history::CliArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct CtlArgs {
+    #[command(subcommand)]
+    pub command: CtlCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CtlCommand {
+    /// Print read-only worker/database status (replication lag, outboxes, grids, table sizes)
+    Status,
+    /// Execute a single read-only SQL query inside a PostgreSQL READ ONLY transaction
+    Query {
+        /// SQL query to execute (reads from stdin if omitted or "-")
+        sql: Option<String>,
+        /// Statement timeout in seconds (0 = no timeout)
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+        /// Maximum number of rows to print (0 = unlimited)
+        #[arg(long, default_value_t = 1000)]
+        max_rows: usize,
+        /// Output format: table, tsv, or json
+        #[arg(long, value_enum, default_value_t = query::OutputFormat::Table)]
+        format: query::OutputFormat,
+    },
+    /// Refresh low-zoom materialized view(s) concurrently
+    RefreshLowzoom {
+        /// Also refresh power_line_history_lowzoom concurrently
+        #[arg(long, default_value_t = false)]
+        history: bool,
+    },
     /// Compute synchronous AC grid membership and refresh low-zoom tiles
     ComputeGrids,
     /// Drain the continuous history outbox (or reconcile live vs open history rows)
@@ -181,8 +216,68 @@ pub enum Command {
         #[arg(long, default_value_t = 25)]
         max_cut: usize,
     },
-    /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
-    History(crate::history::CliArgs),
+    /// Backfill or reprocess specific OSM features through flex/power.lua via osm2pgsql --append
+    Backfill {
+        /// OSM tag filter (`key` or `key=value`, repeatable; uses Overpass unless --file is set)
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+
+        /// Raw Overpass QL query or statement (e.g. 'nwr["power"="compensator"];' or 'way(123);')
+        #[arg(long)]
+        overpass: Option<String>,
+
+        /// Local .osm, .osc, or .osm.pbf file to reprocess (optionally filtered with --tag)
+        #[arg(long)]
+        file: Option<PathBuf>,
+
+        /// Bounding box for Overpass queries as "south,west,north,east"
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+
+        /// Disable automatic construction:power / disused:power lifecycle expansion for --tag power=...
+        #[arg(long, default_value_t = false)]
+        exact_tags: bool,
+
+        /// Overpass API interpreter URL
+        #[arg(
+            long,
+            env = "OVERPASS_URL",
+            default_value = backfill::DEFAULT_OVERPASS_URL
+        )]
+        overpass_url: String,
+
+        /// Overpass query timeout in seconds
+        #[arg(long, default_value_t = backfill::DEFAULT_OVERPASS_TIMEOUT_SECS)]
+        overpass_timeout_secs: u32,
+
+        /// Scratch directory for temporary .osc changefiles
+        #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap")]
+        work_dir: PathBuf,
+
+        /// Optional osm2pgsql --flat-nodes file path (must match the live worker)
+        #[arg(long, env = "FLATNODES_PATH")]
+        flatnodes_path: Option<PathBuf>,
+
+        /// osm2pgsql RAM cache in MB for --append
+        #[arg(long, default_value_t = 512)]
+        cache_mb: u32,
+
+        /// osm2pgsql worker processes
+        #[arg(long, env = "OSM2PGSQL_PROCESSES", default_value_t = 4)]
+        processes: u32,
+
+        /// Minimum free space (MiB) required on the flatnodes filesystem before running osm2pgsql
+        #[arg(long, env = "MIN_FLATNODES_FREE_MB", default_value_t = 4096)]
+        min_flatnodes_free_mb: u64,
+
+        /// Minimum free space (MiB) required on the scratch/temp filesystem before running osm2pgsql
+        #[arg(long, env = "MIN_SCRATCH_FREE_MB", default_value_t = 2048)]
+        min_scratch_free_mb: u64,
+
+        /// Fetch/convert elements and print counts without modifying the database
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 fn require_database_url(database_url: Option<&str>) -> Result<&str> {
@@ -268,19 +363,35 @@ async fn check_grid_outbox_and_maybe_run(
     }
 }
 
-pub async fn run(cli: CliArgs) -> Result<()> {
-    match cli.command {
-        Command::History(history_args) => crate::history::run(history_args).await?,
-        Command::ApplySql => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlArgs) -> Result<()> {
+    match ctl.command {
+        CtlCommand::Status => {
+            let db_url = require_database_url(database_url.as_deref())?;
             let pool = db::connect_with_retry(db_url, 30).await?;
-            db::ensure_postgis(&pool).await?;
-            db::apply_migrations(&pool).await?;
-            db::apply_sql_dir(&pool, &cli.sql_dir).await?;
-            info!("SQL scripts applied");
+            status::print_status(&pool).await?;
         }
-        Command::RefreshLowzoom => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+        CtlCommand::Query {
+            sql,
+            timeout_secs,
+            max_rows,
+            format,
+        } => {
+            let sql = query::resolve_sql_input(sql)?;
+            let db_url = require_database_url(database_url.as_deref())?;
+            let pool = db::connect_with_retry(db_url, 30).await?;
+            query::run_query(
+                &pool,
+                &query::QueryOpts {
+                    sql,
+                    timeout_secs,
+                    max_rows,
+                    format,
+                },
+            )
+            .await?;
+        }
+        CtlCommand::RefreshLowzoom { history } => {
+            let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
             let start = Instant::now();
             db::refresh_lowzoom(&client).await?;
@@ -288,9 +399,13 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 elapsed_ms = start.elapsed().as_millis(),
                 "lowzoom materialized view refreshed"
             );
+            if history {
+                history_sync::ensure_sync_indexes(&client).await?;
+                history_sync::refresh_history_lowzoom(&client, true).await?;
+            }
         }
-        Command::ComputeGrids => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+        CtlCommand::ComputeGrids => {
+            let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
             let summary = grids::compute_and_store_grids(&client).await?;
             db::refresh_lowzoom(&client).await?;
@@ -302,12 +417,12 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 "synchronous grids computed and lowzoom refreshed"
             );
         }
-        Command::SyncHistory {
+        CtlCommand::SyncHistory {
             reconcile,
             refresh_lowzoom,
             batch_size,
         } => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
             history_sync::ensure_sync_indexes(&client).await?;
             if reconcile {
@@ -338,7 +453,53 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 history_sync::refresh_history_lowzoom(&client, true).await?;
             }
         }
-        Command::TraceSeams {
+        CtlCommand::Backfill {
+            tags,
+            overpass,
+            file,
+            bbox,
+            exact_tags,
+            overpass_url,
+            overpass_timeout_secs,
+            work_dir,
+            flatnodes_path,
+            cache_mb,
+            processes,
+            min_flatnodes_free_mb,
+            min_scratch_free_mb,
+            dry_run,
+        } => {
+            let (pool, db_url) = if dry_run {
+                (None, database_url.unwrap_or_default())
+            } else {
+                let url = require_database_url(database_url.as_deref())?.to_owned();
+                let pool = db::connect_with_retry(&url, 30).await?;
+                (Some(pool), url)
+            };
+            let opts = backfill::BackfillOpts {
+                tags,
+                overpass,
+                file,
+                bbox,
+                exact_tags,
+                overpass_url,
+                overpass_timeout_secs,
+                work_dir,
+                dry_run,
+                min_flatnodes_free_mb,
+                min_scratch_free_mb,
+                osm_cfg: Osm2pgsqlConfig {
+                    database_url: db_url,
+                    flex_lua_path,
+                    flatnodes_path,
+                    cache_mb,
+                    processes,
+                    max_diff_size_mb: 0,
+                },
+            };
+            backfill::run_backfill(pool.as_ref(), &opts).await?;
+        }
+        CtlCommand::TraceSeams {
             seed_a,
             seed_b,
             coord_a,
@@ -346,7 +507,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             radius_km,
             max_cut,
         } => {
-            let db_url = require_database_url(cli.database_url.as_deref())?;
+            let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
             seams::trace_grid_seams(
                 &client,
@@ -359,6 +520,14 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             )
             .await?;
         }
+    }
+    Ok(())
+}
+
+pub async fn run(cli: CliArgs) -> Result<()> {
+    match cli.command {
+        Command::History(history_args) => crate::history::run(history_args).await?,
+        Command::Ctl(ctl_args) => run_ctl(cli.database_url, cli.flex_lua_path, ctl_args).await?,
         Command::Run {
             pbf_url,
             pbf_path,
@@ -692,6 +861,19 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                             continue;
                         }
 
+                        let lock_conn = match replication::try_acquire_osm2pgsql_lock(&client).await {
+                            Ok(Some(conn)) => conn,
+                            Ok(None) => {
+                                info!("osm2pgsql advisory lock held by another process (e.g. backfill); skipping replication tick");
+                                continue;
+                            }
+                            Err(err) => {
+                                metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
+                                warn!(%err, "failed to acquire osm2pgsql advisory lock; skipping replication tick");
+                                continue;
+                            }
+                        };
+
                         if let Ok(Some(state)) = db::replication_state(&client).await {
                             metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
                             if let Some(target_server) =
@@ -709,7 +891,9 @@ pub async fn run(cli: CliArgs) -> Result<()> {
 
                         metrics.replication_runs_total.fetch_add(1, Ordering::Relaxed);
                         let start = Instant::now();
-                        match replication::run_replication_update(&osm_cfg).await {
+                        let update_res = replication::run_replication_update(&osm_cfg).await;
+                        replication::release_osm2pgsql_lock(lock_conn).await;
+                        match update_res {
                             Ok(()) => {
                                 let ms = start.elapsed().as_millis() as u64;
                                 metrics.last_diff_duration_ms.store(ms, Ordering::Relaxed);
@@ -784,25 +968,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_worker_and_history_subcommands() {
-        let worker_cli = Cli::try_parse_from([
+    fn parses_ctl_and_history_subcommands() {
+        let sync_cli = Cli::try_parse_from([
             "powermap-worker",
             "--database-url",
             "postgres://u:p@h/db",
+            "ctl",
             "sync-history",
             "--reconcile",
         ])
         .unwrap();
         assert_eq!(
-            worker_cli.args.database_url.as_deref(),
+            sync_cli.args.database_url.as_deref(),
             Some("postgres://u:p@h/db")
         );
         assert!(matches!(
-            worker_cli.args.command,
-            Command::SyncHistory {
-                reconcile: true,
-                ..
-            }
+            sync_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::SyncHistory {
+                    reconcile: true,
+                    ..
+                }
+            })
+        ));
+
+        let status_cli = Cli::try_parse_from(["powermap-worker", "ctl", "status"]).unwrap();
+        assert!(matches!(
+            status_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::Status
+            })
+        ));
+
+        let query_cli = Cli::try_parse_from([
+            "powermap-worker",
+            "ctl",
+            "query",
+            "--format",
+            "json",
+            "--max-rows",
+            "50",
+            "SELECT count(*) FROM power_line",
+        ])
+        .unwrap();
+        assert!(matches!(
+            query_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::Query {
+                    sql: Some(ref s),
+                    format: query::OutputFormat::Json,
+                    max_rows: 50,
+                    ..
+                }
+            }) if s == "SELECT count(*) FROM power_line"
+        ));
+
+        assert!(Cli::try_parse_from(["powermap-worker", "ctl", "apply-sql"]).is_err());
+
+        let grids_cli = Cli::try_parse_from(["powermap-worker", "ctl", "compute-grids"]).unwrap();
+        assert!(matches!(
+            grids_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::ComputeGrids
+            })
+        ));
+
+        let lowzoom_cli =
+            Cli::try_parse_from(["powermap-worker", "ctl", "refresh-lowzoom", "--history"])
+                .unwrap();
+        assert!(matches!(
+            lowzoom_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::RefreshLowzoom { history: true }
+            })
         ));
 
         let extract_cli = Cli::try_parse_from([
@@ -862,6 +1100,29 @@ mod tests {
                 grid_fast_cooldown_secs: 0,
                 ..
             }
+        ));
+        let backfill_cli = Cli::try_parse_from([
+            "powermap-worker",
+            "ctl",
+            "backfill",
+            "--tag",
+            "power=switchgear",
+            "--tag",
+            "power=compensator",
+            "--bbox",
+            "30.0,-100.0,32.0,-94.0",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            backfill_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::Backfill {
+                    ref tags,
+                    dry_run: true,
+                    ..
+                }
+            }) if tags == &["power=switchgear", "power=compensator"]
         ));
     }
 }

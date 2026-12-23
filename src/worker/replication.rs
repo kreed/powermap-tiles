@@ -2,10 +2,70 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
+use sqlx::PgPool;
+use sqlx::pool::PoolConnection;
 use tokio::process::Command;
 use tracing::{info, warn};
 
 const MIB: u64 = 1024 * 1024;
+
+/// Session-level Postgres advisory lock key ("PMOSM2PG" in ASCII) serializing
+/// `osm2pgsql` / `osm2pgsql-replication` runs so concurrent `backfill` and
+/// minutely replication cycles never write to flatnodes or slim tables at once.
+pub const OSM2PGSQL_ADVISORY_LOCK_KEY: i64 = 0x504D_4F53_4D32_5047;
+
+/// Non-blocking acquire of the shared `osm2pgsql` advisory lock (used by the
+/// periodic replication loop so a running backfill causes a clean skip).
+pub async fn try_acquire_osm2pgsql_lock(
+    pool: &PgPool,
+) -> Result<Option<PoolConnection<sqlx::Postgres>>> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("acquiring connection for osm2pgsql advisory lock")?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(OSM2PGSQL_ADVISORY_LOCK_KEY)
+        .fetch_one(&mut *conn)
+        .await
+        .context("acquiring osm2pgsql advisory lock")?;
+    if locked { Ok(Some(conn)) } else { Ok(None) }
+}
+
+/// Blocking acquire of the shared `osm2pgsql` advisory lock (used by `backfill`
+/// to wait politely for any in-flight minutely replication cycle to finish).
+pub async fn acquire_osm2pgsql_lock(pool: &PgPool) -> Result<PoolConnection<sqlx::Postgres>> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("acquiring connection for osm2pgsql advisory lock")?;
+    let immediate: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(OSM2PGSQL_ADVISORY_LOCK_KEY)
+        .fetch_one(&mut *conn)
+        .await
+        .context("trying osm2pgsql advisory lock")?;
+    if !immediate {
+        info!("waiting for active osm2pgsql/replication run to release advisory lock");
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(OSM2PGSQL_ADVISORY_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .context("waiting for osm2pgsql advisory lock")?;
+    }
+    Ok(conn)
+}
+
+/// Explicitly release the shared `osm2pgsql` advisory lock, closing the
+/// connection if the unlock fails so PostgreSQL releases it server-side.
+pub async fn release_osm2pgsql_lock(mut conn: PoolConnection<sqlx::Postgres>) {
+    if let Err(err) = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(OSM2PGSQL_ADVISORY_LOCK_KEY)
+        .execute(&mut *conn)
+        .await
+    {
+        warn!(%err, "failed to release osm2pgsql advisory lock; closing connection");
+        let _ = conn.close().await;
+    }
+}
 
 /// Return available unprivileged bytes on the filesystem backing `path`
 /// (walking up to the nearest existing ancestor if `path` does not exist yet).
@@ -54,9 +114,9 @@ pub struct Osm2pgsqlConfig {
 }
 
 impl Osm2pgsqlConfig {
-    fn build_base_import_args(&self) -> Vec<String> {
+    fn build_base_args(&self, mode_flag: &str) -> Vec<String> {
         let mut args = vec![
-            "--create".into(),
+            mode_flag.into(),
             "--slim".into(),
             "--output=flex".into(),
             format!("--style={}", self.flex_lua_path.display()),
@@ -71,15 +131,21 @@ impl Osm2pgsqlConfig {
     }
 
     pub fn build_import_args(&self, pbf_path: &Path) -> Vec<String> {
-        let mut args = self.build_base_import_args();
+        let mut args = self.build_base_args("--create");
         args.push(pbf_path.display().to_string());
         args
     }
 
     pub fn build_stdin_pbf_import_args(&self) -> Vec<String> {
-        let mut args = self.build_base_import_args();
+        let mut args = self.build_base_args("--create");
         args.push("--input-reader=pbf".into());
         args.push("-".into());
+        args
+    }
+
+    pub fn build_append_args(&self, osc_path: &Path) -> Vec<String> {
+        let mut args = self.build_base_args("--append");
+        args.push(osc_path.display().to_string());
         args
     }
 
@@ -357,6 +423,21 @@ pub async fn init_replication(cfg: &Osm2pgsqlConfig, pbf_path: Option<&Path>) ->
     Ok(())
 }
 
+pub async fn run_append(cfg: &Osm2pgsqlConfig, osc_path: &Path) -> Result<()> {
+    let args = cfg.build_append_args(osc_path);
+    info!(osc = %osc_path.display(), "running osm2pgsql --append Flex backfill");
+    let status = Command::new("osm2pgsql")
+        .args(&args)
+        .status()
+        .await
+        .context("failed to spawn osm2pgsql --append")?;
+
+    if !status.success() {
+        bail!("osm2pgsql --append failed with exit status {status}");
+    }
+    Ok(())
+}
+
 pub async fn run_replication_update(cfg: &Osm2pgsqlConfig) -> Result<()> {
     let args = cfg.build_replication_update_args();
     let status = Command::new("osm2pgsql-replication")
@@ -393,6 +474,13 @@ mod tests {
         let stdin_args = cfg.build_stdin_pbf_import_args();
         assert!(stdin_args.contains(&"--input-reader=pbf".to_string()));
         assert_eq!(stdin_args.last().unwrap(), "-");
+
+        let append_args = cfg.build_append_args(Path::new("/tmp/backfill.osc"));
+        assert_eq!(append_args[0], "--append");
+        assert!(append_args.contains(&"--slim".to_string()));
+        assert!(append_args.contains(&"--output=flex".to_string()));
+        assert!(append_args.contains(&"--flat-nodes=/flatnodes/nodes.bin".to_string()));
+        assert_eq!(append_args.last().unwrap(), "/tmp/backfill.osc");
     }
 
     #[test]
