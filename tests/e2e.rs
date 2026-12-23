@@ -422,6 +422,33 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(has_str(&outlines_z11, "outline_kind", "substation"));
     assert!(has_int(&outlines_z11, "outline_max_voltage", 230_000));
     assert!(has_str(&outlines_z11, "outline_kind", "plant"));
+    assert!(
+        pts_z11.iter().any(|f| {
+            matches!(f.get("name"), Some(Value::String(s)) if s == "Test HVDC Converter Station")
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
+                && matches!(f.get("is_dc"), Some(Value::Bool(false)))
+        }),
+        "z11 power-point should emit is_hvdc=true (and preserve is_dc=false) for mixed-frequency HVDC converter substation"
+    );
+    assert!(
+        polys_z11.iter().any(|f| {
+            matches!(f.get("name"), Some(Value::String(s)) if s == "Test HVDC Converter Station")
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
+                && matches!(f.get("is_dc"), Some(Value::Bool(false)))
+        }),
+        "z11 power-polygon should emit is_hvdc=true (and preserve is_dc=false) for mixed-frequency HVDC converter substation"
+    );
+    assert!(
+        outlines_z11.iter().any(|f| {
+            matches!(f.get("outline_kind"), Some(Value::String(s)) if s == "substation")
+                && matches!(
+                    f.get("outline_max_voltage"),
+                    Some(Value::Int(500_000) | Value::SInt(500_000) | Value::UInt(500_000))
+                )
+                && matches!(f.get("outline_is_hvdc"), Some(Value::Bool(true)))
+        }),
+        "z11 power-polygon-outline should emit outline_is_hvdc=true for HVDC converter substation"
+    );
 
     // z12: minor_line, traction, minor_distribution, and <40kV substations appear
     let (x12, y12) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 12);
@@ -430,6 +457,13 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(has_str(&lines_z12, "name", "Test 20kV Minor Line"));
     let pts_z12 = layer_features(&mvt_z12, "power-point");
     assert!(has_str(&pts_z12, "name", "Test Traction Substation"));
+    assert!(
+        pts_z12.iter().any(|f| {
+            matches!(f.get("name"), Some(Value::String(s)) if s == "Test Traction Substation")
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(false)))
+        }),
+        "traction substations must not emit is_hvdc=true (should not style as HVDC)"
+    );
     assert!(has_str(
         &pts_z12,
         "name",
