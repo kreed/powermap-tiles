@@ -425,16 +425,18 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(
         pts_z11.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test HVDC Converter Station")
-                && matches!(f.get("is_dc"), Some(Value::Bool(true)))
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
+                && matches!(f.get("is_dc"), Some(Value::Bool(false)))
         }),
-        "z11 power-point should emit is_dc=true for mixed-frequency HVDC converter substation"
+        "z11 power-point should emit is_hvdc=true (and preserve is_dc=false) for mixed-frequency HVDC converter substation"
     );
     assert!(
         polys_z11.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test HVDC Converter Station")
-                && matches!(f.get("is_dc"), Some(Value::Bool(true)))
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
+                && matches!(f.get("is_dc"), Some(Value::Bool(false)))
         }),
-        "z11 power-polygon should emit is_dc=true for mixed-frequency HVDC converter substation"
+        "z11 power-polygon should emit is_hvdc=true (and preserve is_dc=false) for mixed-frequency HVDC converter substation"
     );
     assert!(
         outlines_z11.iter().any(|f| {
@@ -443,9 +445,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
                     f.get("outline_max_voltage"),
                     Some(Value::Int(500_000) | Value::SInt(500_000) | Value::UInt(500_000))
                 )
-                && matches!(f.get("outline_is_dc"), Some(Value::Bool(true)))
+                && matches!(f.get("outline_is_hvdc"), Some(Value::Bool(true)))
         }),
-        "z11 power-polygon-outline should emit outline_is_dc=true for HVDC converter substation"
+        "z11 power-polygon-outline should emit outline_is_hvdc=true for HVDC converter substation"
     );
 
     // z12: minor_line, traction, minor_distribution, and <40kV substations appear
@@ -458,9 +460,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(
         pts_z12.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test Traction Substation")
-                && matches!(f.get("is_dc"), Some(Value::Bool(false)))
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(false)))
         }),
-        "traction substations must not emit is_dc=true (should not style as HVDC)"
+        "traction substations must not emit is_hvdc=true (should not style as HVDC)"
     );
     assert!(has_str(
         &pts_z12,

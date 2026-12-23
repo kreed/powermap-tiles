@@ -212,12 +212,11 @@ BEGIN
     FROM (
         SELECT
             p.osm_type, p.osm_id, p.kind, p.substation, p.compensator, p.location, p.construction, p.disused,
-            p.max_voltage, p.voltage_pretty, p.frequency,
+            p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
             CASE
                 WHEN p.kind = 'substation'
-                THEN power_substation_is_dc(p.substation, p.frequency, p.is_dc)
-                ELSE p.is_dc
-            END AS is_dc,
+                THEN power_substation_is_hvdc(p.substation, p.frequency, p.is_dc)
+            END AS is_hvdc,
             p.fuel, p.capacity, p.capacity_pretty,
             p.name, p.ref, p.refs::text AS refs,
             p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
@@ -295,11 +294,11 @@ BEGIN
                     (p).location,
                     (poly).fuel, (poly).construction, (poly).disused,
                     (p).max_voltage, (p).voltage_pretty, (p).frequency,
+                    COALESCE((p).is_dc, false) AS is_dc,
                     CASE
                         WHEN (poly).kind = 'substation'
-                        THEN power_substation_is_dc((poly).substation, (p).frequency, (p).is_dc)
-                        ELSE COALESCE((p).is_dc, false)
-                    END AS is_dc,
+                        THEN power_substation_is_hvdc((poly).substation, (p).frequency, (p).is_dc)
+                    END AS is_hvdc,
                     (p).capacity, (p).capacity_pretty,
                     (p).name, (p).ref, (p).refs::text AS refs,
                     (p).operator, (p).operator_wikidata, (p).start_date, (p).wikidata, (p).wikipedia, (p).website,
@@ -324,11 +323,11 @@ BEGIN
                 SELECT
                     (poly).kind AS outline_kind,
                     (p).max_voltage AS outline_max_voltage,
+                    COALESCE((p).is_dc, false) AS outline_is_dc,
                     CASE
                         WHEN (poly).kind = 'substation'
-                        THEN power_substation_is_dc((poly).substation, (p).frequency, (p).is_dc)
-                        ELSE COALESCE((p).is_dc, false)
-                    END AS outline_is_dc,
+                        THEN power_substation_is_hvdc((poly).substation, (p).frequency, (p).is_dc)
+                    END AS outline_is_hvdc,
                     (poly).disused AS outline_disused,
                     (poly).construction AS outline_construction,
                     grid_id,

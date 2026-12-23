@@ -89,7 +89,7 @@ $$;
 -- Matches explicit DC frequency (`0` or semicolon-delimited `0;50`/`60;0`) and HVDC converter
 -- substations (`substation=converter`), while excluding railway traction substations and
 -- AC-to-AC railway frequency converters (`16.7`/`25` Hz).
-CREATE OR REPLACE FUNCTION power_substation_is_dc(
+CREATE OR REPLACE FUNCTION power_substation_is_hvdc(
     substation text,
     frequency text,
     is_dc boolean
