@@ -254,6 +254,10 @@
   <node id="1095" version="1" lat="49.6120" lon="6.1338"/>
   <node id="1096" version="1" lat="49.6126" lon="6.1338"/>
   <node id="1097" version="1" lat="49.6126" lon="6.1332"/>
+  <node id="1098" version="1" lat="49.6130" lon="6.1332"/>
+  <node id="1099" version="1" lat="49.6130" lon="6.1338"/>
+  <node id="1100" version="1" lat="49.6136" lon="6.1338"/>
+  <node id="1101" version="1" lat="49.6136" lon="6.1332"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -763,6 +767,15 @@
     <tag k="voltage" v="138000"/>
     <tag k="location" v="indoor"/>
     <tag k="name" v="Test GIS Hall"/>
+  </way>
+
+  <!-- Sub-40kV distribution substation (not minor_distribution, still hidden until z12) -->
+  <way id="2087" version="1">
+    <nd ref="1098"/><nd ref="1099"/><nd ref="1100"/><nd ref="1101"/><nd ref="1098"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="distribution"/>
+    <tag k="voltage" v="20000"/>
+    <tag k="name" v="Test 20kV Distribution Substation"/>
   </way>
 
   <!-- Relations -->

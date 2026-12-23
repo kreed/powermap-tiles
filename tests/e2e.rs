@@ -364,8 +364,13 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "name",
         "Test Minor Distribution Substation"
     ));
+    assert!(!has_str(
+        &pts_z8,
+        "name",
+        "Test 20kV Distribution Substation"
+    ));
 
-    // z10: traction & minor_distribution substations remain hidden
+    // z10: traction, minor_distribution, and <40kV substations remain hidden
     let (x10, y10) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 10);
     let mvt_z10 = fetch_tile(&pool, 10, x10, y10).await;
     let pts_z10 = layer_features(&mvt_z10, "power-point");
@@ -376,9 +381,14 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "name",
         "Test Minor Distribution Substation"
     ));
+    assert!(!has_str(
+        &pts_z10,
+        "name",
+        "Test 20kV Distribution Substation"
+    ));
 
     // z11: power-polygon and power-polygon-outline layers appear with joined metadata
-    // (traction & minor_distribution substations stay hidden in both points and polygons until z12)
+    // (traction, minor_distribution, and <40kV substations stay hidden in both points and polygons until z12)
     let (x11, y11) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 11);
     let mvt_z11 = fetch_tile(&pool, 11, x11, y11).await;
     let pts_z11 = layer_features(&mvt_z11, "power-point");
@@ -387,6 +397,11 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         &pts_z11,
         "name",
         "Test Minor Distribution Substation"
+    ));
+    assert!(!has_str(
+        &pts_z11,
+        "name",
+        "Test 20kV Distribution Substation"
     ));
     let polys_z11 = layer_features(&mvt_z11, "power-polygon");
     assert!(has_str(&polys_z11, "name", "Horizon Solar Fixture"));
@@ -398,12 +413,17 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "name",
         "Test Minor Distribution Substation"
     ));
+    assert!(!has_str(
+        &polys_z11,
+        "name",
+        "Test 20kV Distribution Substation"
+    ));
     let outlines_z11 = layer_features(&mvt_z11, "power-polygon-outline");
     assert!(has_str(&outlines_z11, "outline_kind", "substation"));
     assert!(has_int(&outlines_z11, "outline_max_voltage", 230_000));
     assert!(has_str(&outlines_z11, "outline_kind", "plant"));
 
-    // z12: minor_line, traction substations, and minor_distribution substations appear
+    // z12: minor_line, traction, minor_distribution, and <40kV substations appear
     let (x12, y12) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 12);
     let mvt_z12 = fetch_tile(&pool, 12, x12, y12).await;
     let lines_z12 = layer_features(&mvt_z12, "power-line");
@@ -415,12 +435,22 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "name",
         "Test Minor Distribution Substation"
     ));
+    assert!(has_str(
+        &pts_z12,
+        "name",
+        "Test 20kV Distribution Substation"
+    ));
     let polys_z12 = layer_features(&mvt_z12, "power-polygon");
     assert!(has_str(&polys_z12, "name", "Test Traction Substation"));
     assert!(has_str(
         &polys_z12,
         "name",
         "Test Minor Distribution Substation"
+    ));
+    assert!(has_str(
+        &polys_z12,
+        "name",
+        "Test 20kV Distribution Substation"
     ));
 
     // z13: tower appears, pole still hidden; switchgear areas render (points stay hidden)

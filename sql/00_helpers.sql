@@ -70,12 +70,28 @@ AS $$
     END;
 $$;
 
+-- True when a substation should be deferred to z12+ (minor_distribution, traction,
+-- or tagged voltage < 40 kV). Unknown-voltage substations stay visible at z10-z11.
+CREATE OR REPLACE FUNCTION power_substation_is_minor(
+    substation text,
+    max_voltage integer
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT COALESCE(substation, '') IN ('minor_distribution', 'traction')
+        OR COALESCE(max_voltage < 40000, false);
+$$;
+
 -- Shared z10-z14 point visibility rules across substations, plants, generators,
 -- and line/substation equipment.
 CREATE OR REPLACE FUNCTION power_point_visible_z10(
     z integer,
     kind text,
     substation text,
+    max_voltage integer,
     fuel text,
     capacity bigint
 )
@@ -85,7 +101,7 @@ IMMUTABLE
 PARALLEL SAFE
 AS $$
     SELECT
-        (kind = 'substation' AND (z >= 12 OR COALESCE(substation, '') NOT IN ('minor_distribution', 'traction')))
+        (kind = 'substation' AND (z >= 12 OR NOT power_substation_is_minor(substation, max_voltage)))
         OR (kind = 'plant' AND (
             z >= 12
             OR (z = 11 AND capacity IS NOT NULL)
@@ -101,11 +117,12 @@ AS $$
 $$;
 
 -- Shared z11-z14 polygon visibility rules (major substations/plants at z11+,
--- minor_distribution/traction substations at z12+, generator/switchgear polygons at z13+).
+-- minor_distribution/traction/<40 kV substations at z12+, generator/switchgear polygons at z13+).
 CREATE OR REPLACE FUNCTION power_polygon_visible(
     z integer,
     kind text,
-    substation text
+    substation text,
+    max_voltage integer
 )
 RETURNS boolean
 LANGUAGE sql
@@ -113,7 +130,7 @@ IMMUTABLE
 PARALLEL SAFE
 AS $$
     SELECT kind = 'plant'
-        OR (kind = 'substation' AND (z >= 12 OR COALESCE(substation, '') NOT IN ('minor_distribution', 'traction')))
+        OR (kind = 'substation' AND (z >= 12 OR NOT power_substation_is_minor(substation, max_voltage)))
         OR (z >= 13 AND kind IN ('generator', 'switchgear'));
 $$;
 
