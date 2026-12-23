@@ -138,7 +138,7 @@ BEGIN
               (p.kind = 'substation' AND (p.max_voltage >= 200000 OR p.is_dc))
               OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 300000000)
           )
-          AND NOT (p.kind = 'substation' AND COALESCE(p.substation, '') IN ('minor_distribution', 'traction'))
+          AND NOT (p.kind = 'substation' AND power_substation_is_minor(p.substation, p.max_voltage))
         UNION ALL
         -- z8-z9: matches power_point_history_z8_idx
         SELECT p.*
@@ -149,7 +149,7 @@ BEGIN
               (p.kind = 'substation' AND (p.max_voltage >= 40000 OR p.is_dc))
               OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 30000000)
           )
-          AND NOT (p.kind = 'substation' AND COALESCE(p.substation, '') IN ('minor_distribution', 'traction'))
+          AND NOT (p.kind = 'substation' AND power_substation_is_minor(p.substation, p.max_voltage))
         UNION ALL
         -- z10-z12: matches power_point_history_major_idx (skips equipment & <100 kW rooftop solar)
         SELECT p.*
@@ -169,14 +169,14 @@ BEGIN
                   )
               )
           )
-          AND power_point_visible_z10(z, p.kind, p.substation, p.fuel, p.capacity)
+          AND power_point_visible_z10(z, p.kind, p.substation, p.max_voltage, p.fuel, p.capacity)
         UNION ALL
         -- z13-z14: matches power_point_history_geom_idx (adds towers, converters, poles, substation equipment)
         SELECT p.*
         FROM power_point_history p
         WHERE z >= 13
           AND p.geom && bounds
-          AND power_point_visible_z10(z, p.kind, p.substation, p.fuel, p.capacity)
+          AND power_point_visible_z10(z, p.kind, p.substation, p.max_voltage, p.fuel, p.capacity)
     )
     SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
     FROM (
@@ -228,7 +228,7 @@ BEGIN
            AND p.vf = poly.vf
            AND p.vt = poly.vt
         WHERE poly.geom && bounds
-          AND power_polygon_visible(z, poly.kind, poly.substation)
+          AND power_polygon_visible(z, poly.kind, poly.substation, p.max_voltage)
     )
     SELECT
         (
@@ -320,3 +320,7 @@ COMMENT ON FUNCTION power_history_tile(integer, integer, integer) IS $tj${
     {"id": "power-polygon-outline", "minzoom": 11, "maxzoom": 14, "fields": {}}
   ]
 }$tj$;
+
+-- Clean up previous helper overloads once both live and history callers have migrated.
+DROP FUNCTION IF EXISTS power_point_visible_z10(integer, text, text, text, bigint);
+DROP FUNCTION IF EXISTS power_polygon_visible(integer, text, text);
