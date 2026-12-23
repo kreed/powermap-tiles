@@ -222,13 +222,9 @@ pub enum CtlCommand {
         #[arg(long = "tag")]
         tags: Vec<String>,
 
-        /// Raw Overpass QL query or statement (e.g. 'nwr["power"="compensator"];')
+        /// Raw Overpass QL query or statement (e.g. 'nwr["power"="compensator"];' or 'way(123);')
         #[arg(long)]
         overpass: Option<String>,
-
-        /// Specific OSM element IDs (comma-separated or repeatable: n123,w456,r789 or way/456)
-        #[arg(long = "ids")]
-        ids: Vec<String>,
 
         /// Local .osm, .osc, or .osm.pbf file to reprocess (optionally filtered with --tag)
         #[arg(long)]
@@ -254,14 +250,6 @@ pub enum CtlCommand {
         #[arg(long, default_value_t = backfill::DEFAULT_OVERPASS_TIMEOUT_SECS)]
         overpass_timeout_secs: u32,
 
-        /// OSM v0.6 API base URL for --ids fetches
-        #[arg(
-            long,
-            env = "OSM_API_URL",
-            default_value = backfill::DEFAULT_OSM_API_URL
-        )]
-        osm_api_url: String,
-
         /// Scratch directory for temporary .osc changefiles
         #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap")]
         work_dir: PathBuf,
@@ -286,25 +274,9 @@ pub enum CtlCommand {
         #[arg(long, env = "MIN_SCRATCH_FREE_MB", default_value_t = 2048)]
         min_scratch_free_mb: u64,
 
-        /// Write and retain the generated .osc changefile at this path
-        #[arg(long)]
-        keep_osc: Option<PathBuf>,
-
         /// Fetch/convert elements and print counts without modifying the database
         #[arg(long, default_value_t = false)]
         dry_run: bool,
-
-        /// Refresh power_line_lowzoom concurrently after appending
-        #[arg(long, default_value_t = false)]
-        refresh_lowzoom: bool,
-
-        /// Drain the history outbox immediately after appending
-        #[arg(long, default_value_t = false)]
-        sync_history: bool,
-
-        /// Recompute synchronous grids immediately after appending
-        #[arg(long, default_value_t = false)]
-        compute_grids: bool,
     },
 }
 
@@ -484,24 +456,18 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
         CtlCommand::Backfill {
             tags,
             overpass,
-            ids,
             file,
             bbox,
             exact_tags,
             overpass_url,
             overpass_timeout_secs,
-            osm_api_url,
             work_dir,
             flatnodes_path,
             cache_mb,
             processes,
             min_flatnodes_free_mb,
             min_scratch_free_mb,
-            keep_osc,
             dry_run,
-            refresh_lowzoom,
-            sync_history,
-            compute_grids,
         } => {
             let (pool, db_url) = if dry_run {
                 (None, database_url.unwrap_or_default())
@@ -513,19 +479,13 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             let opts = backfill::BackfillOpts {
                 tags,
                 overpass,
-                ids,
                 file,
                 bbox,
                 exact_tags,
                 overpass_url,
                 overpass_timeout_secs,
-                osm_api_url,
                 work_dir,
-                keep_osc,
                 dry_run,
-                refresh_lowzoom,
-                sync_history,
-                compute_grids,
                 min_flatnodes_free_mb,
                 min_scratch_free_mb,
                 osm_cfg: Osm2pgsqlConfig {
