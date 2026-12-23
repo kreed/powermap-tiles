@@ -3,6 +3,7 @@ mod db;
 pub mod grid_outbox;
 pub mod grids;
 mod metrics;
+pub mod query;
 mod replication;
 pub mod seams;
 pub mod status;
@@ -144,7 +145,7 @@ pub enum Command {
         #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9101")]
         metrics_addr: SocketAddr,
     },
-    /// Operational maintenance and diagnostics (`status`, `backfill`, `compute-grids`, `refresh-lowzoom`, `sync-history`, `apply-sql`, `trace-seams`)
+    /// Operational maintenance and diagnostics (`status`, `query`, `backfill`, `compute-grids`, `refresh-lowzoom`, `sync-history`, `trace-seams`)
     Ctl(CtlArgs),
     /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
     History(crate::history::CliArgs),
@@ -160,8 +161,20 @@ pub struct CtlArgs {
 pub enum CtlCommand {
     /// Print read-only worker/database status (replication lag, outboxes, grids, table sizes)
     Status,
-    /// Idempotently apply SQL migrations, indexes, materialized views, and Martin tile functions
-    ApplySql,
+    /// Execute a single read-only SQL query inside a PostgreSQL READ ONLY transaction
+    Query {
+        /// SQL query to execute (reads from stdin if omitted or "-")
+        sql: Option<String>,
+        /// Statement timeout in seconds (0 = no timeout)
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+        /// Maximum number of rows to print (0 = unlimited)
+        #[arg(long, default_value_t = 1000)]
+        max_rows: usize,
+        /// Output format: table, tsv, or json
+        #[arg(long, value_enum, default_value_t = query::OutputFormat::Table)]
+        format: query::OutputFormat,
+    },
     /// Refresh low-zoom materialized view(s) concurrently
     RefreshLowzoom {
         /// Also refresh power_line_history_lowzoom concurrently
@@ -378,25 +391,32 @@ async fn check_grid_outbox_and_maybe_run(
     }
 }
 
-async fn run_ctl(
-    database_url: Option<String>,
-    flex_lua_path: PathBuf,
-    sql_dir: PathBuf,
-    ctl: CtlArgs,
-) -> Result<()> {
+async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlArgs) -> Result<()> {
     match ctl.command {
         CtlCommand::Status => {
             let db_url = require_database_url(database_url.as_deref())?;
             let pool = db::connect_with_retry(db_url, 30).await?;
             status::print_status(&pool).await?;
         }
-        CtlCommand::ApplySql => {
+        CtlCommand::Query {
+            sql,
+            timeout_secs,
+            max_rows,
+            format,
+        } => {
+            let sql = query::resolve_sql_input(sql)?;
             let db_url = require_database_url(database_url.as_deref())?;
             let pool = db::connect_with_retry(db_url, 30).await?;
-            db::ensure_postgis(&pool).await?;
-            db::apply_migrations(&pool).await?;
-            db::apply_sql_dir(&pool, &sql_dir).await?;
-            info!("SQL scripts applied");
+            query::run_query(
+                &pool,
+                &query::QueryOpts {
+                    sql,
+                    timeout_secs,
+                    max_rows,
+                    format,
+                },
+            )
+            .await?;
         }
         CtlCommand::RefreshLowzoom { history } => {
             let db_url = require_database_url(database_url.as_deref())?;
@@ -547,9 +567,7 @@ async fn run_ctl(
 pub async fn run(cli: CliArgs) -> Result<()> {
     match cli.command {
         Command::History(history_args) => crate::history::run(history_args).await?,
-        Command::Ctl(ctl_args) => {
-            run_ctl(cli.database_url, cli.flex_lua_path, cli.sql_dir, ctl_args).await?
-        }
+        Command::Ctl(ctl_args) => run_ctl(cli.database_url, cli.flex_lua_path, ctl_args).await?,
         Command::Run {
             pbf_url,
             pbf_path,
@@ -1021,6 +1039,31 @@ mod tests {
                 command: CtlCommand::Status
             })
         ));
+
+        let query_cli = Cli::try_parse_from([
+            "powermap-worker",
+            "ctl",
+            "query",
+            "--format",
+            "json",
+            "--max-rows",
+            "50",
+            "SELECT count(*) FROM power_line",
+        ])
+        .unwrap();
+        assert!(matches!(
+            query_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::Query {
+                    sql: Some(ref s),
+                    format: query::OutputFormat::Json,
+                    max_rows: 50,
+                    ..
+                }
+            }) if s == "SELECT count(*) FROM power_line"
+        ));
+
+        assert!(Cli::try_parse_from(["powermap-worker", "ctl", "apply-sql"]).is_err());
 
         let grids_cli = Cli::try_parse_from(["powermap-worker", "ctl", "compute-grids"]).unwrap();
         assert!(matches!(
