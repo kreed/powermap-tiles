@@ -16,9 +16,9 @@ pub const DEFAULT_HISTORY_PBF_URL: &str =
 /// Full-parity `osmium tags-filter` expressions matching `flex/power.lua`
 /// (keeps deletion tombstones and tag-removal versions intact).
 pub const OSMIUM_TAG_FILTERS: &[&str] = &[
-    "w/power=line,minor_line,cable,minor_cable,construction,disused",
-    "w/construction:power=line,minor_line,cable,minor_cable",
-    "w/disused:power=line,minor_line,cable,minor_cable",
+    "w/power=line,minor_line,cable,minor_cable,portal,construction,disused",
+    "w/construction:power=line,minor_line,cable,minor_cable,portal",
+    "w/disused:power=line,minor_line,cable,minor_cable,portal",
     "nwr/power=substation,sub_station,station,switchgear,plant,generator,compensator,converter,construction,disused",
     "nwr/construction:power=substation,sub_station,station,switchgear,plant,generator,compensator,converter",
     "nwr/disused:power=substation,sub_station,station,switchgear,plant,generator,compensator,converter",

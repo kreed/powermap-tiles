@@ -275,6 +275,9 @@ const POINT_ANY_COL_CHANGED_EXPR: &str = "(
     h.kind IS DISTINCT FROM l.kind
     OR h.substation IS DISTINCT FROM l.substation
     OR h.compensator IS DISTINCT FROM l.compensator
+    OR h.switch IS DISTINCT FROM l.switch
+    OR h.transformer IS DISTINCT FROM l.transformer
+    OR h.rating IS DISTINCT FROM l.rating
     OR h.location IS DISTINCT FROM l.location
     OR h.construction IS DISTINCT FROM l.construction
     OR h.disused IS DISTINCT FROM l.disused
@@ -531,6 +534,9 @@ async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
          SET kind = l.kind,
              substation = l.substation,
              compensator = l.compensator,
+             switch = l.switch,
+             transformer = l.transformer,
+             rating = l.rating,
              location = l.location,
              construction = l.construction,
              disused = l.disused,
@@ -590,13 +596,15 @@ async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
 
     touched += sqlx::query(
         "INSERT INTO power_point_history (
-             osm_type, osm_id, kind, substation, compensator, location, construction, disused,
+             osm_type, osm_id, kind, substation, compensator, switch, transformer, rating,
+             location, construction, disused,
              max_voltage, voltage_pretty, frequency, is_dc, fuel, capacity, capacity_pretty,
              name, ref, refs, operator, operator_wikidata, start_date,
              wikidata, wikipedia, website, vf, vt, geom
          )
          SELECT
-             l.osm_type, l.osm_id, l.kind, l.substation, l.compensator, l.location, l.construction, l.disused,
+             l.osm_type, l.osm_id, l.kind, l.substation, l.compensator, l.switch, l.transformer, l.rating,
+             l.location, l.construction, l.disused,
              l.max_voltage, l.voltage_pretty, l.frequency, l.is_dc, l.fuel, l.capacity, l.capacity_pretty,
              l.name, l.ref, l.refs, l.operator, l.operator_wikidata, l.start_date,
              l.wikidata, l.wikipedia, l.website, d.day_ts, $1, l.geom

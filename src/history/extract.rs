@@ -390,7 +390,7 @@ impl<WL: Write, WP: Write, WG: Write> Extractor<WL, WP, WG> {
                     continue;
                 }
                 let feature = v.power.as_ref().and_then(|p| {
-                    if p.kind.is_line() {
+                    if p.kind.is_line() || p.kind == PowerKind::Portal {
                         if pts.len() < 2 {
                             return None;
                         }
