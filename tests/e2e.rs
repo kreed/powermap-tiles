@@ -58,13 +58,19 @@ fn layer_features(mvt: &[u8], layer_name: &str) -> Vec<HashMap<String, Value>> {
         .collect()
 }
 
+fn as_int(val: Option<&Value>) -> Option<i64> {
+    match val {
+        Some(Value::Int(v)) => Some(*v),
+        Some(Value::SInt(v)) => Some(*v),
+        Some(Value::UInt(v)) => i64::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
 fn has_int(features: &[HashMap<String, Value>], key: &str, expected: i64) -> bool {
-    features.iter().any(|props| match props.get(key) {
-        Some(Value::Int(v)) => *v == expected,
-        Some(Value::SInt(v)) => *v == expected,
-        Some(Value::UInt(v)) => i64::try_from(*v).ok() == Some(expected),
-        _ => false,
-    })
+    features
+        .iter()
+        .any(|props| as_int(props.get(key)) == Some(expected))
 }
 
 fn has_str(features: &[HashMap<String, Value>], key: &str, expected: &str) -> bool {
@@ -548,22 +554,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(
         pts_z14.iter().any(|f| {
             matches!(f.get("kind"), Some(Value::String(s)) if s == "switch")
-                && matches!(
-                    f.get("angle"),
-                    Some(Value::Int(a) | Value::SInt(a)) if (0..180).contains(a)
-                )
+                && as_int(f.get("angle")) == Some(90)
         }),
-        "z14 power-point should emit line-aligned angle [0, 180) for switches on a line"
-    );
-    assert!(
-        pts_z14.iter().any(|f| {
-            matches!(f.get("kind"), Some(Value::String(s)) if s == "portal")
-                && matches!(
-                    f.get("angle"),
-                    Some(Value::Int(a) | Value::SInt(a)) if (0..180).contains(a)
-                )
-        }),
-        "z14 power-point should emit line-aligned angle [0, 180) for portal nodes on a line"
+        "z14 power-point should emit angle=90 for circuit breaker 1106 on East-West bay 2090"
     );
     assert!(
         !pts_z14.iter().any(|f| {
@@ -578,8 +571,18 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
                 && matches!(f.get("transformer"), Some(Value::String(s)) if s == "main")
                 && matches!(f.get("rating"), Some(Value::String(s)) if s == "150 MVA")
                 && matches!(f.get("voltage_pretty"), Some(Value::String(s)) if s == "230 kV; 115 kV")
+                && as_int(f.get("angle")) == Some(90)
         }),
-        "z14 power-point should emit transformer subtype, rating, and primary/secondary voltage_pretty"
+        "z14 power-point should emit transformer subtype, rating, primary/secondary voltage_pretty, and angle=90"
+    );
+    let (px14, py14) = tile_coords(49.702, 6.260, 14);
+    let portal_pts = layer_features(&fetch_tile(&pool, 14, px14, py14).await, "power-point");
+    assert!(
+        portal_pts.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "portal")
+                && matches!(as_int(f.get("angle")), Some(a) if (0..180).contains(&a))
+        }),
+        "z14 power-point should emit line-aligned angle [0, 180) for portal node 962 on ways 2039/2040"
     );
     assert!(!has_str(&pts_z14, "kind", "switchgear"));
     let sg_node_count: i64 = sqlx::query_scalar(
