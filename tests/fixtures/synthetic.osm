@@ -262,6 +262,20 @@
   <node id="1103" version="1" lat="49.6140" lon="6.1338"/>
   <node id="1104" version="1" lat="49.6146" lon="6.1338"/>
   <node id="1105" version="1" lat="49.6146" lon="6.1332"/>
+  <!-- Equipment metadata & portal way fixtures (z14) -->
+  <node id="1106" version="1" lat="49.6122" lon="6.1318">
+    <tag k="power" v="switch"/>
+    <tag k="switch" v="circuit_breaker"/>
+  </node>
+  <node id="1107" version="1" lat="49.6122" lon="6.1322">
+    <tag k="power" v="transformer"/>
+    <tag k="transformer" v="main"/>
+    <tag k="voltage:primary" v="230000"/>
+    <tag k="voltage:secondary" v="115000"/>
+    <tag k="rating" v="150 MVA"/>
+  </node>
+  <node id="1108" version="1" lat="49.6118" lon="6.1318"/>
+  <node id="1109" version="1" lat="49.6118" lon="6.1324"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -790,6 +804,12 @@
     <tag k="voltage" v="500000"/>
     <tag k="frequency" v="0;60"/>
     <tag k="name" v="Test HVDC Converter Station"/>
+  </way>
+
+  <!-- Portal drawn as a way (z14+ gantry beam + portal_post endpoint dots) -->
+  <way id="2089" version="1">
+    <nd ref="1108"/><nd ref="1109"/>
+    <tag k="power" v="portal"/>
   </way>
 
   <!-- Relations -->

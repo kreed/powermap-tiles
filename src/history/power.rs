@@ -100,6 +100,9 @@ pub struct ParsedPower {
     pub capacity_pretty: Option<String>,
     pub substation: Option<String>,
     pub compensator: Option<String>,
+    pub switch: Option<String>,
+    pub transformer: Option<String>,
+    pub rating: Option<String>,
     pub name: Option<String>,
     pub ref_tag: Option<String>,
     pub refs: BTreeMap<String, String>,
@@ -308,6 +311,9 @@ where
     let mut line_subtype: Option<&str> = None;
     let mut location: Option<&str> = None;
     let mut voltage: Option<&str> = None;
+    let mut voltage_primary: Option<&str> = None;
+    let mut voltage_secondary: Option<&str> = None;
+    let mut voltage_tertiary: Option<&str> = None;
     let mut frequency: Option<&str> = None;
     let mut cables: Option<&str> = None;
     let mut circuits: Option<&str> = None;
@@ -318,7 +324,9 @@ where
     let mut capacity_tag: Option<&str> = None;
     let mut substation: Option<&str> = None;
     let mut compensator: Option<&str> = None;
+    let mut switch_tag: Option<&str> = None;
     let mut transformer: Option<&str> = None;
+    let mut rating: Option<&str> = None;
     let mut name: Option<&str> = None;
     let mut ref_tag: Option<&str> = None;
     let mut refs: BTreeMap<String, String> = BTreeMap::new();
@@ -340,6 +348,9 @@ where
             "line" => line_subtype = Some(v),
             "location" => location = Some(v),
             "voltage" => voltage = Some(v),
+            "voltage:primary" => voltage_primary = Some(v),
+            "voltage:secondary" => voltage_secondary = Some(v),
+            "voltage:tertiary" => voltage_tertiary = Some(v),
             "frequency" => frequency = Some(v),
             "cables" => cables = Some(v),
             "circuits" => circuits = Some(v),
@@ -350,7 +361,9 @@ where
             "capacity" => capacity_tag = Some(v),
             "substation" => substation = Some(v),
             "compensator" => compensator = Some(v),
+            "switch" => switch_tag = Some(v),
             "transformer" => transformer = Some(v),
+            "rating" => rating = Some(v),
             "name" => name = Some(v),
             "ref" => ref_tag = Some(v),
             "operator" => operator = Some(v),
@@ -401,7 +414,21 @@ where
         return None;
     }
 
-    let (voltages, max_voltage, voltage_pretty) = parse_voltages(voltage);
+    let combined_voltage: Option<String> = if kind.is_point_kind() {
+        let parts: Vec<&str> = [
+            voltage,
+            voltage_primary,
+            voltage_secondary,
+            voltage_tertiary,
+        ]
+        .into_iter()
+        .filter_map(trim_non_empty)
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(";"))
+    } else {
+        trim_non_empty(voltage).map(str::to_owned)
+    };
+    let (voltages, max_voltage, voltage_pretty) = parse_voltages(combined_voltage.as_deref());
     // Match flex/power.lua: demote known <40 kV lines/cables to minor_line/minor_cable.
     if kind == PowerKind::Line && max_voltage.is_some_and(|v| v < 40_000) {
         kind = PowerKind::MinorLine;
@@ -410,7 +437,7 @@ where
     }
 
     let frequency_trimmed = trim_non_empty(frequency).map(str::to_owned);
-    let is_dc = frequency_trimmed.as_deref() == Some("0");
+    let is_dc = kind != PowerKind::Portal && frequency_trimmed.as_deref() == Some("0");
     let fuel = parse_fuel(plant_source.or(gen_source));
     let (capacity, capacity_pretty) = parse_capacity(plant_output.or(gen_output).or(capacity_tag));
 
@@ -432,6 +459,9 @@ where
         capacity_pretty,
         substation: trim_non_empty(substation).map(str::to_owned),
         compensator: trim_non_empty(compensator).map(str::to_owned),
+        switch: trim_non_empty(switch_tag).map(str::to_owned),
+        transformer: trim_non_empty(transformer).map(str::to_owned),
+        rating: trim_non_empty(rating).map(str::to_owned),
         name: trim_non_empty(name).map(str::to_owned),
         ref_tag: trim_non_empty(ref_tag).map(str::to_owned),
         refs,
@@ -489,10 +519,31 @@ mod tests {
         let comp = parse_power_tags([
             ("power", "compensator"),
             ("compensator", "synchronous_condenser"),
+            ("rating", "50 Mvar"),
         ])
         .unwrap();
         assert_eq!(comp.kind, PowerKind::Compensator);
         assert_eq!(comp.compensator.as_deref(), Some("synchronous_condenser"));
+        assert_eq!(comp.rating.as_deref(), Some("50 Mvar"));
+
+        let xfmr = parse_power_tags([
+            ("power", "transformer"),
+            ("transformer", "main"),
+            ("voltage:primary", "230000"),
+            ("voltage:secondary", "115000"),
+            ("rating", "150 MVA"),
+        ])
+        .unwrap();
+        assert_eq!(xfmr.kind, PowerKind::Transformer);
+        assert_eq!(xfmr.transformer.as_deref(), Some("main"));
+        assert_eq!(xfmr.max_voltage, Some(230_000));
+        assert_eq!(xfmr.voltage_pretty.as_deref(), Some("230 kV; 115 kV"));
+        assert_eq!(xfmr.rating.as_deref(), Some("150 MVA"));
+
+        let breaker =
+            parse_power_tags([("power", "switch"), ("switch", "circuit_breaker")]).unwrap();
+        assert_eq!(breaker.kind, PowerKind::Switch);
+        assert_eq!(breaker.switch.as_deref(), Some("circuit_breaker"));
 
         let disused_flag = parse_power_tags([("power", "line"), ("disused", "yes")]).unwrap();
         assert_eq!(disused_flag.kind, PowerKind::Line);

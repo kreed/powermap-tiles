@@ -170,7 +170,33 @@ CREATE OR REPLACE FUNCTION power_polygon_buffer(kind text)
 RETURNS integer
 LANGUAGE sql
 IMMUTABLE
+STRICT
 PARALLEL SAFE
 AS $$
     SELECT CASE WHEN kind = 'generator' THEN 32 ELSE 2 END;
+$$;
+
+-- Orientation (integer degrees clockwise from North, normalized to [0, 179]) of
+-- a power line at the closest point to `pt`, measured over +/- 5 Mercator meters
+-- along `line_geom`. Returns NULL if `line_geom` is degenerate.
+CREATE OR REPLACE FUNCTION power_line_azimuth_at(
+    line_geom geometry,
+    pt geometry
+)
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+STRICT
+PARALLEL SAFE
+AS $$
+    SELECT ((round(degrees(ST_Azimuth(
+        ST_LineInterpolatePoint(line_geom, GREATEST(0.0, frac - delta)),
+        ST_LineInterpolatePoint(line_geom, LEAST(1.0, frac + delta))
+    )))::integer % 180) + 180) % 180
+    FROM (
+        SELECT
+            ST_LineLocatePoint(line_geom, pt) AS frac,
+            LEAST(0.5, 5.0 / NULLIF(ST_Length(line_geom), 0.0)) AS delta
+    ) s
+    WHERE s.delta IS NOT NULL;
 $$;

@@ -79,11 +79,12 @@ BEGIN
           AND l.kind IN ('line', 'cable')
           AND (l.max_voltage >= 40000 OR l.is_dc)
         UNION ALL
-        -- z12-z14: matches power_line_geom_idx
+        -- z12-z14: matches power_line_geom_idx (way portals only at z14+)
         SELECT l.*
         FROM power_line l
         WHERE z >= 12
           AND l.geom && bounds
+          AND (l.kind <> 'portal' OR z >= 14)
     )
     SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt
     FROM (
@@ -210,30 +211,89 @@ BEGIN
     )
     SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
     FROM (
+        SELECT * FROM (
+            SELECT
+                p.osm_type, p.osm_id, p.kind, p.substation, p.compensator,
+                p.switch, p.transformer, p.rating,
+                ang.angle,
+                p.location, p.construction, p.disused,
+                p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
+                CASE
+                    WHEN p.kind = 'substation'
+                    THEN power_substation_is_hvdc(p.substation, p.frequency, p.is_dc)
+                END AS is_hvdc,
+                p.fuel, p.capacity, p.capacity_pretty,
+                p.name, p.ref, p.refs::text AS refs,
+                p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
+                g.grid_id,
+                CASE
+                    WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
+                    THEN ';' || array_to_string(g.grid_ids, ';') || ';'
+                END AS grid_ids,
+                round(gs.approx_km)::integer AS grid_km,
+                gs.name AS grid_name,
+                ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
+            FROM filtered p
+            LEFT JOIN LATERAL (
+                SELECT power_line_azimuth_at(l.geom, p.geom) AS angle
+                FROM power_line l
+                WHERE z >= 13
+                  AND p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
+                  AND l.kind <> 'portal'
+                  AND ST_DWithin(l.geom, p.geom, 2.0)
+                  AND ST_Length(l.geom) > 0
+                ORDER BY COALESCE(l.line_subtype = 'busbar', false) ASC, ST_Distance(l.geom, p.geom) ASC
+                LIMIT 1
+            ) ang ON true
+            LEFT JOIN power_grid_membership g
+                ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
+            LEFT JOIN power_grid_stats gs
+                ON gs.grid_id = g.grid_id
+            ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
+        ) pts
+        UNION ALL
         SELECT
-            p.osm_type, p.osm_id, p.kind, p.substation, p.compensator, p.location, p.construction, p.disused,
-            p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
-            CASE
-                WHEN p.kind = 'substation'
-                THEN power_substation_is_hvdc(p.substation, p.frequency, p.is_dc)
-            END AS is_hvdc,
-            p.fuel, p.capacity, p.capacity_pretty,
-            p.name, p.ref, p.refs::text AS refs,
-            p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
-            g.grid_id,
-            CASE
-                WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
-                THEN ';' || array_to_string(g.grid_ids, ';') || ';'
-            END AS grid_ids,
-            round(gs.approx_km)::integer AS grid_km,
-            gs.name AS grid_name,
-            ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
-        FROM filtered p
-        LEFT JOIN power_grid_membership g
-            ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
-        LEFT JOIN power_grid_stats gs
-            ON gs.grid_id = g.grid_id
-        ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
+            'W'::char(1) AS osm_type,
+            l.osm_id,
+            'portal_post'::text AS kind,
+            NULL::text AS substation,
+            NULL::text AS compensator,
+            NULL::text AS switch,
+            NULL::text AS transformer,
+            NULL::text AS rating,
+            NULL::integer AS angle,
+            l.location,
+            l.construction,
+            l.disused,
+            NULL::integer AS max_voltage,
+            NULL::text AS voltage_pretty,
+            NULL::text AS frequency,
+            false AS is_dc,
+            NULL::boolean AS is_hvdc,
+            NULL::text AS fuel,
+            NULL::bigint AS capacity,
+            NULL::text AS capacity_pretty,
+            NULL::text AS name,
+            NULL::text AS ref,
+            NULL::text AS refs,
+            NULL::text AS operator,
+            NULL::text AS operator_wikidata,
+            NULL::text AS start_date,
+            NULL::text AS wikidata,
+            NULL::text AS wikipedia,
+            NULL::text AS website,
+            NULL::text AS grid_id,
+            NULL::text AS grid_ids,
+            NULL::integer AS grid_km,
+            NULL::text AS grid_name,
+            ST_AsMVTGeom(ep.geom, bounds, 4096, 128, true) AS geom
+        FROM power_line l
+        CROSS JOIN LATERAL (
+            VALUES (ST_StartPoint(l.geom)), (ST_EndPoint(l.geom))
+        ) AS ep(geom)
+        WHERE z >= 14
+          AND l.kind = 'portal'
+          AND l.geom && bounds
     ) q
     WHERE q.geom IS NOT NULL;
 

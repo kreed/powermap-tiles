@@ -217,6 +217,24 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         } else {
             None
         };
+        let sw = if p.kind == PowerKind::Switch {
+            p.switch.as_deref()
+        } else {
+            None
+        };
+        let xfmr = if p.kind == PowerKind::Transformer {
+            p.transformer.as_deref()
+        } else {
+            None
+        };
+        let rating = if matches!(
+            p.kind,
+            PowerKind::Transformer | PowerKind::Compensator | PowerKind::Converter
+        ) {
+            p.rating.as_deref()
+        } else {
+            None
+        };
         let is_gen = matches!(p.kind, PowerKind::Plant | PowerKind::Generator);
         let fuel = if is_gen { p.fuel.as_deref() } else { None };
         let cap = if is_gen { p.capacity } else { None };
@@ -227,7 +245,8 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         };
         let refs_json = format_refs_json(&p.refs);
 
-        // Columns: osm_type, osm_id, kind, substation, compensator, location, construction, disused,
+        // Columns: osm_type, osm_id, kind, substation, compensator, switch, transformer, rating,
+        //          location, construction, disused,
         //          max_voltage, voltage_pretty, frequency, is_dc,
         //          fuel, capacity, capacity_pretty,
         //          name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website,
@@ -236,6 +255,12 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         write_pg_opt_text(&mut self.points, sub)?;
         self.points.write_all(b"\t")?;
         write_pg_opt_text(&mut self.points, comp)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, sw)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, xfmr)?;
+        self.points.write_all(b"\t")?;
+        write_pg_opt_text(&mut self.points, rating)?;
         self.points.write_all(b"\t")?;
         write_pg_opt_text(&mut self.points, p.location.as_deref())?;
         self.points.write_all(b"\t")?;
@@ -514,17 +539,17 @@ mod tests {
 
         let point_row = String::from_utf8(writers.points).unwrap();
         let pcols: Vec<&str> = point_row.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(pcols.len(), 27);
+        assert_eq!(pcols.len(), 30);
         assert_eq!(pcols[0], "W");
         assert_eq!(pcols[1], "99");
         assert_eq!(pcols[2], "plant");
-        assert_eq!(pcols[5], "outdoor");
-        assert_eq!(pcols[6], "t");
-        assert_eq!(pcols[12], "solar");
-        assert_eq!(pcols[13], "150000000");
-        assert_eq!(pcols[14], "150 MW");
-        assert_eq!(pcols[15], "Solar Park");
-        assert_eq!(pcols[20], "2024-06");
+        assert_eq!(pcols[8], "outdoor");
+        assert_eq!(pcols[9], "t");
+        assert_eq!(pcols[15], "solar");
+        assert_eq!(pcols[16], "150000000");
+        assert_eq!(pcols[17], "150 MW");
+        assert_eq!(pcols[18], "Solar Park");
+        assert_eq!(pcols[23], "2024-06");
 
         let poly_row = String::from_utf8(writers.polygons).unwrap();
         let gcols: Vec<&str> = poly_row.trim_end_matches('\n').split('\t').collect();

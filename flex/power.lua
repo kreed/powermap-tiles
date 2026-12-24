@@ -43,6 +43,9 @@ local power_point = osm2pgsql.define_table({
         { column = 'kind',            type = 'text', not_null = true },
         { column = 'substation',      type = 'text' },
         { column = 'compensator',     type = 'text' },
+        { column = 'switch',          type = 'text' },
+        { column = 'transformer',     type = 'text' },
+        { column = 'rating',          type = 'text' },
         { column = 'location',        type = 'text' },
         { column = 'construction',    type = 'bool', not_null = true },
         { column = 'disused',         type = 'bool', not_null = true },
@@ -115,6 +118,7 @@ local LINE_KINDS = {
     minor_line = true,
     cable = true,
     minor_cable = true,
+    portal = true,
 }
 
 local AREA_KINDS = {
@@ -379,8 +383,22 @@ local function is_open_point(kind, tags)
         or is_no_jumper(tags)
 end
 
+local function parse_point_voltages(tags)
+    local parts = {}
+    for _, key in ipairs({ 'voltage', 'voltage:primary', 'voltage:secondary', 'voltage:tertiary' }) do
+        local v = trim(tags[key])
+        if v then
+            parts[#parts + 1] = v
+        end
+    end
+    if #parts == 0 then
+        return '{}', nil, nil
+    end
+    return parse_voltages(table.concat(parts, ';'))
+end
+
 local function build_point_row(kind, construction, disused, tags, geom)
-    local _, max_voltage, voltage_pretty = parse_voltages(tags.voltage)
+    local _, max_voltage, voltage_pretty = parse_point_voltages(tags)
     local capacity, capacity_pretty = parse_capacity(tags)
     local frequency = trim(tags.frequency)
 
@@ -388,6 +406,11 @@ local function build_point_row(kind, construction, disused, tags, geom)
         kind = kind,
         substation = trim(tags.substation),
         compensator = (kind == 'compensator') and trim(tags.compensator) or nil,
+        switch = (kind == 'switch') and trim(tags.switch) or nil,
+        transformer = (kind == 'transformer') and trim(tags.transformer) or nil,
+        rating = (kind == 'transformer' or kind == 'compensator' or kind == 'converter')
+            and trim(tags.rating)
+            or nil,
         location = trim(tags.location),
         construction = construction,
         disused = disused,
@@ -482,7 +505,7 @@ function osm2pgsql.process_way(object)
             max_voltage = max_voltage,
             voltage_pretty = voltage_pretty,
             frequency = frequency,
-            is_dc = (frequency == '0'),
+            is_dc = (kind ~= 'portal' and frequency == '0'),
             cables = trim(object.tags.cables),
             circuits = trim(object.tags.circuits),
             name = trim(object.tags.name),
@@ -568,7 +591,7 @@ function osm2pgsql.process_relation(object)
             max_voltage = max_voltage,
             voltage_pretty = voltage_pretty,
             frequency = frequency,
-            is_dc = (frequency == '0'),
+            is_dc = (kind ~= 'portal' and frequency == '0'),
             cables = trim(object.tags.cables),
             transmission_system = trim(object.tags.transmission_system),
             name = trim(object.tags.name),

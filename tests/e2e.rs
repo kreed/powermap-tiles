@@ -517,12 +517,15 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "Test Cable Transition Station"
     ));
 
-    // z13: tower appears, pole still hidden; switchgear areas render (points stay hidden)
+    // z13: tower appears, pole & way-portal still hidden; switchgear areas render (points stay hidden)
     let (x13, y13) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 13);
     let mvt_z13 = fetch_tile(&pool, 13, x13, y13).await;
+    let lines_z13 = layer_features(&mvt_z13, "power-line");
+    assert!(!has_str(&lines_z13, "kind", "portal"));
     let pts_z13 = layer_features(&mvt_z13, "power-point");
     assert!(has_str(&pts_z13, "kind", "tower"));
     assert!(!has_str(&pts_z13, "kind", "pole"));
+    assert!(!has_str(&pts_z13, "kind", "portal_post"));
     assert!(!has_str(&pts_z13, "kind", "switchgear"));
     let polys_z13 = layer_features(&mvt_z13, "power-polygon");
     assert!(has_str(&polys_z13, "kind", "switchgear"));
@@ -530,14 +533,54 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let outlines_z13 = layer_features(&mvt_z13, "power-polygon-outline");
     assert!(has_str(&outlines_z13, "outline_kind", "switchgear"));
 
-    // z14: pole and compensator equipment (including compensator=* subtypes) appear;
-    // switchgear points remain imported in DB but not emitted in power-point tiles yet.
+    // z14: pole, equipment metadata (compensator, switch, transformer, rating, primary/secondary voltages),
+    // and way-portals (+ portal_post endpoints) appear; switchgear points stay hidden.
     let (x14, y14) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 14);
     let mvt_z14 = fetch_tile(&pool, 14, x14, y14).await;
+    let lines_z14 = layer_features(&mvt_z14, "power-line");
+    assert!(has_str(&lines_z14, "kind", "portal"));
     let pts_z14 = layer_features(&mvt_z14, "power-point");
     assert!(has_str(&pts_z14, "kind", "pole"));
+    assert!(has_str(&pts_z14, "kind", "portal_post"));
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
+    assert!(has_str(&pts_z14, "switch", "circuit_breaker"));
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "switch")
+                && matches!(
+                    f.get("angle"),
+                    Some(Value::Int(a) | Value::SInt(a)) if (0..180).contains(a)
+                )
+        }),
+        "z14 power-point should emit line-aligned angle [0, 180) for switches on a line"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "portal")
+                && matches!(
+                    f.get("angle"),
+                    Some(Value::Int(a) | Value::SInt(a)) if (0..180).contains(a)
+                )
+        }),
+        "z14 power-point should emit line-aligned angle [0, 180) for portal nodes on a line"
+    );
+    assert!(
+        !pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "converter" || s == "substation")
+                && f.contains_key("angle")
+        }),
+        "converter and substation points must not emit angle"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "transformer")
+                && matches!(f.get("transformer"), Some(Value::String(s)) if s == "main")
+                && matches!(f.get("rating"), Some(Value::String(s)) if s == "150 MVA")
+                && matches!(f.get("voltage_pretty"), Some(Value::String(s)) if s == "230 kV; 115 kV")
+        }),
+        "z14 power-point should emit transformer subtype, rating, and primary/secondary voltage_pretty"
+    );
     assert!(!has_str(&pts_z14, "kind", "switchgear"));
     let sg_node_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM power_point WHERE osm_type = 'N' AND osm_id = 1093 AND kind = 'switchgear'",
