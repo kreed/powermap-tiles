@@ -812,6 +812,13 @@
     <tag k="power" v="portal"/>
   </way>
 
+  <!-- East-West bay connecting switch 1106 and transformer 1107 (verifies angle=90 projection) -->
+  <way id="2090" version="1">
+    <nd ref="1106"/><nd ref="1107"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="bay"/>
+  </way>
+
   <!-- Relations -->
   <relation id="1001" version="1">
     <member type="way" ref="2006" role="outer"/>
