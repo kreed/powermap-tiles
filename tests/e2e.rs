@@ -487,6 +487,36 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "Test 20kV Distribution Substation"
     ));
 
+    // Transition substation (way 2075, 115 kV at 49.771, 6.261): hidden at z8/z10/z11, visible at z12
+    for z in [8, 10, 11] {
+        let (tx, ty) = tile_coords(49.771, 6.261, z);
+        let tmvt = fetch_tile(&pool, z, tx, ty).await;
+        assert!(!has_str(
+            &layer_features(&tmvt, "power-point"),
+            "name",
+            "Test Cable Transition Station"
+        ));
+        if z >= 11 {
+            assert!(!has_str(
+                &layer_features(&tmvt, "power-polygon"),
+                "name",
+                "Test Cable Transition Station"
+            ));
+        }
+    }
+    let (tx12, ty12) = tile_coords(49.771, 6.261, 12);
+    let tmvt_z12 = fetch_tile(&pool, 12, tx12, ty12).await;
+    assert!(has_str(
+        &layer_features(&tmvt_z12, "power-point"),
+        "name",
+        "Test Cable Transition Station"
+    ));
+    assert!(has_str(
+        &layer_features(&tmvt_z12, "power-polygon"),
+        "name",
+        "Test Cable Transition Station"
+    ));
+
     // z13: tower appears, pole still hidden; switchgear areas render (points stay hidden)
     let (x13, y13) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 13);
     let mvt_z13 = fetch_tile(&pool, 13, x13, y13).await;
