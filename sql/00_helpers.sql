@@ -71,7 +71,7 @@ AS $$
 $$;
 
 -- True when a substation should be deferred to z12+ (minor_distribution, traction,
--- or tagged voltage < 40 kV). Unknown-voltage substations stay visible at z10-z11.
+-- transition, or tagged voltage < 40 kV). Unknown-voltage substations stay visible at z10-z11.
 CREATE OR REPLACE FUNCTION power_substation_is_minor(
     substation text,
     max_voltage integer
@@ -81,7 +81,7 @@ LANGUAGE sql
 IMMUTABLE
 PARALLEL SAFE
 AS $$
-    SELECT COALESCE(substation, '') IN ('minor_distribution', 'traction')
+    SELECT COALESCE(substation, '') IN ('minor_distribution', 'traction', 'transition')
         OR COALESCE(max_voltage < 40000, false);
 $$;
 
@@ -148,7 +148,7 @@ AS $$
 $$;
 
 -- Shared z11-z14 polygon visibility rules (major substations/plants at z11+,
--- minor_distribution/traction/<40 kV substations at z12+, generator/switchgear polygons at z13+).
+-- minor_distribution/traction/transition/<40 kV substations at z12+, generator/switchgear polygons at z13+).
 CREATE OR REPLACE FUNCTION power_polygon_visible(
     z integer,
     kind text,
