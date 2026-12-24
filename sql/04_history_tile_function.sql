@@ -199,16 +199,29 @@ BEGIN
                 ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
             FROM filtered p
             LEFT JOIN LATERAL (
-                SELECT power_line_azimuth_at(l.geom, p.geom) AS angle
-                FROM power_line_history l
-                WHERE z >= 13
-                  AND p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
-                  AND l.kind <> 'portal'
-                  AND l.vf < p.vt
-                  AND l.vt > p.vf
-                  AND ST_DWithin(l.geom, p.geom, 2.0)
-                  AND ST_Length(l.geom) > 0
-                ORDER BY COALESCE(l.line_subtype = 'busbar', false) ASC, ST_Distance(l.geom, p.geom) ASC
+                SELECT power_line_azimuth_at(c.geom, p.geom) AS angle
+                FROM (
+                    SELECT
+                        l.geom,
+                        ST_DWithin(ST_Points(l.geom), p.geom, 0.001) AS is_vertex,
+                        (COALESCE(l.location, '') = 'underground') AS is_ug,
+                        COALESCE(l.line_subtype = 'busbar', false) AS is_busbar,
+                        ST_Distance(l.geom, p.geom) AS dist
+                    FROM power_line_history l
+                    WHERE z >= 13
+                      AND p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
+                      AND l.kind <> 'portal'
+                      AND l.vf < p.vt
+                      AND l.vt > p.vf
+                      AND ST_DWithin(l.geom, p.geom, 2.0)
+                      AND ST_Length(l.geom) > 0
+                ) c
+                WHERE c.is_vertex OR c.is_ug = (COALESCE(p.location, '') = 'underground')
+                ORDER BY
+                    (NOT c.is_vertex) ASC,
+                    (c.is_ug <> (COALESCE(p.location, '') = 'underground')) ASC,
+                    c.is_busbar ASC,
+                    c.dist ASC
                 LIMIT 1
             ) ang ON true
             ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
