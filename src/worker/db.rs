@@ -62,10 +62,10 @@ pub async fn is_bootstrapped(pool: &PgPool) -> Result<bool> {
 
 pub async fn drop_dependent_views(pool: &PgPool) -> Result<()> {
     sqlx::raw_sql(
-        "DROP MATERIALIZED VIEW IF EXISTS power_circuit_substation;
+        "DROP MATERIALIZED VIEW IF EXISTS power_line_lowzoom;
+         DROP MATERIALIZED VIEW IF EXISTS power_circuit_substation;
          DROP MATERIALIZED VIEW IF EXISTS power_circuit_summary;
-         DROP MATERIALIZED VIEW IF EXISTS power_circuit_geom;
-         DROP MATERIALIZED VIEW IF EXISTS power_line_lowzoom;",
+         DROP MATERIALIZED VIEW IF EXISTS power_circuit_geom;",
     )
     .execute(pool)
     .await
@@ -116,28 +116,21 @@ pub async fn apply_sql_dir(pool: &PgPool, sql_dir: &Path) -> Result<()> {
 }
 
 pub async fn refresh_lowzoom(pool: &PgPool) -> Result<()> {
+    let has_circuit_summary: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.power_circuit_summary') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if has_circuit_summary {
+        sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_circuit_summary;")
+            .execute(pool)
+            .await
+            .context("failed to refresh power_circuit_summary")?;
+    }
+
     sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom;")
         .execute(pool)
         .await
         .context("failed to refresh power_line_lowzoom")?;
-
-    for view in [
-        "power_circuit_geom",
-        "power_circuit_summary",
-        "power_circuit_substation",
-    ] {
-        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(format!("public.{view}"))
-            .fetch_one(pool)
-            .await?;
-        if exists {
-            let sql = format!("REFRESH MATERIALIZED VIEW CONCURRENTLY {view};");
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(pool)
-                .await
-                .with_context(|| format!("failed to refresh {view}"))?;
-        }
-    }
     Ok(())
 }
 
@@ -197,8 +190,7 @@ mod tests {
                 "03_tile_function.sql",
                 "04_history_tile_function.sql",
                 "05_history_outbox.sql",
-                "06_grid_outbox.sql",
-                "07_circuits.sql"
+                "06_grid_outbox.sql"
             ]
         );
     }

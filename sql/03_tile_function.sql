@@ -34,7 +34,7 @@ BEGIN
 
         WITH filtered AS (
             -- z0-z4: matches power_line_lowzoom_z0_idx
-            SELECT kind, max_voltage, is_dc, construction, grid_id, grid_ids, geom
+            SELECT kind, max_voltage, is_dc, construction, grid_id, grid_ids, circuit_ids, geom
             FROM power_line_lowzoom
             WHERE z <= 4
               AND geom && bounds
@@ -42,7 +42,7 @@ BEGIN
               AND line_length >= 4.0 * mvt_unit
             UNION ALL
             -- z5-z7: matches power_line_lowzoom_z5_idx
-            SELECT kind, max_voltage, is_dc, construction, grid_id, grid_ids, geom
+            SELECT kind, max_voltage, is_dc, construction, grid_id, grid_ids, circuit_ids, geom
             FROM power_line_lowzoom
             WHERE z >= 5
               AND geom && bounds
@@ -53,6 +53,7 @@ BEGIN
         FROM (
             SELECT
                 f.kind, f.max_voltage, f.is_dc, f.construction, f.grid_id, f.grid_ids,
+                f.circuit_ids,
                 round(gs.approx_km)::integer AS grid_km,
                 gs.name AS grid_name,
                 ST_AsMVTGeom(ST_Simplify(f.geom, simplify_tol), bounds, 4096, buf, true) AS geom
@@ -111,6 +112,7 @@ BEGIN
             END AS grid_ids,
             round(gs.approx_km)::integer AS grid_km,
             gs.name AS grid_name,
+            cs.circuit_ids,
             cs.circuits AS circuit_rels,
             ST_AsMVTGeom(
                 CASE
@@ -235,6 +237,7 @@ BEGIN
                 END AS grid_ids,
                 round(gs.approx_km)::integer AS grid_km,
                 gs.name AS grid_name,
+                cs.circuit_ids,
                 cs.circuits AS circuit_rels,
                 ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
             FROM filtered p
@@ -312,6 +315,7 @@ BEGIN
             NULL::text AS grid_ids,
             NULL::integer AS grid_km,
             NULL::text AS grid_name,
+            NULL::text AS circuit_ids,
             NULL::text AS circuit_rels,
             ST_AsMVTGeom(ep.geom, bounds, 4096, 128, true) AS geom
         FROM power_line l
@@ -361,7 +365,9 @@ BEGIN
                 THEN ';' || array_to_string(g.grid_ids, ';') || ';'
             END AS grid_ids,
             round(gs.approx_km)::integer AS grid_km,
-            gs.name AS grid_name
+            gs.name AS grid_name,
+            cs.circuit_ids,
+            cs.circuits AS circuit_rels
         FROM power_polygon poly
         LEFT JOIN power_point p
             ON p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id
@@ -369,6 +375,11 @@ BEGIN
             ON g.osm_type = poly.osm_type AND g.osm_id = poly.osm_id
         LEFT JOIN power_grid_stats gs
             ON gs.grid_id = g.grid_id
+        LEFT JOIN power_circuit_summary cs
+            ON poly.kind = 'substation'
+           AND cs.member_kind = 'S'
+           AND cs.osm_type = poly.osm_type
+           AND cs.osm_id = poly.osm_id
         WHERE poly.geom && bounds
           AND power_polygon_visible(z, poly.kind, poly.substation, p.max_voltage)
     )
@@ -393,6 +404,8 @@ BEGIN
                     grid_ids,
                     grid_km,
                     grid_name,
+                    circuit_ids,
+                    circuit_rels,
                     ST_AsMVTGeom(
                         (poly).geom,
                         bounds,
@@ -419,6 +432,7 @@ BEGIN
                     (poly).construction AS outline_construction,
                     grid_id,
                     grid_ids,
+                    circuit_ids,
                     ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
                 FROM polys
                 WHERE (poly).kind IN ('substation', 'plant', 'switchgear')
