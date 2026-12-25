@@ -67,86 +67,6 @@ pub async fn dirty_count(pool: &PgPool) -> Result<u64> {
     Ok(count.max(0) as u64)
 }
 
-/// Idempotently ensure the non-blocking partial open-row indexes on `power_*_history`
-/// and the unique `id` index on `power_line_history_lowzoom` exist before draining.
-pub async fn ensure_sync_indexes(pool: &PgPool) -> Result<()> {
-    if !history_tables_exist(pool).await? {
-        return Ok(());
-    }
-
-    let statements = [
-        (
-            "power_line_history_open_idx",
-            format!(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS power_line_history_open_idx \
-                 ON power_line_history (osm_id) WHERE vt = {MAX_VT_TS}"
-            ),
-        ),
-        (
-            "power_point_history_open_idx",
-            format!(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS power_point_history_open_idx \
-                 ON power_point_history (osm_type, osm_id) WHERE vt = {MAX_VT_TS}"
-            ),
-        ),
-        (
-            "power_polygon_history_open_idx",
-            format!(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS power_polygon_history_open_idx \
-                 ON power_polygon_history (osm_type, osm_id) WHERE vt = {MAX_VT_TS}"
-            ),
-        ),
-        (
-            "power_point_history_area_join_idx",
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS power_point_history_area_join_idx \
-             ON power_point_history (osm_type, osm_id, vf, vt) \
-             WHERE kind IN ('substation', 'plant', 'generator', 'switchgear')"
-                .to_owned(),
-        ),
-    ];
-
-    for (name, sql) in statements {
-        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(format!("public.{name}"))
-            .fetch_one(pool)
-            .await?;
-        if !exists {
-            info!(index = name, "creating history open-row index concurrently");
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(pool)
-                .await
-                .with_context(|| format!("creating {name}"))?;
-        }
-    }
-
-    let has_lowzoom: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.power_line_history_lowzoom') IS NOT NULL")
-            .fetch_one(pool)
-            .await?;
-    if has_lowzoom {
-        let has_uidx: bool = sqlx::query_scalar(
-            "SELECT to_regclass('public.power_line_history_lowzoom_uidx') IS NOT NULL",
-        )
-        .fetch_one(pool)
-        .await?;
-        if !has_uidx {
-            info!(
-                index = "power_line_history_lowzoom_uidx",
-                "creating unique index on power_line_history_lowzoom concurrently"
-            );
-            sqlx::raw_sql(
-                "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS power_line_history_lowzoom_uidx \
-                 ON power_line_history_lowzoom (id)",
-            )
-            .execute(pool)
-            .await
-            .context("creating power_line_history_lowzoom_uidx")?;
-        }
-    }
-
-    Ok(())
-}
-
 /// Visual-change predicate for `power_line` vs open `power_line_history` row
 /// (matches `dedup.rs`: kind, voltages, is_dc, construction, disused, circuits, cables,
 /// plus ~120 m simplified Hausdorff geometry threshold).
@@ -906,7 +826,6 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
     if !history_tables_exist(pool).await? {
         return Ok(ReconcileSummary::default());
     }
-    ensure_sync_indexes(pool).await?;
 
     let max_vt = i64::from(MAX_VT_TS);
     let t0 = Instant::now();
