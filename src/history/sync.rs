@@ -119,6 +119,22 @@ pub async fn ensure_sync_indexes(pool: &PgPool) -> Result<()> {
         }
     }
 
+    // Drop legacy 3-kind join index once superseded by power_point_history_area_join_idx.
+    let has_legacy_join_idx: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.power_point_history_join_idx') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if has_legacy_join_idx {
+        info!(
+            index = "power_point_history_join_idx",
+            "dropping redundant legacy history join index concurrently"
+        );
+        sqlx::raw_sql("DROP INDEX CONCURRENTLY IF EXISTS power_point_history_join_idx")
+            .execute(pool)
+            .await
+            .context("dropping power_point_history_join_idx")?;
+    }
+
     let has_lowzoom: bool =
         sqlx::query_scalar("SELECT to_regclass('public.power_line_history_lowzoom') IS NOT NULL")
             .fetch_one(pool)
