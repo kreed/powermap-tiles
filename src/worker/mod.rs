@@ -406,7 +406,6 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
                 "lowzoom materialized view refreshed"
             );
             if history {
-                history_sync::ensure_sync_indexes(&client).await?;
                 history_sync::refresh_history_lowzoom(&client, true).await?;
             }
         }
@@ -430,7 +429,6 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
         } => {
             let db_url = require_database_url(database_url.as_deref())?;
             let client = db::connect_with_retry(db_url, 30).await?;
-            history_sync::ensure_sync_indexes(&client).await?;
             if reconcile {
                 let res = history_sync::reconcile_from_live(&client, batch_size).await?;
                 info!(
@@ -764,7 +762,6 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             ));
             history_lowzoom_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             history_lowzoom_tick.tick().await; // wait one interval before first lowzoom refresh
-            let mut history_indexes_ensured = false;
 
             let mut replication_caught_up = match db::replication_state(&client).await {
                 Ok(Some(state)) => state.lag_seconds < replication::HOUR_CATCHUP_THRESHOLD_SECS,
@@ -803,16 +800,6 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         .await;
                     }
                     _ = history_sync_tick.tick(), if history_sync_enabled && replication_caught_up => {
-                        if !history_indexes_ensured {
-                            match history_sync::ensure_sync_indexes(&client).await {
-                                Ok(()) => history_indexes_ensured = true,
-                                Err(err) => {
-                                    metrics.history_sync_errors_total.fetch_add(1, Ordering::Relaxed);
-                                    warn!(%err, "failed to ensure history sync indexes; will retry on next tick");
-                                    continue;
-                                }
-                            }
-                        }
                         match history_sync::drain_outbox(&client, history_sync::DEFAULT_SYNC_BATCH_SIZE).await {
                             Ok(summary) => {
                                 metrics.history_sync_runs_total.fetch_add(1, Ordering::Relaxed);
@@ -834,16 +821,6 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         }
                     }
                     _ = history_lowzoom_tick.tick(), if history_lowzoom_enabled && replication_caught_up => {
-                        if !history_indexes_ensured {
-                            match history_sync::ensure_sync_indexes(&client).await {
-                                Ok(()) => history_indexes_ensured = true,
-                                Err(err) => {
-                                    metrics.history_sync_errors_total.fetch_add(1, Ordering::Relaxed);
-                                    warn!(%err, "failed to ensure history sync indexes before lowzoom refresh");
-                                    continue;
-                                }
-                            }
-                        }
                         let start = Instant::now();
                         match history_sync::refresh_history_lowzoom(&client, false).await {
                             Ok(true) => {
