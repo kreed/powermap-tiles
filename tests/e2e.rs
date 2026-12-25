@@ -1670,3 +1670,187 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
         "successful grid solve must drain power_grid_dirty up to solve start"
     );
 }
+
+#[tokio::test]
+async fn circuit_views_and_tiles_work_end_to_end() {
+    let pool = connect().await;
+
+    // 1. All three circuit materialized views exist, are populated, and refresh concurrently.
+    for view in [
+        "power_circuit_geom",
+        "power_circuit_summary",
+        "power_circuit_substation",
+    ] {
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {view}")))
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("count {view} failed: {e}"));
+        assert!(count >= 1, "expected >= 1 rows in {view}, got {count}");
+
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "REFRESH MATERIALIZED VIEW CONCURRENTLY {view};"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("concurrent refresh of {view} failed: {e}"));
+    }
+
+    // 2. power_tile projects compact `circuit_rels` on lines (modern + legacy + multi-circuit)
+    //    and on endpoint substations.
+    let rel1003_row = sqlx::query(
+        "SELECT elem->>'name' AS name, elem->>'v' AS v, (elem->>'km')::double precision AS km, \
+                jsonb_array_length(elem->'bbox') AS bbox_len \
+         FROM power_circuit_summary, \
+              LATERAL jsonb_array_elements(circuits::jsonb) AS elem \
+         WHERE member_kind = 'L' AND osm_type = 'W' AND osm_id = 2001 \
+           AND (elem->>'id')::bigint = 1003",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("power_circuit_summary missing circuit 1003 for way 2001");
+    assert_eq!(rel1003_row.get::<String, _>("name"), "Test 400kV Circuit 1");
+    assert_eq!(rel1003_row.get::<String, _>("v"), "400 kV");
+    assert!(
+        rel1003_row.get::<f64, _>("km") > 10.0,
+        "expected positive geodesic length on circuit 1003"
+    );
+    assert_eq!(rel1003_row.get::<i32, _>("bbox_len"), 4);
+
+    let (x12, y12) = tile_coords(49.616, 6.136, 12);
+    let mvt12 = fetch_tile(&pool, 12, x12, y12).await;
+    let lines12 = layer_features(&mvt12, "power-line");
+    let points12 = layer_features(&mvt12, "power-point");
+
+    let way2001 = lines12
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(2001))
+        .expect("way 2001 missing from z12 power-line");
+    let way2001_rels = match way2001.get("circuit_rels") {
+        Some(Value::String(s)) => s.as_str(),
+        other => panic!("expected circuit_rels string on way 2001, got {other:?}"),
+    };
+    assert!(
+        way2001_rels.contains("1003") && way2001_rels.contains("Test 400kV Circuit 1"),
+        "way 2001 circuit_rels missing circuit 1003: {way2001_rels}"
+    );
+
+    // Substation way 2009 carries circuit 1003 in its `circuit_rels`.
+    let sub2009 = points12
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(2009))
+        .expect("substation W2009 missing from z12 power-point");
+    let sub2009_rels = match sub2009.get("circuit_rels") {
+        Some(Value::String(s)) => s.as_str(),
+        other => panic!("expected circuit_rels string on substation W2009, got {other:?}"),
+    };
+    assert!(
+        sub2009_rels.contains("1003") && sub2009_rels.contains("Test 400kV Circuit 1"),
+        "substation W2009 circuit_rels missing circuit 1003: {sub2009_rels}"
+    );
+
+    // Legacy route=power relation 1004 on way 2029 is treated identically.
+    let (x29, y29) = tile_coords(49.6225, 6.150, 12);
+    let mvt29 = fetch_tile(&pool, 12, x29, y29).await;
+    let lines29 = layer_features(&mvt29, "power-line");
+    let way2029 = lines29
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(2029))
+        .expect("way 2029 missing from z12 power-line");
+    let rels2029 = match way2029.get("circuit_rels") {
+        Some(Value::String(s)) => s.as_str(),
+        other => panic!("expected circuit_rels on way 2029, got {other:?}"),
+    };
+    assert!(
+        rels2029.contains("1004") && rels2029.contains("Legacy 115kV Route"),
+        "way 2029 circuit_rels missing legacy route 1004: {rels2029}"
+    );
+
+    // Multi-circuit shared-pylon way 2030 lists both circuits 1005 and 1006.
+    let (x30, y30) = tile_coords(49.660, 6.195, 12);
+    let mvt30 = fetch_tile(&pool, 12, x30, y30).await;
+    let lines30 = layer_features(&mvt30, "power-line");
+    let way2030 = lines30
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(2030))
+        .expect("way 2030 missing from z12 power-line");
+    let rels2030 = match way2030.get("circuit_rels") {
+        Some(Value::String(s)) => s.as_str(),
+        other => panic!("expected circuit_rels on way 2030, got {other:?}"),
+    };
+    assert!(
+        rels2030.contains("1005") && rels2030.contains("1006"),
+        "way 2030 circuit_rels should include both 1005 and 1006, got {rels2030}"
+    );
+
+    // 3. power_circuit_tile emits circuit-line, circuit-substation-point, and
+    //    circuit-substation-polygon with full circuit relation metadata.
+    let cmvt: Vec<u8> = sqlx::query_scalar("SELECT power_circuit_tile($1, $2, $3)")
+        .bind(12_i32)
+        .bind(x12)
+        .bind(y12)
+        .fetch_one(&pool)
+        .await
+        .expect("power_circuit_tile(12) failed");
+    let clines = layer_features(&cmvt, "circuit-line");
+    let csub_pts = layer_features(&cmvt, "circuit-substation-point");
+    let csub_polys = layer_features(&cmvt, "circuit-substation-polygon");
+
+    let c1003 = clines
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(1003))
+        .expect("circuit 1003 missing from circuit-line");
+    assert!(matches!(
+        c1003.get("osm_type"),
+        Some(Value::String(s)) if s == "R"
+    ));
+    assert!(matches!(
+        c1003.get("kind"),
+        Some(Value::String(s)) if s == "circuit"
+    ));
+    assert!(matches!(
+        c1003.get("operator"),
+        Some(Value::String(s)) if s == "Test Grid Co"
+    ));
+    assert!(matches!(
+        c1003.get("start_date"),
+        Some(Value::String(s)) if s == "1985"
+    ));
+    let subs_json = match c1003.get("substations") {
+        Some(Value::String(s)) => s.as_str(),
+        other => panic!("expected substations JSON on circuit 1003, got {other:?}"),
+    };
+    assert!(
+        subs_json.contains("Test 230kV Substation"),
+        "expected Test 230kV Substation in substations, got {subs_json}"
+    );
+
+    let csub = csub_pts
+        .iter()
+        .find(|p| {
+            as_int(p.get("circuit_id")) == Some(1003) && as_int(p.get("sub_osm_id")) == Some(2009)
+        })
+        .expect("circuit-substation-point missing circuit 1003 / sub 2009");
+    assert!(matches!(
+        csub.get("operator"),
+        Some(Value::String(s)) if s == "Test Grid Co"
+    ));
+    assert!(
+        csub_polys
+            .iter()
+            .any(|p| as_int(p.get("circuit_id")) == Some(1003)
+                && as_int(p.get("osm_id")) == Some(2009)),
+        "circuit-substation-polygon missing circuit 1003 / sub 2009"
+    );
+
+    // Out-of-range zooms return empty bytea.
+    let empty_low: Vec<u8> = sqlx::query_scalar("SELECT power_circuit_tile(-1, 0, 0)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let empty_high: Vec<u8> = sqlx::query_scalar("SELECT power_circuit_tile(15, 0, 0)")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(empty_low.is_empty() && empty_high.is_empty());
+}

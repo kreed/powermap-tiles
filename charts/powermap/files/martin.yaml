@@ -26,3 +26,8 @@ postgres:
       function: power_history_tile
       minzoom: 0
       maxzoom: 14
+    circuits:
+      schema: public
+      function: power_circuit_tile
+      minzoom: 0
+      maxzoom: 14
