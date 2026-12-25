@@ -111,6 +111,7 @@ BEGIN
             END AS grid_ids,
             round(gs.approx_km)::integer AS grid_km,
             gs.name AS grid_name,
+            cs.circuits AS circuit_rels,
             ST_AsMVTGeom(
                 CASE
                     WHEN simplify_tol > 0 THEN ST_Simplify(COALESCE(sp.geom, l.geom), simplify_tol)
@@ -128,6 +129,8 @@ BEGIN
             ON g.osm_type = 'W' AND g.osm_id = l.osm_id AND sp.osm_id IS NULL
         LEFT JOIN power_grid_stats gs
             ON gs.grid_id = CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_id ELSE g.grid_id END
+        LEFT JOIN power_circuit_summary cs
+            ON cs.member_kind = 'L' AND cs.osm_type = 'W' AND cs.osm_id = l.osm_id
         ORDER BY l.max_voltage NULLS FIRST
     ) q
     WHERE q.geom IS NOT NULL;
@@ -232,6 +235,7 @@ BEGIN
                 END AS grid_ids,
                 round(gs.approx_km)::integer AS grid_km,
                 gs.name AS grid_name,
+                cs.circuits AS circuit_rels,
                 ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
             FROM filtered p
             LEFT JOIN LATERAL (
@@ -266,6 +270,11 @@ BEGIN
                 ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
             LEFT JOIN power_grid_stats gs
                 ON gs.grid_id = g.grid_id
+            LEFT JOIN power_circuit_summary cs
+                ON p.kind = 'substation'
+               AND cs.member_kind = 'S'
+               AND cs.osm_type = p.osm_type
+               AND cs.osm_id = p.osm_id
             ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
         ) pts
         UNION ALL
@@ -303,6 +312,7 @@ BEGIN
             NULL::text AS grid_ids,
             NULL::integer AS grid_km,
             NULL::text AS grid_name,
+            NULL::text AS circuit_rels,
             ST_AsMVTGeom(ep.geom, bounds, 4096, 128, true) AS geom
         FROM power_line l
         CROSS JOIN LATERAL (
