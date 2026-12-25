@@ -227,9 +227,13 @@ jobs:
               IF hist_poly_cnt <> 1 THEN
                 RAISE EXCEPTION 'expected 1 historical polygon for solar plant 200, got %', hist_poly_cnt;
               END IF;
+              SELECT octet_length(power_history_tile(8, 132, 87)) INTO hist_tile_bytes;
+              IF coalesce(hist_tile_bytes, 0) = 0 THEN
+                RAISE EXCEPTION 'expected non-empty z8 power_history_tile MVT';
+              END IF;
               SELECT octet_length(power_history_tile(10, 529, 349)) INTO hist_tile_bytes;
               IF coalesce(hist_tile_bytes, 0) = 0 THEN
-                RAISE EXCEPTION 'expected non-empty power_history_tile MVT';
+                RAISE EXCEPTION 'expected non-empty z10 power_history_tile MVT';
               END IF;
             END \$\$;
           "
@@ -240,9 +244,9 @@ jobs:
             SET max_voltage = 500000, voltages = ARRAY[500000], voltage_pretty = '500 kV'
             WHERE osm_id = 100;
             INSERT INTO power_point (
-              osm_type, osm_id, kind, construction, disused, normally_open, is_dc, name, geom
+              osm_type, osm_id, kind, construction, disused, normally_open, is_dc, capacity, name, geom
             ) VALUES (
-              'N', 999, 'plant', false, false, false, false, 'Temp Plant',
+              'N', 999, 'plant', false, false, false, false, 100000000, 'Temp Plant',
               ST_Transform(ST_SetSRID(ST_MakePoint(6.1, 49.6), 4326), 3857)
             );
             DELETE FROM power_polygon WHERE osm_type = 'W' AND osm_id = 200;
@@ -274,6 +278,14 @@ jobs:
               SELECT count(*) INTO cnt FROM power_point_history WHERE osm_type = 'N' AND osm_id = 999 AND vt = 4102444800;
               IF cnt <> 1 THEN
                 RAISE EXCEPTION 'expected 1 open row for inserted node 999, got %', cnt;
+              END IF;
+              SELECT count(*) INTO cnt FROM power_point_history_lowzoom WHERE osm_type = 'N' AND osm_id = 999 AND vt = 4102444800;
+              IF cnt <> 1 THEN
+                RAISE EXCEPTION 'expected refreshed power_point_history_lowzoom to include 100MW plant node 999, got %', cnt;
+              END IF;
+              SELECT count(*) INTO cnt FROM power_line_history_lowzoom WHERE max_voltage IS NULL AND NOT is_dc;
+              IF cnt <> 0 THEN
+                RAISE EXCEPTION 'expected power_line_history_lowzoom to exclude unknown-voltage non-DC lines, got %', cnt;
               END IF;
               SELECT count(*) INTO cnt FROM power_polygon_history WHERE osm_type = 'W' AND osm_id = 200 AND vt < 4102444800;
               IF cnt <> 1 THEN
@@ -311,6 +323,9 @@ jobs:
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
             powermap-worker:ci ctl sync-history --reconcile
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
+            powermap-worker:ci ctl cluster-history --table all
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             DO \$\$
             DECLARE

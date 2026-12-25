@@ -17,6 +17,8 @@ pub const DEFAULT_SYNC_BATCH_SIZE: i64 = 2_000;
 
 const META_LOWZOOM_DIRTY_KEY: &str = "history_lowzoom_dirty_at";
 const META_LOWZOOM_REFRESHED_KEY: &str = "history_lowzoom_refreshed_at";
+const META_POINT_LOWZOOM_DIRTY_KEY: &str = "history_point_lowzoom_dirty_at";
+const META_POINT_LOWZOOM_REFRESHED_KEY: &str = "history_point_lowzoom_refreshed_at";
 const SYNC_ADVISORY_LOCK_KEY: i64 = 7_065_776_572_686_973;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -26,6 +28,22 @@ pub struct SyncSummary {
     pub points_updated: u64,
     pub polygons_updated: u64,
     pub lowzoom_dirty: bool,
+    pub point_lowzoom_dirty: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HistoryClusterTarget {
+    All,
+    Lines,
+    Points,
+    Polygons,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClusterTableResult {
+    pub table: &'static str,
+    pub index: &'static str,
     pub elapsed_ms: u64,
 }
 
@@ -235,12 +253,20 @@ const POLYGON_VISUAL_CHANGED_EXPR: &str = "(
     )
 )";
 
-/// Low-zoom eligibility predicate matching `sql/history/02_postload.sql`.
+/// Line low-zoom eligibility predicate matching `sql/history/02_postload.sql`.
 fn line_lowzoom_eligible(prefix: &str) -> String {
     format!(
         "({prefix}kind IN ('line', 'cable') \
-         AND ({prefix}max_voltage IS NULL OR {prefix}max_voltage >= 40000 OR {prefix}is_dc) \
+         AND ({prefix}max_voltage >= 40000 OR {prefix}is_dc) \
          AND NOT {prefix}disused)"
+    )
+}
+
+/// Point low-zoom eligibility predicate matching `sql/history/02_postload.sql`.
+fn point_lowzoom_eligible(prefix: &str) -> String {
+    format!(
+        "(({prefix}kind = 'substation' AND ({prefix}max_voltage >= 40000 OR {prefix}is_dc)) \
+         OR ({prefix}kind = 'plant' AND NOT {prefix}disused AND {prefix}capacity > 30000000))"
     )
 }
 
@@ -483,12 +509,16 @@ async fn sync_lines_batch(tx: &mut Transaction<'_, Postgres>) -> Result<(u64, bo
     Ok((touched, lowzoom_dirty))
 }
 
-async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
+async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<(u64, bool)> {
     let max_vt = i64::from(MAX_VT_TS);
     let min_dur = i64::from(DEFAULT_MIN_DURATION_SECS);
+    let lz_h = point_lowzoom_eligible("h.");
+    let lz_l = point_lowzoom_eligible("l.");
+    let lz_bare = point_lowzoom_eligible("");
     let mut touched = 0u64;
+    let mut lowzoom_dirty = false;
 
-    touched += sqlx::query(
+    let del_sql = format!(
         "DELETE FROM power_point_history h
          USING tmp_dirty_batch d
          WHERE d.table_kind = 'P'
@@ -499,16 +529,19 @@ async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
                SELECT 1 FROM power_point l
                WHERE l.osm_type = d.osm_type AND l.osm_id = d.osm_id
            )
-           AND (d.day_ts - h.vf) < $2",
-    )
-    .bind(max_vt)
-    .bind(min_dur)
-    .execute(&mut **tx)
-    .await
-    .context("deleting short-lived missing power_point_history rows")?
-    .rows_affected();
+           AND (d.day_ts - h.vf) < $2
+         RETURNING {lz_h}"
+    );
+    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(del_sql))
+        .bind(max_vt)
+        .bind(min_dur)
+        .fetch_all(&mut **tx)
+        .await
+        .context("deleting short-lived missing power_point_history rows")?;
+    touched += rows.len() as u64;
+    lowzoom_dirty |= rows.into_iter().any(|v| v);
 
-    touched += sqlx::query(
+    let close_sql = format!(
         "UPDATE power_point_history h
          SET vt = d.day_ts
          FROM tmp_dirty_batch d
@@ -520,17 +553,30 @@ async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
                SELECT 1 FROM power_point l
                WHERE l.osm_type = d.osm_type AND l.osm_id = d.osm_id
            )
-           AND (d.day_ts - h.vf) >= $2",
-    )
-    .bind(max_vt)
-    .bind(min_dur)
-    .execute(&mut **tx)
-    .await
-    .context("closing deleted power_point_history rows")?
-    .rows_affected();
+           AND (d.day_ts - h.vf) >= $2
+         RETURNING {lz_h}"
+    );
+    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(close_sql))
+        .bind(max_vt)
+        .bind(min_dur)
+        .fetch_all(&mut **tx)
+        .await
+        .context("closing deleted power_point_history rows")?;
+    touched += rows.len() as u64;
+    lowzoom_dirty |= rows.into_iter().any(|v| v);
 
     let inplace_sql = format!(
-        "UPDATE power_point_history h
+        "WITH prev AS (
+             SELECT
+                 h.osm_type,
+                 h.osm_id,
+                 {lz_h} AS was_lowzoom
+             FROM power_point_history h
+             JOIN tmp_dirty_batch d
+               ON d.table_kind = 'P' AND h.osm_type = d.osm_type AND h.osm_id = d.osm_id
+             WHERE h.vt = $1
+         )
+         UPDATE power_point_history h
          SET kind = l.kind,
              substation = l.substation,
              compensator = l.compensator,
@@ -559,20 +605,23 @@ async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
              geom = l.geom
          FROM tmp_dirty_batch d
          JOIN power_point l ON l.osm_type = d.osm_type AND l.osm_id = d.osm_id
+         JOIN prev ON prev.osm_type = d.osm_type AND prev.osm_id = d.osm_id
          WHERE d.table_kind = 'P'
            AND h.osm_type = d.osm_type
            AND h.osm_id = d.osm_id
            AND h.vt = $1
            AND {POINT_ANY_COL_CHANGED_EXPR}
-           AND (NOT {POINT_VISUAL_CHANGED_EXPR} OR (d.day_ts - h.vf) < $2)"
+           AND (NOT {POINT_VISUAL_CHANGED_EXPR} OR (d.day_ts - h.vf) < $2)
+         RETURNING (prev.was_lowzoom OR {lz_l})"
     );
-    touched += sqlx::query(sqlx::AssertSqlSafe(inplace_sql))
+    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(inplace_sql))
         .bind(max_vt)
         .bind(min_dur)
-        .execute(&mut **tx)
+        .fetch_all(&mut **tx)
         .await
-        .context("updating power_point_history rows in-place")?
-        .rows_affected();
+        .context("updating power_point_history rows in-place")?;
+    touched += rows.len() as u64;
+    lowzoom_dirty |= rows.into_iter().any(|v| v);
 
     let split_close_sql = format!(
         "UPDATE power_point_history h
@@ -584,17 +633,19 @@ async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
            AND h.osm_id = d.osm_id
            AND h.vt = $1
            AND {POINT_VISUAL_CHANGED_EXPR}
-           AND (d.day_ts - h.vf) >= $2"
+           AND (d.day_ts - h.vf) >= $2
+         RETURNING {lz_h}"
     );
-    touched += sqlx::query(sqlx::AssertSqlSafe(split_close_sql))
+    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(split_close_sql))
         .bind(max_vt)
         .bind(min_dur)
-        .execute(&mut **tx)
+        .fetch_all(&mut **tx)
         .await
-        .context("closing visually changed power_point_history intervals")?
-        .rows_affected();
+        .context("closing visually changed power_point_history intervals")?;
+    touched += rows.len() as u64;
+    lowzoom_dirty |= rows.into_iter().any(|v| v);
 
-    touched += sqlx::query(
+    let insert_sql = format!(
         "INSERT INTO power_point_history (
              osm_type, osm_id, kind, substation, compensator, switch, transformer, rating,
              location, construction, disused,
@@ -614,15 +665,18 @@ async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
            AND NOT EXISTS (
                SELECT 1 FROM power_point_history h
                WHERE h.osm_type = d.osm_type AND h.osm_id = d.osm_id AND h.vt = $1
-           )",
-    )
-    .bind(max_vt)
-    .execute(&mut **tx)
-    .await
-    .context("inserting new open power_point_history rows")?
-    .rows_affected();
+           )
+         RETURNING {lz_bare}"
+    );
+    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(insert_sql))
+        .bind(max_vt)
+        .fetch_all(&mut **tx)
+        .await
+        .context("inserting new open power_point_history rows")?;
+    touched += rows.len() as u64;
+    lowzoom_dirty |= rows.into_iter().any(|v| v);
 
-    Ok(touched)
+    Ok((touched, lowzoom_dirty))
 }
 
 async fn sync_polygons_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
@@ -823,7 +877,9 @@ pub async fn drain_outbox(pool: &PgPool, batch_size: i64) -> Result<SyncSummary>
             summary.lowzoom_dirty |= lz;
         }
         if counts.1 > 0 {
-            summary.points_updated += sync_points_batch(&mut tx).await?;
+            let (n, plz) = sync_points_batch(&mut tx).await?;
+            summary.points_updated += n;
+            summary.point_lowzoom_dirty |= plz;
         }
         if counts.2 > 0 {
             summary.polygons_updated += sync_polygons_batch(&mut tx).await?;
@@ -839,6 +895,9 @@ pub async fn drain_outbox(pool: &PgPool, batch_size: i64) -> Result<SyncSummary>
     if summary.lowzoom_dirty {
         crate::meta::set_timestamp(pool, META_LOWZOOM_DIRTY_KEY).await?;
     }
+    if summary.point_lowzoom_dirty {
+        crate::meta::set_timestamp(pool, META_POINT_LOWZOOM_DIRTY_KEY).await?;
+    }
 
     summary.elapsed_ms = t0.elapsed().as_millis() as u64;
     if summary.dirty_claimed > 0 {
@@ -848,6 +907,7 @@ pub async fn drain_outbox(pool: &PgPool, batch_size: i64) -> Result<SyncSummary>
             points_updated = summary.points_updated,
             polygons_updated = summary.polygons_updated,
             lowzoom_dirty = summary.lowzoom_dirty,
+            point_lowzoom_dirty = summary.point_lowzoom_dirty,
             elapsed_ms = summary.elapsed_ms,
             "drained power_history_dirty outbox"
         );
@@ -856,12 +916,17 @@ pub async fn drain_outbox(pool: &PgPool, batch_size: i64) -> Result<SyncSummary>
     Ok(summary)
 }
 
-/// Refresh `power_line_history_lowzoom` concurrently when marked dirty (or `force = true`).
-pub async fn refresh_history_lowzoom(pool: &PgPool, force: bool) -> Result<bool> {
-    let has_mv: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.power_line_history_lowzoom') IS NOT NULL")
-            .fetch_one(pool)
-            .await?;
+async fn refresh_single_history_matview(
+    pool: &PgPool,
+    matview: &str,
+    dirty_key: &str,
+    refreshed_key: &str,
+    force: bool,
+) -> Result<bool> {
+    let has_mv: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(format!("public.{matview}"))
+        .fetch_one(pool)
+        .await?;
     if !has_mv {
         return Ok(false);
     }
@@ -877,8 +942,8 @@ pub async fn refresh_history_lowzoom(pool: &PgPool, force: bool) -> Result<bool>
                  false
              )",
         )
-        .bind(META_LOWZOOM_DIRTY_KEY)
-        .bind(META_LOWZOOM_REFRESHED_KEY)
+        .bind(dirty_key)
+        .bind(refreshed_key)
         .fetch_one(pool)
         .await
         .unwrap_or(false);
@@ -888,16 +953,117 @@ pub async fn refresh_history_lowzoom(pool: &PgPool, force: bool) -> Result<bool>
     }
 
     let t0 = Instant::now();
-    sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_history_lowzoom;")
+    let sql = format!("REFRESH MATERIALIZED VIEW CONCURRENTLY {matview};");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(pool)
         .await
-        .context("refreshing power_line_history_lowzoom concurrently")?;
-    crate::meta::set_timestamp(pool, META_LOWZOOM_REFRESHED_KEY).await?;
+        .with_context(|| format!("refreshing {matview} concurrently"))?;
+    crate::meta::set_timestamp(pool, refreshed_key).await?;
     info!(
+        matview,
         elapsed_ms = t0.elapsed().as_millis(),
-        "power_line_history_lowzoom materialized view refreshed"
+        "history lowzoom materialized view refreshed"
     );
     Ok(true)
+}
+
+/// Refresh `power_line_history_lowzoom` and `power_point_history_lowzoom` concurrently
+/// when marked dirty (or `force = true`).
+pub async fn refresh_history_lowzoom(pool: &PgPool, force: bool) -> Result<bool> {
+    let lines = refresh_single_history_matview(
+        pool,
+        "power_line_history_lowzoom",
+        META_LOWZOOM_DIRTY_KEY,
+        META_LOWZOOM_REFRESHED_KEY,
+        force,
+    )
+    .await?;
+    let points = refresh_single_history_matview(
+        pool,
+        "power_point_history_lowzoom",
+        META_POINT_LOWZOOM_DIRTY_KEY,
+        META_POINT_LOWZOOM_REFRESHED_KEY,
+        force,
+    )
+    .await?;
+    Ok(lines || points)
+}
+
+/// Spatially cluster one or all `power_*_history` tables on their GiST geometry
+/// indexes and run `ANALYZE` to eliminate random heap I/O on cold tiles.
+///
+/// Note: `CLUSTER` acquires an `ACCESS EXCLUSIVE` lock on each target history
+/// table while rewriting it (live `power_*` tables remain unaffected).
+pub async fn cluster_history_tables(
+    pool: &PgPool,
+    target: HistoryClusterTarget,
+) -> Result<Vec<ClusterTableResult>> {
+    let targets: &[(&'static str, &'static str)] = match target {
+        HistoryClusterTarget::All => &[
+            ("power_line_history", "power_line_history_geom_idx"),
+            ("power_point_history", "power_point_history_geom_idx"),
+            ("power_polygon_history", "power_polygon_history_geom_idx"),
+        ],
+        HistoryClusterTarget::Lines => &[("power_line_history", "power_line_history_geom_idx")],
+        HistoryClusterTarget::Points => &[("power_point_history", "power_point_history_geom_idx")],
+        HistoryClusterTarget::Polygons => {
+            &[("power_polygon_history", "power_polygon_history_geom_idx")]
+        }
+    };
+
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("acquiring connection for history clustering")?;
+    sqlx::raw_sql("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await
+        .context("clearing statement_timeout before history clustering")?;
+
+    let mut results = Vec::with_capacity(targets.len());
+    for &(table, index) in targets {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL",
+        )
+        .bind(format!("public.{table}"))
+        .bind(format!("public.{index}"))
+        .fetch_one(&mut *conn)
+        .await?;
+        if !exists {
+            info!(
+                table,
+                index, "skipping cluster; history table or index absent"
+            );
+            continue;
+        }
+
+        let t0 = Instant::now();
+        info!(table, index, "clustering history table on spatial index");
+        let cluster_sql = format!("CLUSTER {table} USING {index}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(cluster_sql))
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("clustering {table} using {index}"))?;
+
+        let analyze_sql = format!("ANALYZE {table}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(analyze_sql))
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("analyzing {table} after cluster"))?;
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        info!(
+            table,
+            index, elapsed_ms, "clustered and analyzed history table"
+        );
+        results.push(ClusterTableResult {
+            table,
+            index,
+            elapsed_ms,
+        });
+    }
+
+    Ok(results)
 }
 
 /// One-time reconciliation diff between live `power_*` tables and open `power_*_history` rows.

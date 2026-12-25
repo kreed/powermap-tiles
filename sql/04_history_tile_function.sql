@@ -129,29 +129,50 @@ BEGIN
         RETURN NULL;
     END IF;
 
+    IF z <= 9 THEN
+        WITH filtered AS (
+            -- z5-z7: matches power_point_history_lowzoom_z5_idx
+            SELECT p.*
+            FROM power_point_history_lowzoom p
+            WHERE z <= 7
+              AND p.geom && bounds
+              AND (
+                  (p.kind = 'substation' AND (p.max_voltage >= 200000 OR p.is_dc))
+                  OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 300000000)
+              )
+              AND NOT (p.kind = 'substation' AND power_substation_is_minor(p.substation, p.max_voltage))
+            UNION ALL
+            -- z8-z9: matches power_point_history_lowzoom_z8_idx
+            SELECT p.*
+            FROM power_point_history_lowzoom p
+            WHERE z >= 8
+              AND p.geom && bounds
+              AND NOT (p.kind = 'substation' AND power_substation_is_minor(p.substation, p.max_voltage))
+        )
+        SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
+        FROM (
+            SELECT
+                p.osm_type, p.osm_id, p.kind, p.substation,
+                p.location, p.construction, p.disused,
+                p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
+                CASE
+                    WHEN p.kind = 'substation'
+                    THEN power_substation_is_hvdc(p.substation, p.frequency, p.is_dc)
+                END AS is_hvdc,
+                p.fuel, p.capacity, p.capacity_pretty,
+                p.name, p.ref, p.refs::text AS refs,
+                p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
+                p.vf, p.vt,
+                ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
+            FROM filtered p
+            ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
+        ) q
+        WHERE q.geom IS NOT NULL;
+
+        RETURN mvt;
+    END IF;
+
     WITH filtered AS (
-        -- z5-z7: matches power_point_history_z5_idx
-        SELECT p.*
-        FROM power_point_history p
-        WHERE z <= 7
-          AND p.geom && bounds
-          AND (
-              (p.kind = 'substation' AND (p.max_voltage >= 200000 OR p.is_dc))
-              OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 300000000)
-          )
-          AND NOT (p.kind = 'substation' AND power_substation_is_minor(p.substation, p.max_voltage))
-        UNION ALL
-        -- z8-z9: matches power_point_history_z8_idx
-        SELECT p.*
-        FROM power_point_history p
-        WHERE z BETWEEN 8 AND 9
-          AND p.geom && bounds
-          AND (
-              (p.kind = 'substation' AND (p.max_voltage >= 40000 OR p.is_dc))
-              OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 30000000)
-          )
-          AND NOT (p.kind = 'substation' AND power_substation_is_minor(p.substation, p.max_voltage))
-        UNION ALL
         -- z10-z12: matches power_point_history_major_idx (skips equipment & <100 kW rooftop solar)
         SELECT p.*
         FROM power_point_history p

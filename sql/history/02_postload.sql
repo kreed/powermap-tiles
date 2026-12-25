@@ -72,16 +72,6 @@ CREATE INDEX power_line_history_next_open_idx
     ON power_line_history_next (osm_id)
     WHERE vt = 4102444800;
 
-CREATE INDEX power_point_history_next_z5_idx
-    ON power_point_history_next USING gist (geom)
-    WHERE (kind = 'substation' AND (max_voltage >= 200000 OR is_dc))
-       OR (kind = 'plant' AND capacity > 300000000);
-
-CREATE INDEX power_point_history_next_z8_idx
-    ON power_point_history_next USING gist (geom)
-    WHERE (kind = 'substation' AND (max_voltage >= 40000 OR is_dc))
-       OR (kind = 'plant' AND capacity > 30000000);
-
 -- Keeps z10-z12 point queries isolated from equipment & <100 kW rooftop solar nodes
 CREATE INDEX power_point_history_next_major_idx
     ON power_point_history_next USING gist (geom)
@@ -111,8 +101,14 @@ CREATE INDEX power_polygon_history_next_open_idx
     ON power_polygon_history_next (osm_type, osm_id)
     WHERE vt = 4102444800;
 
--- Generalized z0-z7 transmission + unknown-voltage corridors grouped by
--- visual attributes + [vf, vt) so adjacent ways from the same day merge via
+-- Spatially cluster history tables on their GiST geometry indexes while still
+-- UNLOGGED (zero WAL) so cold tile scans read contiguous regional heap pages.
+CLUSTER power_line_history_next USING power_line_history_next_geom_idx;
+CLUSTER power_point_history_next USING power_point_history_next_geom_idx;
+CLUSTER power_polygon_history_next USING power_polygon_history_next_geom_idx;
+
+-- Generalized z0-z7 transmission (>=40 kV + DC) corridors grouped by visual
+-- attributes + [vf, vt) so adjacent ways from the same day merge via
 -- ST_LineMerge before simplification and subdivision.
 CREATE MATERIALIZED VIEW power_line_history_lowzoom_next AS
 WITH merged AS (
@@ -126,7 +122,7 @@ WITH merged AS (
         (ST_Dump(ST_LineMerge(ST_Collect(l.geom)))).geom AS geom
     FROM power_line_history_next l
     WHERE l.kind IN ('line', 'cable')
-      AND (l.max_voltage IS NULL OR l.max_voltage >= 40000 OR l.is_dc)
+      AND (l.max_voltage >= 40000 OR l.is_dc)
       AND NOT l.disused
     GROUP BY
         l.kind,
@@ -197,6 +193,57 @@ CREATE INDEX power_line_history_lowzoom_next_z0_idx
 CREATE INDEX power_line_history_lowzoom_next_z5_idx
     ON power_line_history_lowzoom_next USING gist (geom);
 
+-- Compact z5-z9 major substation & plant view isolating low-zoom point tiles
+-- from the high-volume pole/tower heap in power_point_history.
+CREATE MATERIALIZED VIEW power_point_history_lowzoom_next AS
+WITH deduped AS (
+    SELECT DISTINCT ON (p.osm_type, p.osm_id, p.vf)
+        p.osm_type,
+        p.osm_id,
+        p.kind,
+        p.substation,
+        p.location,
+        p.construction,
+        p.disused,
+        p.max_voltage,
+        p.voltage_pretty,
+        p.frequency,
+        p.is_dc,
+        p.fuel,
+        p.capacity,
+        p.capacity_pretty,
+        p.name,
+        p.ref,
+        p.refs,
+        p.operator,
+        p.operator_wikidata,
+        p.start_date,
+        p.wikidata,
+        p.wikipedia,
+        p.website,
+        p.vf,
+        p.vt,
+        p.geom
+    FROM power_point_history_next p
+    WHERE (p.kind = 'substation' AND (p.max_voltage >= 40000 OR p.is_dc))
+       OR (p.kind = 'plant' AND NOT p.disused AND p.capacity > 30000000)
+    ORDER BY p.osm_type, p.osm_id, p.vf, p.vt DESC
+)
+SELECT *
+FROM deduped
+ORDER BY geom;
+
+CREATE UNIQUE INDEX power_point_history_lowzoom_next_uidx
+    ON power_point_history_lowzoom_next (osm_type, osm_id, vf);
+
+CREATE INDEX power_point_history_lowzoom_next_z5_idx
+    ON power_point_history_lowzoom_next USING gist (geom)
+    WHERE (kind = 'substation' AND (max_voltage >= 200000 OR is_dc))
+       OR (kind = 'plant' AND NOT disused AND capacity > 300000000);
+
+CREATE INDEX power_point_history_lowzoom_next_z8_idx
+    ON power_point_history_lowzoom_next USING gist (geom);
+
 -- Persist tables across Postgres restarts/upgrades before swapping live.
 ALTER TABLE power_line_history_next SET LOGGED;
 ALTER TABLE power_point_history_next SET LOGGED;
@@ -206,3 +253,4 @@ ANALYZE power_line_history_next;
 ANALYZE power_point_history_next;
 ANALYZE power_polygon_history_next;
 ANALYZE power_line_history_lowzoom_next;
+ANALYZE power_point_history_lowzoom_next;

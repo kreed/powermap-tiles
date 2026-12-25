@@ -145,7 +145,7 @@ pub enum Command {
         #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9101")]
         metrics_addr: SocketAddr,
     },
-    /// Operational maintenance and diagnostics (`status`, `query`, `backfill`, `compute-grids`, `refresh-lowzoom`, `sync-history`, `trace-seams`)
+    /// Operational maintenance and diagnostics (`status`, `query`, `backfill`, `compute-grids`, `refresh-lowzoom`, `sync-history`, `cluster-history`, `trace-seams`)
     Ctl(CtlArgs),
     /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
     History(crate::history::CliArgs),
@@ -177,7 +177,7 @@ pub enum CtlCommand {
     },
     /// Refresh low-zoom materialized view(s) concurrently
     RefreshLowzoom {
-        /// Also refresh power_line_history_lowzoom concurrently
+        /// Also refresh history low-zoom views (`power_line_history_lowzoom`, `power_point_history_lowzoom`) concurrently
         #[arg(long, default_value_t = false)]
         history: bool,
     },
@@ -188,12 +188,18 @@ pub enum CtlCommand {
         /// Enqueue all differences between live tables and open history rows before draining
         #[arg(long, default_value_t = false)]
         reconcile: bool,
-        /// Refresh power_line_history_lowzoom concurrently after syncing
+        /// Refresh history low-zoom materialized views concurrently after syncing
         #[arg(long, default_value_t = false)]
         refresh_lowzoom: bool,
         /// Maximum dirty feature keys processed per transaction batch
         #[arg(long, default_value_t = history_sync::DEFAULT_SYNC_BATCH_SIZE)]
         batch_size: i64,
+    },
+    /// Spatially CLUSTER history table(s) on their GiST geometry index and ANALYZE
+    ClusterHistory {
+        /// Which history table(s) to cluster: all, lines, points, or polygons
+        #[arg(long, value_enum, default_value_t = history_sync::HistoryClusterTarget::All)]
+        table: history_sync::HistoryClusterTarget,
     },
     /// Find exact minimum-cut OSM ways/nodes/substations bridging colliding grid anchors
     TraceSeams {
@@ -451,6 +457,19 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             }
             if refresh_lowzoom {
                 history_sync::refresh_history_lowzoom(&client, true).await?;
+            }
+        }
+        CtlCommand::ClusterHistory { table } => {
+            let db_url = require_database_url(database_url.as_deref())?;
+            let client = db::connect_with_retry(db_url, 30).await?;
+            let results = history_sync::cluster_history_tables(&client, table).await?;
+            for res in results {
+                info!(
+                    table = res.table,
+                    index = res.index,
+                    elapsed_ms = res.elapsed_ms,
+                    "history table cluster complete"
+                );
             }
         }
         CtlCommand::Backfill {
@@ -1040,6 +1059,25 @@ mod tests {
             lowzoom_cli.args.command,
             Command::Ctl(CtlArgs {
                 command: CtlCommand::RefreshLowzoom { history: true }
+            })
+        ));
+
+        let cluster_cli = Cli::try_parse_from([
+            "powermap-worker",
+            "--database-url",
+            "postgres://u:p@h/db",
+            "ctl",
+            "cluster-history",
+            "--table",
+            "lines",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cluster_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::ClusterHistory {
+                    table: history_sync::HistoryClusterTarget::Lines,
+                }
             })
         ));
 
