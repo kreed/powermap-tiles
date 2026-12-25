@@ -8,6 +8,7 @@
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 DROP MATERIALIZED VIEW IF EXISTS power_line_history_lowzoom_next;
+DROP MATERIALIZED VIEW IF EXISTS power_point_history_lowzoom_next;
 DROP TABLE IF EXISTS power_line_history_next;
 DROP TABLE IF EXISTS power_point_history_next;
 DROP TABLE IF EXISTS power_polygon_history_next;

@@ -20,6 +20,7 @@ const STATUS_TABLES: &[&str] = &[
     "power_point_history",
     "power_polygon_history",
     "power_line_history_lowzoom",
+    "power_point_history_lowzoom",
 ];
 
 #[derive(Debug, Clone)]
