@@ -279,6 +279,11 @@
   <!-- North-South underground cable passing right beside circuit breaker 1106 (must not hijack angle) -->
   <node id="1110" version="1" lat="49.6121" lon="6.131802"/>
   <node id="1111" version="1" lat="49.6123" lon="6.131802"/>
+  <!-- Portal node 1112 at end of East-West busbar 2090 with angled outgoing line 2092 (must align to busbar=90) -->
+  <node id="1112" version="1" lat="49.6122" lon="6.1325">
+    <tag k="power" v="portal"/>
+  </node>
+  <node id="1113" version="1" lat="49.6125" lon="6.1328"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -815,9 +820,9 @@
     <tag k="power" v="portal"/>
   </way>
 
-  <!-- East-West busbar connecting switch 1106 and transformer 1107 (verifies angle=90 beats crossing underground cable 2091) -->
+  <!-- East-West busbar connecting switch 1106, transformer 1107, and portal 1112 -->
   <way id="2090" version="1">
-    <nd ref="1106"/><nd ref="1107"/>
+    <nd ref="1106"/><nd ref="1107"/><nd ref="1112"/>
     <tag k="power" v="minor_line"/>
     <tag k="line" v="busbar"/>
   </way>
@@ -825,6 +830,10 @@
     <nd ref="1110"/><nd ref="1111"/>
     <tag k="power" v="minor_cable"/>
     <tag k="location" v="underground"/>
+  </way>
+  <way id="2092" version="1">
+    <nd ref="1112"/><nd ref="1113"/>
+    <tag k="power" v="minor_line"/>
   </way>
 
   <!-- Relations -->
