@@ -1735,7 +1735,7 @@ async fn circuit_views_and_tiles_work_end_to_end() {
         "way 2001 circuit_rels missing circuit 1003: {way2001_rels}"
     );
 
-    // Substation way 2009 carries circuit 1003 in its `circuit_rels`.
+    // Substation way 2009 carries circuit 1003 on both power-point and power-polygon.
     let sub2009 = points12
         .iter()
         .find(|p| as_int(p.get("osm_id")) == Some(2009))
@@ -1747,6 +1747,20 @@ async fn circuit_views_and_tiles_work_end_to_end() {
     assert!(
         sub2009_rels.contains("1003") && sub2009_rels.contains("Test 400kV Circuit 1"),
         "substation W2009 circuit_rels missing circuit 1003: {sub2009_rels}"
+    );
+
+    let polys12 = layer_features(&mvt12, "power-polygon");
+    let sub2009_poly = polys12
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(2009))
+        .expect("substation W2009 missing from z12 power-polygon");
+    let sub2009_poly_rels = match sub2009_poly.get("circuit_rels") {
+        Some(Value::String(s)) => s.as_str(),
+        other => panic!("expected circuit_rels string on substation polygon W2009, got {other:?}"),
+    };
+    assert!(
+        sub2009_poly_rels.contains("1003") && sub2009_poly_rels.contains("Test 400kV Circuit 1"),
+        "substation polygon W2009 circuit_rels missing circuit 1003: {sub2009_poly_rels}"
     );
 
     // Legacy route=power relation 1004 on way 2029 is treated identically.

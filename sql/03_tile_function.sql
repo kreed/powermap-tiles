@@ -361,7 +361,8 @@ BEGIN
                 THEN ';' || array_to_string(g.grid_ids, ';') || ';'
             END AS grid_ids,
             round(gs.approx_km)::integer AS grid_km,
-            gs.name AS grid_name
+            gs.name AS grid_name,
+            cs.circuits AS circuit_rels
         FROM power_polygon poly
         LEFT JOIN power_point p
             ON p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id
@@ -369,6 +370,11 @@ BEGIN
             ON g.osm_type = poly.osm_type AND g.osm_id = poly.osm_id
         LEFT JOIN power_grid_stats gs
             ON gs.grid_id = g.grid_id
+        LEFT JOIN power_circuit_summary cs
+            ON poly.kind = 'substation'
+           AND cs.member_kind = 'S'
+           AND cs.osm_type = poly.osm_type
+           AND cs.osm_id = poly.osm_id
         WHERE poly.geom && bounds
           AND power_polygon_visible(z, poly.kind, poly.substation, p.max_voltage)
     )
@@ -393,6 +399,7 @@ BEGIN
                     grid_ids,
                     grid_km,
                     grid_name,
+                    circuit_rels,
                     ST_AsMVTGeom(
                         (poly).geom,
                         bounds,

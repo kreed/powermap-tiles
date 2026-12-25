@@ -161,6 +161,13 @@ SELECT
             'id', cg.osm_id,
             'name', cg.name,
             'ref', cg.ref,
+            'subs', CASE
+                WHEN cg.name IS NULL
+                 AND cg.ref IS NULL
+                 AND cg.substation_names IS NOT NULL
+                 AND cardinality(cg.substation_names) > 0
+                THEN to_jsonb(cg.substation_names)
+            END,
             'v', cg.voltage_pretty,
             'mv', cg.max_voltage,
             'km', NULLIF(cg.length_km, 0.0),
