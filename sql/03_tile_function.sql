@@ -241,7 +241,11 @@ BEGIN
                         l.geom,
                         ST_DWithin(ST_Points(l.geom), p.geom, 0.001) AS is_vertex,
                         (COALESCE(l.location, '') = 'underground') AS is_ug,
-                        COALESCE(l.line_subtype = 'busbar', false) AS is_busbar,
+                        CASE l.line_subtype
+                            WHEN 'bay' THEN 0
+                            WHEN 'busbar' THEN 1
+                            ELSE 2
+                        END AS subtype_rank,
                         ST_Distance(l.geom, p.geom) AS dist
                     FROM power_line l
                     WHERE z >= 13
@@ -254,7 +258,7 @@ BEGIN
                 ORDER BY
                     (NOT c.is_vertex) ASC,
                     (c.is_ug <> (COALESCE(p.location, '') = 'underground')) ASC,
-                    c.is_busbar ASC,
+                    c.subtype_rank ASC,
                     c.dist ASC
                 LIMIT 1
             ) ang ON true

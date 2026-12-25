@@ -575,6 +575,13 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         }),
         "z14 power-point should emit transformer subtype, rating, primary/secondary voltage_pretty, and angle=90"
     );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "portal")
+                && as_int(f.get("angle")) == Some(90)
+        }),
+        "z14 power-point should align portal 1112 to East-West busbar 2090 (angle=90) over angled outgoing line 2092"
+    );
     let (px14, py14) = tile_coords(49.702, 6.260, 14);
     let portal_pts = layer_features(&fetch_tile(&pool, 14, px14, py14).await, "power-point");
     assert!(
