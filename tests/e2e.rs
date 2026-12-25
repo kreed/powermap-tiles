@@ -1824,7 +1824,7 @@ async fn circuit_views_and_tiles_work_end_to_end() {
     ));
     assert!(matches!(
         way2029.get("circuit_rels"),
-        Some(Value::String(s)) if s.contains("Legacy 115kV Route") && s.contains("\"open\":true")
+        Some(Value::String(s)) if s.contains("Legacy 115kV Route") && s.contains("\"open\": true")
     ));
 
     // Multi-circuit shared-pylon way 2030 lists both circuits 1005 and 1006.
