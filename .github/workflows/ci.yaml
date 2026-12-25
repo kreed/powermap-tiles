@@ -37,7 +37,7 @@ jobs:
   sql-lint:
     runs-on: ubuntu-latest
     env:
-      SQUAWK_VERSION: v2.75.0
+      SQUAWK_VERSION: v2.77.0
     steps:
       - uses: actions/checkout@v7
       - name: Install squawk
