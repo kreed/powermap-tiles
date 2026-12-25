@@ -40,7 +40,7 @@ WHERE ST_IsEmpty(geom)
 
 -- Partial btree index for polygon->point metadata joins & label refinement
 -- (excludes high-volume tower/pole equipment rows).
-CREATE INDEX power_point_history_next_join_idx
+CREATE INDEX power_point_history_next_area_join_idx
     ON power_point_history_next (osm_type, osm_id, vf, vt)
     WHERE kind IN ('substation', 'plant', 'generator', 'switchgear');
 

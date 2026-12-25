@@ -20,7 +20,7 @@ ALTER MATERIALIZED VIEW power_line_history_lowzoom_next RENAME TO power_line_his
 ALTER INDEX power_line_history_next_40kv_idx RENAME TO power_line_history_40kv_idx;
 ALTER INDEX power_line_history_next_geom_idx RENAME TO power_line_history_geom_idx;
 ALTER INDEX power_line_history_next_open_idx RENAME TO power_line_history_open_idx;
-ALTER INDEX power_point_history_next_join_idx RENAME TO power_point_history_join_idx;
+ALTER INDEX power_point_history_next_area_join_idx RENAME TO power_point_history_area_join_idx;
 ALTER INDEX power_point_history_next_z5_idx RENAME TO power_point_history_z5_idx;
 ALTER INDEX power_point_history_next_z8_idx RENAME TO power_point_history_z8_idx;
 ALTER INDEX power_point_history_next_major_idx RENAME TO power_point_history_major_idx;
