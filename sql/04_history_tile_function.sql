@@ -23,7 +23,6 @@ AS $$
 DECLARE
     mvt          bytea;
     simplify_tol double precision;
-    extent       integer;
     buf          integer;
 BEGIN
     IF z <= 7 THEN
@@ -46,7 +45,7 @@ BEGIN
               AND geom && bounds
               AND line_length >= 2.0 * mvt_unit
         )
-        SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt
+        SELECT ST_AsMVT(q, 'power-line', 8192, 'geom') INTO mvt
         FROM (
             SELECT
                 kind,
@@ -55,7 +54,7 @@ BEGIN
                 construction,
                 vf,
                 vt,
-                ST_AsMVTGeom(ST_Simplify(geom, simplify_tol), bounds, 4096, buf, true) AS geom
+                ST_AsMVTGeom(ST_Simplify(geom, simplify_tol), bounds, 8192, buf, true) AS geom
             FROM filtered
             ORDER BY max_voltage NULLS FIRST
         ) q
@@ -65,8 +64,7 @@ BEGIN
     END IF;
 
     simplify_tol := power_line_simplify_tol(z, mvt_unit);
-    extent       := power_mvt_extent(z);
-    buf          := power_line_buffer(z) * (extent / 4096);
+    buf          := power_line_buffer(z);
 
     WITH filtered AS (
         -- z8-z11: matches power_line_history_40kv_idx
@@ -84,7 +82,7 @@ BEGIN
           AND l.geom && bounds
           AND (l.kind <> 'portal' OR z >= 14)
     )
-    SELECT ST_AsMVT(q, 'power-line', extent, 'geom') INTO mvt
+    SELECT ST_AsMVT(q, 'power-line', 8192, 'geom') INTO mvt
     FROM (
         SELECT
             l.osm_id, l.kind, l.line_subtype, l.location, l.construction, l.disused,
@@ -98,7 +96,7 @@ BEGIN
             ST_AsMVTGeom(
                 CASE WHEN simplify_tol > 0 THEN ST_Simplify(l.geom, simplify_tol) ELSE l.geom END,
                 bounds,
-                extent,
+                8192,
                 buf,
                 true
             ) AS geom
@@ -125,9 +123,7 @@ STABLE
 PARALLEL SAFE
 AS $$
 DECLARE
-    mvt    bytea;
-    extent integer;
-    buf    integer;
+    mvt bytea;
 BEGIN
     IF z < 5 THEN
         RETURN NULL;
@@ -153,7 +149,7 @@ BEGIN
               AND p.geom && bounds
               AND NOT (p.kind = 'substation' AND power_substation_is_minor(p.substation, p.max_voltage))
         )
-        SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
+        SELECT ST_AsMVT(q, 'power-point', 8192, 'geom') INTO mvt
         FROM (
             SELECT
                 p.osm_type, p.osm_id, p.kind, p.substation,
@@ -167,7 +163,7 @@ BEGIN
                 p.name, p.ref, p.refs::text AS refs,
                 p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
                 p.vf, p.vt,
-                ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
+                ST_AsMVTGeom(p.geom, bounds, 8192, 256, true) AS geom
             FROM filtered p
             ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
         ) q
@@ -175,9 +171,6 @@ BEGIN
 
         RETURN mvt;
     END IF;
-
-    extent := power_mvt_extent(z);
-    buf    := 128 * (extent / 4096);
 
     WITH filtered AS (
         -- z10-z12: matches power_point_history_major_idx (skips equipment & <100 kW rooftop solar)
@@ -207,7 +200,7 @@ BEGIN
           AND p.geom && bounds
           AND power_point_visible_z10(z, p.kind, p.substation, p.max_voltage, p.fuel, p.capacity)
     )
-    SELECT ST_AsMVT(q, 'power-point', extent, 'geom') INTO mvt
+    SELECT ST_AsMVT(q, 'power-point', 8192, 'geom') INTO mvt
     FROM (
         SELECT * FROM (
             SELECT
@@ -224,7 +217,7 @@ BEGIN
                 p.name, p.ref, p.refs::text AS refs,
                 p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
                 p.vf, p.vt,
-                ST_AsMVTGeom(p.geom, bounds, extent, buf, true) AS geom
+                ST_AsMVTGeom(p.geom, bounds, 8192, 256, true) AS geom
             FROM filtered p
             LEFT JOIN LATERAL (
                 SELECT power_line_azimuth_at(c.geom, p.geom) AS angle
@@ -291,7 +284,7 @@ BEGIN
             NULL::text AS website,
             l.vf,
             l.vt,
-            ST_AsMVTGeom(ep.geom, bounds, extent, buf, true) AS geom
+            ST_AsMVTGeom(ep.geom, bounds, 8192, 256, true) AS geom
         FROM power_line_history l
         CROSS JOIN LATERAL (
             VALUES (ST_StartPoint(l.geom)), (ST_EndPoint(l.geom))
@@ -322,15 +315,10 @@ AS $$
 DECLARE
     mvt_polygon         bytea;
     mvt_polygon_outline bytea;
-    extent              integer;
-    buf_scale           integer;
 BEGIN
     IF z < 11 THEN
         RETURN NULL;
     END IF;
-
-    extent    := power_mvt_extent(z);
-    buf_scale := extent / 4096;
 
     WITH polys AS (
         SELECT
@@ -349,7 +337,7 @@ BEGIN
     )
     SELECT
         (
-            SELECT ST_AsMVT(q, 'power-polygon', extent, 'geom')
+            SELECT ST_AsMVT(q, 'power-polygon', 8192, 'geom')
             FROM (
                 SELECT
                     (poly).osm_type, (poly).osm_id, (poly).kind, (poly).substation,
@@ -368,8 +356,8 @@ BEGIN
                     ST_AsMVTGeom(
                         simp_geom,
                         bounds,
-                        extent,
-                        power_polygon_buffer((poly).kind) * buf_scale,
+                        8192,
+                        power_polygon_buffer((poly).kind),
                         true
                     ) AS geom
                 FROM polys
@@ -377,7 +365,7 @@ BEGIN
             WHERE q.geom IS NOT NULL
         ),
         (
-            SELECT ST_AsMVT(q, 'power-polygon-outline', extent, 'geom')
+            SELECT ST_AsMVT(q, 'power-polygon-outline', 8192, 'geom')
             FROM (
                 SELECT
                     (poly).kind AS outline_kind,
@@ -390,7 +378,7 @@ BEGIN
                     (poly).disused AS outline_disused,
                     (poly).construction AS outline_construction,
                     (poly).vf, (poly).vt,
-                    ST_AsMVTGeom(ST_Boundary(simp_geom), bounds, extent, 16 * buf_scale, true) AS geom
+                    ST_AsMVTGeom(ST_Boundary(simp_geom), bounds, 8192, 32, true) AS geom
                 FROM polys
                 WHERE (poly).kind IN ('substation', 'plant', 'switchgear')
             ) q

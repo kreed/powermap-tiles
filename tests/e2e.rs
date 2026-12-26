@@ -1842,33 +1842,24 @@ async fn circuit_views_and_tiles_work_end_to_end() {
 }
 
 #[tokio::test]
-async fn z14_uses_8192_extent_and_simplifies_collinear_polygon_edges() {
+async fn tiles_use_8192_extent_and_simplify_collinear_polygon_edges() {
     let pool = connect().await;
 
-    let (x13, y13) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 13);
-    let mvt13 = fetch_tile(&pool, 13, x13, y13).await;
-    let reader13 = Reader::new(mvt13).expect("valid z13 MVT");
-    let meta13 = reader13.get_layer_metadata().expect("z13 layer metadata");
-    assert!(!meta13.is_empty(), "expected z13 layers");
-    for layer in &meta13 {
-        assert_eq!(
-            layer.extent, 4096,
-            "z13 layer {} should keep 4096 extent",
-            layer.name
-        );
-    }
-
-    let (x14, y14) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 14);
-    let mvt14 = fetch_tile(&pool, 14, x14, y14).await;
-    let reader14 = Reader::new(mvt14).expect("valid z14 MVT");
-    let meta14 = reader14.get_layer_metadata().expect("z14 layer metadata");
-    assert!(!meta14.is_empty(), "expected z14 layers");
-    for layer in &meta14 {
-        assert_eq!(
-            layer.extent, 8192,
-            "z14 layer {} should emit 8192 extent",
-            layer.name
-        );
+    for z in [6, 13, 14] {
+        let (x, y) = tile_coords(FIXTURE_LAT, FIXTURE_LON, z);
+        let mvt = fetch_tile(&pool, z, x, y).await;
+        let reader = Reader::new(mvt).unwrap_or_else(|e| panic!("valid z{z} MVT: {e}"));
+        let meta = reader
+            .get_layer_metadata()
+            .unwrap_or_else(|e| panic!("z{z} layer metadata: {e}"));
+        assert!(!meta.is_empty(), "expected z{z} layers");
+        for layer in &meta {
+            assert_eq!(
+                layer.extent, 8192,
+                "z{z} layer {} should emit 8192 extent",
+                layer.name
+            );
+        }
     }
 
     // Verify 5 cm ST_SimplifyPreserveTopology collapses collinear mid-edge vertices
