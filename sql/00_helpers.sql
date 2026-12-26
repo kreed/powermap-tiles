@@ -5,7 +5,8 @@
 -- time with zero call overhead while partial-index predicates stay literal in
 -- each caller's WHERE clause.
 
--- Web Mercator meters per MVT coordinate unit (extent = 4096).
+-- Web Mercator meters per visual reference unit (1/4096 of a tile) used for
+-- low-zoom line length cutoffs and simplification tolerances.
 CREATE OR REPLACE FUNCTION power_mvt_unit(z integer)
 RETURNS double precision
 LANGUAGE sql
@@ -16,6 +17,8 @@ AS $$
 $$;
 
 -- Line simplification tolerance (Web Mercator meters) by zoom tier.
+-- At z11+, a 5 cm tolerance drops collinear intermediate vertices along straight
+-- spans/busbars so MVT grid quantization cannot introduce staircase kinks.
 CREATE OR REPLACE FUNCTION power_line_simplify_tol(
     z integer,
     mvt_unit double precision
@@ -29,11 +32,11 @@ AS $$
         WHEN z <= 4  THEN 2.0 * mvt_unit
         WHEN z <= 7  THEN 1.5 * mvt_unit
         WHEN z <= 10 THEN mvt_unit
-        ELSE 0.0
+        ELSE 0.05
     END;
 $$;
 
--- Line MVT tile-clipping buffer (in 4096-extent units) by zoom tier.
+-- Line MVT tile-clipping buffer (in 8192-extent units) by zoom tier.
 CREATE OR REPLACE FUNCTION power_line_buffer(z integer)
 RETURNS integer
 LANGUAGE sql
@@ -41,9 +44,9 @@ IMMUTABLE
 PARALLEL SAFE
 AS $$
     SELECT CASE
-        WHEN z <= 7  THEN 16
-        WHEN z <= 11 THEN 32
-        ELSE 64
+        WHEN z <= 7  THEN 32
+        WHEN z <= 11 THEN 64
+        ELSE 128
     END;
 $$;
 
@@ -165,7 +168,7 @@ AS $$
         OR (z >= 13 AND kind IN ('generator', 'switchgear'));
 $$;
 
--- Polygon MVT tile-clipping buffer (solar arrays keep 32 for fill-outline-color).
+-- Polygon MVT tile-clipping buffer in 8192-extent units (solar arrays keep 64 for fill-outline-color).
 CREATE OR REPLACE FUNCTION power_polygon_buffer(kind text)
 RETURNS integer
 LANGUAGE sql
@@ -173,7 +176,7 @@ IMMUTABLE
 STRICT
 PARALLEL SAFE
 AS $$
-    SELECT CASE WHEN kind = 'generator' THEN 32 ELSE 2 END;
+    SELECT CASE WHEN kind = 'generator' THEN 64 ELSE 4 END;
 $$;
 
 -- Orientation (integer degrees clockwise from North, normalized to [0, 179]) of
