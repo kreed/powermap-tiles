@@ -1840,3 +1840,51 @@ async fn circuit_views_and_tiles_work_end_to_end() {
         Some(Value::String(s)) if s.contains(";1005;") && s.contains(";1006;")
     ));
 }
+
+#[tokio::test]
+async fn z14_uses_8192_extent_and_simplifies_collinear_polygon_edges() {
+    let pool = connect().await;
+
+    let (x13, y13) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 13);
+    let mvt13 = fetch_tile(&pool, 13, x13, y13).await;
+    let reader13 = Reader::new(mvt13).expect("valid z13 MVT");
+    let meta13 = reader13.get_layer_metadata().expect("z13 layer metadata");
+    assert!(!meta13.is_empty(), "expected z13 layers");
+    for layer in &meta13 {
+        assert_eq!(
+            layer.extent, 4096,
+            "z13 layer {} should keep 4096 extent",
+            layer.name
+        );
+    }
+
+    let (x14, y14) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 14);
+    let mvt14 = fetch_tile(&pool, 14, x14, y14).await;
+    let reader14 = Reader::new(mvt14).expect("valid z14 MVT");
+    let meta14 = reader14.get_layer_metadata().expect("z14 layer metadata");
+    assert!(!meta14.is_empty(), "expected z14 layers");
+    for layer in &meta14 {
+        assert_eq!(
+            layer.extent, 8192,
+            "z14 layer {} should emit 8192 extent",
+            layer.name
+        );
+    }
+
+    // Verify 5 cm ST_SimplifyPreserveTopology collapses collinear mid-edge vertices
+    // on a diagonal rectangle (9 points -> 5 points) without introducing quantization kinks.
+    let simp_pts: i32 = sqlx::query_scalar(
+        "SELECT ST_NPoints(ST_SimplifyPreserveTopology(ST_Transform(ST_GeomFromText(
+            'POLYGON((-97.2723082 27.6787938, -97.2722853 27.6787822, -97.2722662 27.6787726, \
+                      -97.2722307 27.6787547, -97.2722131 27.6787459, -97.2721906 27.6787345, \
+                      -97.2721022 27.6788721, -97.2722198 27.6789314, -97.2723082 27.6787938))',
+            4326), 3857), 0.05))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query ST_SimplifyPreserveTopology");
+    assert_eq!(
+        simp_pts, 5,
+        "collinear edge nodes should simplify to 4 corners (5 ring pts)"
+    );
+}

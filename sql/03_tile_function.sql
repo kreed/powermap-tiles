@@ -26,6 +26,7 @@ AS $$
 DECLARE
     mvt          bytea;
     simplify_tol double precision;
+    extent       integer;
     buf          integer;
 BEGIN
     IF z <= 7 THEN
@@ -67,9 +68,10 @@ BEGIN
         RETURN mvt;
     END IF;
 
-    -- Single-MVT-unit simplification for z8-z10; full precision for z11+
+    -- Single-MVT-unit simplification for z8-z10; 5 cm collinear cleanup for z11+
     simplify_tol := power_line_simplify_tol(z, mvt_unit);
-    buf          := power_line_buffer(z);
+    extent       := power_mvt_extent(z);
+    buf          := power_line_buffer(z) * (extent / 4096);
 
     WITH filtered AS (
         -- z8-z11: matches power_line_40kv_idx
@@ -87,7 +89,7 @@ BEGIN
           AND l.geom && bounds
           AND (l.kind <> 'portal' OR z >= 14)
     )
-    SELECT ST_AsMVT(q, 'power-line', 4096, 'geom') INTO mvt
+    SELECT ST_AsMVT(q, 'power-line', extent, 'geom') INTO mvt
     FROM (
         SELECT
             l.osm_id, l.kind, l.line_subtype, l.location, l.construction, l.disused,
@@ -120,7 +122,7 @@ BEGIN
                     ELSE COALESCE(sp.geom, l.geom)
                 END,
                 bounds,
-                4096,
+                extent,
                 buf,
                 true
             ) AS geom
@@ -156,11 +158,16 @@ STABLE
 PARALLEL SAFE
 AS $$
 DECLARE
-    mvt bytea;
+    mvt    bytea;
+    extent integer;
+    buf    integer;
 BEGIN
     IF z < 5 THEN
         RETURN NULL;
     END IF;
+
+    extent := power_mvt_extent(z);
+    buf    := 128 * (extent / 4096);
 
     WITH filtered AS (
         -- z5-z7: matches power_point_z5_idx
@@ -214,7 +221,7 @@ BEGIN
           AND p.geom && bounds
           AND power_point_visible_z10(z, p.kind, p.substation, p.max_voltage, p.fuel, p.capacity)
     )
-    SELECT ST_AsMVT(q, 'power-point', 4096, 'geom') INTO mvt
+    SELECT ST_AsMVT(q, 'power-point', extent, 'geom') INTO mvt
     FROM (
         SELECT * FROM (
             SELECT
@@ -239,7 +246,7 @@ BEGIN
                 gs.name AS grid_name,
                 cs.circuit_ids,
                 cs.circuits AS circuit_rels,
-                ST_AsMVTGeom(p.geom, bounds, 4096, 128, true) AS geom
+                ST_AsMVTGeom(p.geom, bounds, extent, buf, true) AS geom
             FROM filtered p
             LEFT JOIN LATERAL (
                 SELECT power_line_azimuth_at(c.geom, p.geom) AS angle
@@ -317,7 +324,7 @@ BEGIN
             NULL::text AS grid_name,
             NULL::text AS circuit_ids,
             NULL::text AS circuit_rels,
-            ST_AsMVTGeom(ep.geom, bounds, 4096, 128, true) AS geom
+            ST_AsMVTGeom(ep.geom, bounds, extent, buf, true) AS geom
         FROM power_line l
         CROSS JOIN LATERAL (
             VALUES (ST_StartPoint(l.geom)), (ST_EndPoint(l.geom))
@@ -350,14 +357,20 @@ AS $$
 DECLARE
     mvt_polygon         bytea;
     mvt_polygon_outline bytea;
+    extent              integer;
+    buf_scale           integer;
 BEGIN
     IF z < 11 THEN
         RETURN NULL;
     END IF;
 
+    extent    := power_mvt_extent(z);
+    buf_scale := extent / 4096;
+
     WITH polys AS (
         SELECT
             poly,
+            ST_SimplifyPreserveTopology(poly.geom, 0.05) AS simp_geom,
             p,
             g.grid_id,
             CASE
@@ -385,7 +398,7 @@ BEGIN
     )
     SELECT
         (
-            SELECT ST_AsMVT(q, 'power-polygon', 4096, 'geom')
+            SELECT ST_AsMVT(q, 'power-polygon', extent, 'geom')
             FROM (
                 SELECT
                     (poly).osm_type, (poly).osm_id, (poly).kind, (poly).substation,
@@ -407,10 +420,10 @@ BEGIN
                     circuit_ids,
                     circuit_rels,
                     ST_AsMVTGeom(
-                        (poly).geom,
+                        simp_geom,
                         bounds,
-                        4096,
-                        power_polygon_buffer((poly).kind),
+                        extent,
+                        power_polygon_buffer((poly).kind) * buf_scale,
                         true
                     ) AS geom
                 FROM polys
@@ -418,7 +431,7 @@ BEGIN
             WHERE q.geom IS NOT NULL
         ),
         (
-            SELECT ST_AsMVT(q, 'power-polygon-outline', 4096, 'geom')
+            SELECT ST_AsMVT(q, 'power-polygon-outline', extent, 'geom')
             FROM (
                 SELECT
                     (poly).kind AS outline_kind,
@@ -433,7 +446,7 @@ BEGIN
                     grid_id,
                     grid_ids,
                     circuit_ids,
-                    ST_AsMVTGeom(ST_Boundary((poly).geom), bounds, 4096, 16, true) AS geom
+                    ST_AsMVTGeom(ST_Boundary(simp_geom), bounds, extent, 16 * buf_scale, true) AS geom
                 FROM polys
                 WHERE (poly).kind IN ('substation', 'plant', 'switchgear')
             ) q

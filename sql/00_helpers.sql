@@ -15,7 +15,21 @@ AS $$
     SELECT 40075016.68557849 / (4096.0 * (1 << z));
 $$;
 
+-- MVT integer grid extent by zoom: 8192 at z14 (matches MapLibre's internal
+-- 8192 tile vertex grid 1:1 for 2x sharper overzoomed geometry at z15-z21),
+-- 4096 at lower zooms.
+CREATE OR REPLACE FUNCTION power_mvt_extent(z integer)
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE WHEN z >= 14 THEN 8192 ELSE 4096 END;
+$$;
+
 -- Line simplification tolerance (Web Mercator meters) by zoom tier.
+-- At z11+, a 5 cm tolerance drops collinear intermediate vertices along straight
+-- spans/busbars so MVT grid quantization cannot introduce staircase kinks.
 CREATE OR REPLACE FUNCTION power_line_simplify_tol(
     z integer,
     mvt_unit double precision
@@ -29,7 +43,7 @@ AS $$
         WHEN z <= 4  THEN 2.0 * mvt_unit
         WHEN z <= 7  THEN 1.5 * mvt_unit
         WHEN z <= 10 THEN mvt_unit
-        ELSE 0.0
+        ELSE 0.05
     END;
 $$;
 
