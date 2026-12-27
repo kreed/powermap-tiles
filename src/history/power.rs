@@ -429,11 +429,15 @@ where
         trim_non_empty(voltage).map(str::to_owned)
     };
     let (voltages, max_voltage, voltage_pretty) = parse_voltages(combined_voltage.as_deref());
-    // Match flex/power.lua: demote known <40 kV lines/cables to minor_line/minor_cable.
+    // Match flex/power.lua: normalize lines/cables across the 40 kV threshold.
     if kind == PowerKind::Line && max_voltage.is_some_and(|v| v < 40_000) {
         kind = PowerKind::MinorLine;
     } else if kind == PowerKind::Cable && max_voltage.is_some_and(|v| v < 40_000) {
         kind = PowerKind::MinorCable;
+    } else if kind == PowerKind::MinorLine && max_voltage.is_some_and(|v| v >= 40_000) {
+        kind = PowerKind::Line;
+    } else if kind == PowerKind::MinorCable && max_voltage.is_some_and(|v| v >= 40_000) {
+        kind = PowerKind::Cable;
     }
 
     let frequency_trimmed = trim_non_empty(frequency).map(str::to_owned);
@@ -482,6 +486,31 @@ mod tests {
     fn parses_lines_equipment_and_demotes_distribution() {
         let dist_line = parse_power_tags([("power", "line"), ("voltage", "13800")]).unwrap();
         assert_eq!(dist_line.kind, PowerKind::MinorLine);
+
+        let dist_cable = parse_power_tags([("power", "cable"), ("voltage", "13800")]).unwrap();
+        assert_eq!(dist_cable.kind, PowerKind::MinorCable);
+
+        let promoted_line =
+            parse_power_tags([("power", "minor_line"), ("voltage", "115000")]).unwrap();
+        assert_eq!(promoted_line.kind, PowerKind::Line);
+
+        let boundary_minor =
+            parse_power_tags([("power", "minor_line"), ("voltage", "40000")]).unwrap();
+        assert_eq!(boundary_minor.kind, PowerKind::Line);
+
+        let below_boundary_minor =
+            parse_power_tags([("power", "minor_line"), ("voltage", "39999")]).unwrap();
+        assert_eq!(below_boundary_minor.kind, PowerKind::MinorLine);
+
+        let promoted_cable =
+            parse_power_tags([("power", "minor_cable"), ("voltage", "69000")]).unwrap();
+        assert_eq!(promoted_cable.kind, PowerKind::Cable);
+
+        let untagged_minor = parse_power_tags([("power", "minor_line")]).unwrap();
+        assert_eq!(untagged_minor.kind, PowerKind::MinorLine);
+
+        let untagged_minor_cable = parse_power_tags([("power", "minor_cable")]).unwrap();
+        assert_eq!(untagged_minor_cable.kind, PowerKind::MinorCable);
 
         let bulk = parse_power_tags([
             ("power", "line"),

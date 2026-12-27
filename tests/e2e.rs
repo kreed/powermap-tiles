@@ -330,6 +330,8 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let lines_z5 = layer_features(&mvt_z5, "power-line");
     assert!(has_int(&lines_z5, "max_voltage", 400_000));
     assert!(has_int(&lines_z5, "max_voltage", 115_000));
+    assert!(has_int(&lines_z5, "max_voltage", 69_000));
+    assert!(has_int(&lines_z5, "max_voltage", 66_000));
     assert!(has_int(&lines_z5, "max_voltage", 40_000));
     assert!(has_bool(&lines_z5, "is_dc", true));
     let pts_z5 = layer_features(&mvt_z5, "power-point");
@@ -348,6 +350,8 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let lines_z7 = layer_features(&mvt_z7, "power-line");
     assert!(has_int(&lines_z7, "max_voltage", 400_000));
     assert!(has_int(&lines_z7, "max_voltage", 115_000));
+    assert!(has_int(&lines_z7, "max_voltage", 69_000));
+    assert!(has_int(&lines_z7, "max_voltage", 66_000));
     assert!(has_int(&lines_z7, "max_voltage", 40_000));
     assert!(has_bool(&lines_z7, "is_dc", true));
     let pts_z7 = layer_features(&mvt_z7, "power-point");
@@ -361,6 +365,20 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(has_str(&lines_z8, "name", "Test 115kV Line"));
     assert!(has_str(&lines_z8, "name", "Test HVDC Cable"));
     assert!(has_str(&lines_z8, "name", "Test 40kV Line"));
+    assert!(
+        lines_z8.iter().any(|f| {
+            matches!(f.get("name"), Some(Value::String(s)) if s == "Test 69kV Promoted Minor Line")
+                && matches!(f.get("kind"), Some(Value::String(s)) if s == "line")
+        }),
+        "z8 should emit >=40kV minor_line promoted to kind=line"
+    );
+    assert!(
+        lines_z8.iter().any(|f| {
+            matches!(f.get("name"), Some(Value::String(s)) if s == "Test 66kV Promoted Minor Cable")
+                && matches!(f.get("kind"), Some(Value::String(s)) if s == "cable")
+        }),
+        "z8 should emit >=40kV minor_cable promoted to kind=cable"
+    );
     assert!(!has_str(&lines_z8, "name", "Test 20kV Minor Line"));
     let pts_z8 = layer_features(&mvt_z8, "power-point");
     assert!(has_str(&pts_z8, "name", "Horizon Solar Fixture"));
