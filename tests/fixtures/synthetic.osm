@@ -284,6 +284,11 @@
     <tag k="power" v="portal"/>
   </node>
   <node id="1113" version="1" lat="49.6125" lon="6.1328"/>
+  <!-- High-voltage minor_line (69 kV) & minor_cable (66 kV) promoted to line/cable at import -->
+  <node id="1114" version="1" lat="49.580" lon="6.060"/>
+  <node id="1115" version="1" lat="49.620" lon="6.100"/>
+  <node id="1116" version="1" lat="49.575" lon="6.065"/>
+  <node id="1117" version="1" lat="49.615" lon="6.105"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -834,6 +839,18 @@
   <way id="2092" version="1">
     <nd ref="1112"/><nd ref="1113"/>
     <tag k="power" v="minor_line"/>
+  </way>
+  <way id="2093" version="1">
+    <nd ref="1114"/><nd ref="1115"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="69000"/>
+    <tag k="name" v="Test 69kV Promoted Minor Line"/>
+  </way>
+  <way id="2094" version="1">
+    <nd ref="1116"/><nd ref="1117"/>
+    <tag k="power" v="minor_cable"/>
+    <tag k="voltage" v="66000"/>
+    <tag k="name" v="Test 66kV Promoted Minor Cable"/>
   </way>
 
   <!-- Relations -->

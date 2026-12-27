@@ -490,6 +490,10 @@ function osm2pgsql.process_way(object)
             kind = 'minor_line'
         elseif kind == 'cable' and max_voltage and max_voltage < 40000 then
             kind = 'minor_cable'
+        elseif kind == 'minor_line' and max_voltage and max_voltage >= 40000 then
+            kind = 'line'
+        elseif kind == 'minor_cable' and max_voltage and max_voltage >= 40000 then
+            kind = 'cable'
         end
 
         local frequency = trim(object.tags.frequency)
