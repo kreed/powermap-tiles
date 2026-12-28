@@ -464,6 +464,7 @@ pub struct SubstationBridge {
 enum EdgeReason {
     Node(i64),
     Substation(char, i64),
+    Circuit(i64),
 }
 
 impl std::fmt::Display for EdgeReason {
@@ -471,6 +472,7 @@ impl std::fmt::Display for EdgeReason {
         match self {
             Self::Node(nid) => write!(f, "node/{nid}"),
             Self::Substation(t, id) => write!(f, "sub/{t}{id}"),
+            Self::Circuit(cid) => write!(f, "circuit/{cid}"),
         }
     }
 }
@@ -558,6 +560,7 @@ pub(crate) struct GridTopology<'a> {
     pub line_run_range: Vec<(usize, usize)>,
     pub way_to_idx: HashMap<i64, usize>,
     pub node_bridges: Vec<(i64, Vec<usize>)>,
+    pub circuit_bridges: Vec<(i64, Vec<usize>)>,
     pub sub_bridges: Vec<(char, i64, bool, Vec<usize>)>,
     pub comps: HashMap<usize, CompAcc>,
     pub root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>>,
@@ -632,6 +635,8 @@ pub(crate) fn build_topology<'a>(
     let mut line_runs: Vec<(usize, usize)> = Vec::with_capacity(n);
     let mut line_run_range: Vec<(usize, usize)> = vec![(0, 0); n];
     let mut node_to_segs: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut circuit_segs: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut circuit_has_blocked: HashSet<i64> = HashSet::new();
     let mut multi_interior_nodes: HashSet<i64> = HashSet::new();
     let mut multi_circuit_ways = 0usize;
     let mut open_circuit_ways = 0usize;
@@ -662,12 +667,14 @@ pub(crate) fn build_topology<'a>(
         // Compute unblocked node runs along the way (empty nodes list is kept as a
         // single synthetic run for substation-only unit tests).
         let mut runs: Vec<(usize, usize, bool, bool)> = Vec::new();
+        let mut way_has_blocked = false;
         if l.nodes.is_empty() {
             runs.push((0, 0, true, true));
         } else {
             let mut run_start: Option<usize> = None;
             for (pos, &nid) in l.nodes.iter().enumerate() {
                 if blocked_nodes.contains(&nid) {
+                    way_has_blocked = true;
                     if let Some(start) = run_start.take() {
                         runs.push((start, pos, start == 0, false));
                     }
@@ -677,6 +684,12 @@ pub(crate) fn build_topology<'a>(
             }
             if let Some(start) = run_start {
                 runs.push((start, l.nodes.len(), start == 0, true));
+            }
+        }
+
+        if way_has_blocked {
+            for c in &active_circuits {
+                circuit_has_blocked.insert(c.osm_id);
             }
         }
 
@@ -717,6 +730,9 @@ pub(crate) fn build_topology<'a>(
                 seg_max_voltage.push(eff_voltage);
                 seg_is_start.push(is_start);
                 seg_is_end.push(is_end);
+                if let Some(circuit_id) = cid {
+                    circuit_segs.entry(circuit_id).or_default().push(seg_idx);
+                }
                 for (offset, &nid) in l.nodes[start..end].iter().enumerate() {
                     if !crossing_nodes.contains(&nid) {
                         node_to_segs.entry(nid).or_default().push(seg_idx);
@@ -815,6 +831,37 @@ pub(crate) fn build_topology<'a>(
             dsu.union(first, other);
         }
         node_bridges.push((nid, incident));
+    }
+
+    // Trust active bulk AC circuit relations for connectivity across non-barrier
+    // breaks (`line_management=cross` towers, `substation=transition` yards,
+    // untagged-voltage intermediate ways, unsnapped endpoints, unmapped cable
+    // spans) whenever none of the circuit's member ways contain a `blocked_node`
+    // (`normally_open=yes` switch, `jumper=no`, or converter).
+    let mut circuit_bridges: Vec<(i64, Vec<usize>)> = Vec::new();
+    for (cid, mut segs) in circuit_segs {
+        if circuit_has_blocked.contains(&cid) || segs.len() < 2 {
+            continue;
+        }
+        segs.sort_unstable();
+        segs.dedup();
+        if segs.len() < 2 {
+            continue;
+        }
+        if has_freq_conflict(&segs, &seg_freq) {
+            freq_blocked_nodes += 1;
+            continue;
+        }
+        let first = segs[0];
+        let mut any_merged = false;
+        for &other in &segs[1..] {
+            if dsu.union(first, other) {
+                any_merged = true;
+            }
+        }
+        if any_merged {
+            circuit_bridges.push((cid, segs));
+        }
     }
 
     let mut sub_bridges: Vec<(char, i64, bool, Vec<usize>)> = Vec::with_capacity(substations.len());
@@ -962,6 +1009,7 @@ pub(crate) fn build_topology<'a>(
         line_run_range,
         way_to_idx,
         node_bridges,
+        circuit_bridges,
         sub_bridges,
         comps,
         root_seeds,
@@ -1094,6 +1142,7 @@ pub fn solve_grids(
         line_run_range,
         way_to_idx,
         node_bridges,
+        circuit_bridges,
         sub_bridges,
         comps,
         root_seeds,
@@ -1133,6 +1182,20 @@ pub fn solve_grids(
                 adj.entry(other)
                     .or_default()
                     .push((hub, EdgeReason::Node(*nid)));
+            }
+        }
+        for (cid, incident) in &circuit_bridges {
+            if incident.len() < 2 || !colliding_roots.contains(&dsu.find(incident[0])) {
+                continue;
+            }
+            let hub = incident[0];
+            for &other in &incident[1..] {
+                adj.entry(hub)
+                    .or_default()
+                    .push((other, EdgeReason::Circuit(*cid)));
+                adj.entry(other)
+                    .or_default()
+                    .push((hub, EdgeReason::Circuit(*cid)));
             }
         }
         for (stype, sid, did_bridge, incident) in &sub_bridges {
@@ -3260,6 +3323,289 @@ mod tests {
         assert_eq!(by_key.get(&('W', 11)), Some(&"ERCOT"));
         assert_eq!(by_key.get(&('W', 20)), Some(&"Eastern"));
         assert_eq!(by_key.get(&('W', 21)), Some(&"Eastern"));
+    }
+
+    #[test]
+    fn crossing_node_routes_same_circuit_ways_without_merging_other_lines() {
+        // Models a line split at a `line_management=cross` tower (node 777):
+        //   - Double-circuit WECC way 30 (circuits 9001 & 9002) terminates at 777,
+        //     splitting into short radial stub way 31 (circuit 9001 -> sub W5001)
+        //     and way 32 (circuit 9002).
+        //   - Perpendicular Eastern way 40 (circuit 9003) and un-circuited ERCOT
+        //     way 50 pass straight through node 777.
+        //   - Un-circuited stub way 60 also terminates at 777 and must NOT bridge.
+        let mut stub_31 = make_line(
+            31,
+            Some(115_000),
+            LineFreq::Hz60,
+            47.70,
+            -122.16,
+            &[777, 310],
+        );
+        stub_31.length_km = 3.5;
+        let mut stub_32 = make_line(
+            32,
+            Some(115_000),
+            LineFreq::Hz60,
+            47.69,
+            -122.15,
+            &[777, 320],
+        );
+        stub_32.length_km = 1.3;
+        let mut uncircuited_stub = make_line(
+            60,
+            Some(115_000),
+            LineFreq::Hz60,
+            47.68,
+            -122.14,
+            &[777, 600],
+        );
+        uncircuited_stub.length_km = 1.0;
+
+        let lines = vec![
+            // Un-circuited WECC substation busbar feeding double-circuit way 30 at node 300
+            make_line(
+                29,
+                Some(115_000),
+                LineFreq::Hz60,
+                35.95,
+                -114.95,
+                &[299, 300],
+            ),
+            make_line(
+                30,
+                Some(115_000),
+                LineFreq::Hz60,
+                47.685,
+                -122.148,
+                &[300, 777],
+            ),
+            stub_31,
+            stub_32,
+            make_line(
+                40,
+                Some(230_000),
+                LineFreq::Hz60,
+                39.95,
+                -82.99,
+                &[400, 777, 401],
+            ),
+            make_line(
+                50,
+                Some(138_000),
+                LineFreq::Hz60,
+                30.65,
+                -97.70,
+                &[500, 777, 501],
+            ),
+            uncircuited_stub,
+        ];
+        let subs = vec![SubstationBridge {
+            osm_type: 'W',
+            osm_id: 5001,
+            bridge_lines: true,
+            way_ends: vec![(31, Some(false))],
+        }];
+        let circuits = vec![
+            make_circuit(
+                9001,
+                CircuitKind::Circuit,
+                false,
+                Some(115_000),
+                LineFreq::Hz60,
+                &[30, 31],
+            ),
+            make_circuit(
+                9002,
+                CircuitKind::Circuit,
+                false,
+                Some(115_000),
+                LineFreq::Hz60,
+                &[30, 32],
+            ),
+            make_circuit(
+                9003,
+                CircuitKind::Circuit,
+                false,
+                Some(230_000),
+                LineFreq::Hz60,
+                &[40],
+            ),
+        ];
+        let crossing = HashSet::from([777]);
+
+        let out = solve_grids(
+            &lines,
+            &HashSet::new(),
+            &crossing,
+            &subs,
+            &circuits,
+            GRID_SEEDS,
+        );
+        assert_eq!(out.seed_collisions, 0);
+
+        let by_key: HashMap<(char, i64), &str> = out
+            .memberships
+            .iter()
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
+            .collect();
+        assert_eq!(by_key.get(&('W', 30)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 31)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 32)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 5001)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 40)), Some(&"Eastern"));
+        assert_eq!(by_key.get(&('W', 50)), Some(&"ERCOT"));
+        assert!(!by_key.contains_key(&('W', 60)));
+    }
+
+    #[test]
+    fn circuit_relation_bridges_non_barrier_gaps_while_respecting_blocked_nodes() {
+        // 1) Active power=circuit (9501) spans a non-barrier gap (e.g.
+        //    substation=transition or unsnapped underground cable) between WECC
+        //    way 10 and short radial stub way 11 -> substation W5001: bridged.
+        // 2) Active legacy route=power (9502) spans a non-barrier gap between
+        //    Eastern way 20 and short stub way 21: bridged identically.
+        // 3) Circuit 9503 spans ERCOT way 30 and Eastern way 31, where way 30
+        //    ends at a blocked normally_open switch (node 999): must NOT bridge.
+        // 4) Circuit 9504 spans 50 Hz way 40 and 60 Hz way 41: frequency conflict
+        //    must still block bridging.
+        let mut wecc_stub = make_line(
+            11,
+            Some(115_000),
+            LineFreq::Hz60,
+            47.70,
+            -122.16,
+            &[110, 111],
+        );
+        wecc_stub.length_km = 2.5;
+        let mut eastern_stub = make_line(
+            21,
+            Some(138_000),
+            LineFreq::Hz60,
+            40.10,
+            -82.80,
+            &[210, 211],
+        );
+        eastern_stub.length_km = 2.0;
+
+        let lines = vec![
+            make_line(
+                10,
+                Some(115_000),
+                LineFreq::Hz60,
+                35.95,
+                -114.95,
+                &[100, 101],
+            ),
+            wecc_stub,
+            make_line(
+                20,
+                Some(138_000),
+                LineFreq::Hz60,
+                39.95,
+                -82.99,
+                &[200, 201],
+            ),
+            eastern_stub,
+            make_line(
+                30,
+                Some(138_000),
+                LineFreq::Hz60,
+                30.65,
+                -97.70,
+                &[300, 999],
+            ),
+            make_line(
+                31,
+                Some(138_000),
+                LineFreq::Hz60,
+                39.96,
+                -82.98,
+                &[201, 310],
+            ),
+            make_line(
+                40,
+                Some(275_000),
+                LineFreq::Hz50,
+                35.68,
+                139.76,
+                &[400, 401],
+            ),
+            make_line(
+                41,
+                Some(275_000),
+                LineFreq::Hz60,
+                34.69,
+                135.50,
+                &[410, 411],
+            ),
+        ];
+        let subs = vec![SubstationBridge {
+            osm_type: 'W',
+            osm_id: 5001,
+            bridge_lines: true,
+            way_ends: vec![(11, Some(false))],
+        }];
+        let circuits = vec![
+            make_circuit(
+                9501,
+                CircuitKind::Circuit,
+                false,
+                Some(115_000),
+                LineFreq::Hz60,
+                &[10, 11],
+            ),
+            make_circuit(
+                9502,
+                CircuitKind::Route,
+                false,
+                Some(138_000),
+                LineFreq::Hz60,
+                &[20, 21],
+            ),
+            make_circuit(
+                9503,
+                CircuitKind::Circuit,
+                false,
+                Some(138_000),
+                LineFreq::Hz60,
+                &[30, 31],
+            ),
+            make_circuit(
+                9504,
+                CircuitKind::Circuit,
+                false,
+                Some(275_000),
+                LineFreq::Unknown,
+                &[40, 41],
+            ),
+        ];
+        let blocked = HashSet::from([999]);
+
+        let out = solve_grids(
+            &lines,
+            &blocked,
+            &HashSet::new(),
+            &subs,
+            &circuits,
+            GRID_SEEDS,
+        );
+        assert_eq!(out.seed_collisions, 0);
+
+        let by_key: HashMap<(char, i64), &str> = out
+            .memberships
+            .iter()
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
+            .collect();
+        assert_eq!(by_key.get(&('W', 10)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 11)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 5001)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 20)), Some(&"Eastern"));
+        assert_eq!(by_key.get(&('W', 21)), Some(&"Eastern"));
+        assert_eq!(by_key.get(&('W', 30)), Some(&"ERCOT"));
+        assert_eq!(by_key.get(&('W', 31)), Some(&"Eastern"));
+        assert_eq!(by_key.get(&('W', 40)), Some(&"Japan-50Hz"));
+        assert_eq!(by_key.get(&('W', 41)), Some(&"Japan-60Hz"));
     }
 
     fn make_circuit(
