@@ -124,6 +124,10 @@ pub enum CutElement {
         osm_id: i64,
         incident_ways: Vec<i64>,
     },
+    Circuit {
+        osm_id: i64,
+        incident_ways: Vec<i64>,
+    },
 }
 
 /// A single bottleneck corridor in the minimum cut, ordered from the S-side
@@ -185,6 +189,7 @@ enum SplitKind {
     Way(usize),
     Node(i64, Vec<i64>),
     Substation(char, i64, Vec<i64>),
+    Circuit(i64, Vec<i64>),
 }
 
 impl SplitKind {
@@ -205,6 +210,10 @@ impl SplitKind {
             },
             SplitKind::Substation(osm_type, osm_id, incident_ways) => CutElement::Substation {
                 osm_type: *osm_type,
+                osm_id: *osm_id,
+                incident_ways: incident_ways.clone(),
+            },
+            SplitKind::Circuit(osm_id, incident_ways) => CutElement::Circuit {
                 osm_id: *osm_id,
                 incident_ways: incident_ways.clone(),
             },
@@ -308,6 +317,24 @@ pub(crate) fn find_min_cut_seams(
             way_ids.sort_unstable();
             way_ids.dedup();
             active_hubs.push((SplitKind::Substation(*stype, *sid, way_ids), local_inc));
+        }
+    }
+    for (cid, incident) in &topo.circuit_bridges {
+        if incident.len() < 2 || topo.dsu.find(incident[0]) != root {
+            continue;
+        }
+        let local_inc: Vec<usize> = incident
+            .iter()
+            .filter_map(|g| global_to_local.get(g).copied())
+            .collect();
+        if local_inc.len() >= 2 {
+            let mut way_ids: Vec<i64> = local_inc
+                .iter()
+                .map(|&l| lines[topo.seg_to_line[comp_ways[l]]].osm_id)
+                .collect();
+            way_ids.sort_unstable();
+            way_ids.dedup();
+            active_hubs.push((SplitKind::Circuit(*cid, way_ids), local_inc));
         }
     }
 
@@ -713,7 +740,8 @@ pub async fn trace_grid_seams(
                         CutElement::Way { osm_id, .. } => {
                             way_ids_needed.insert(*osm_id);
                         }
-                        CutElement::Node { incident_ways, .. } => {
+                        CutElement::Node { incident_ways, .. }
+                        | CutElement::Circuit { incident_ways, .. } => {
                             for &w in incident_ways {
                                 way_ids_needed.insert(w);
                             }
@@ -814,7 +842,9 @@ pub async fn trace_grid_seams(
         }
     }
 
-    sqlx::raw_sql("DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs;")
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes, tmp_conv_polys, tmp_dc_subs, tmp_circuit_voltage;",
+    )
         .execute(&mut *conn)
         .await
         .ok();
@@ -869,9 +899,11 @@ fn element_coords(
                 .unwrap_or(f64::from(*lon_e4) / 10_000.0);
             Some((lat, lon))
         }
-        CutElement::Node { incident_ways, .. } => incident_ways
-            .iter()
-            .find_map(|w| way_meta.get(w).and_then(|m| Some((m.lat?, m.lon?)))),
+        CutElement::Node { incident_ways, .. } | CutElement::Circuit { incident_ways, .. } => {
+            incident_ways
+                .iter()
+                .find_map(|w| way_meta.get(w).and_then(|m| Some((m.lat?, m.lon?))))
+        }
         CutElement::Substation {
             osm_type, osm_id, ..
         } => sub_meta
@@ -898,7 +930,7 @@ fn element_operator<'a>(
             .and_then(|m| m.operator.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty()),
-        CutElement::Node { .. } => None,
+        CutElement::Node { .. } | CutElement::Circuit { .. } => None,
     }
 }
 
@@ -982,6 +1014,21 @@ fn format_cut_element(
                 "SUB  {osm_type}{osm_id}  {coords}  sub={sub_kind}  name={name:?}  op={op:?}  ways={incident_ways:?}  https://www.openstreetmap.org/{path}/{osm_id}"
             )
         }
+        CutElement::Circuit {
+            osm_id,
+            incident_ways,
+        } => {
+            let coords = element_coords(elem, way_meta, sub_meta)
+                .map(|(la, lo)| format!("~({la:.4},{lo:.4})"))
+                .unwrap_or_else(|| "(?)".to_owned());
+            let ops: Vec<&str> = incident_ways
+                .iter()
+                .filter_map(|w| way_meta.get(w)?.operator.as_deref())
+                .collect();
+            format!(
+                "CIRCUIT relation/{osm_id}  {coords}  ways={incident_ways:?}  ops={ops:?}  https://www.openstreetmap.org/relation/{osm_id}"
+            )
+        }
     }
 }
 
@@ -1016,7 +1063,8 @@ fn print_corridor(
     let mut op_change_tag: Vec<Option<String>> = vec![None; hops.len()];
     let mut last_op: Option<&str> = None;
     for (idx, elem) in hops.iter().enumerate() {
-        if let CutElement::Node { incident_ways, .. } = elem
+        if let CutElement::Node { incident_ways, .. } | CutElement::Circuit { incident_ways, .. } =
+            elem
             && node_has_mixed_operators(incident_ways, way_meta)
         {
             op_change_tag[idx] = Some("[OP BOUNDARY]".to_owned());
@@ -1414,5 +1462,55 @@ mod tests {
         let r_e2 = match_anchor_root(&lines, &mut topo_with_circuits, &eastern).unwrap();
         let r_w2 = match_anchor_root(&lines, &mut topo_with_circuits, &wecc).unwrap();
         assert_ne!(r_e2, r_w2);
+    }
+
+    #[test]
+    fn circuit_gap_bridge_surfaces_in_min_cut_seams() {
+        use super::super::grids::{CircuitKind, CircuitRelation};
+
+        // Disconnected Eastern way 101 and WECC way 201 linked only by an active
+        // circuit relation 7009 should surface as a single Circuit cut element.
+        let lines = vec![
+            make_line(101, 39.95, -82.99, &[100, 101]),
+            make_line(201, 35.95, -114.95, &[200, 201]),
+        ];
+        let circuits = vec![CircuitRelation {
+            osm_id: 7009,
+            kind: CircuitKind::Circuit,
+            normally_open: false,
+            max_voltage: Some(230_000),
+            freq: LineFreq::Hz60,
+            way_ids: vec![101, 201],
+        }];
+        let eastern =
+            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
+        let wecc = SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "WECC").unwrap());
+
+        let mut topo = build_topology(
+            &lines,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+            &circuits,
+            GRID_SEEDS,
+        );
+        let r_e = match_anchor_root(&lines, &mut topo, &eastern).unwrap();
+        let r_w = match_anchor_root(&lines, &mut topo, &wecc).unwrap();
+        assert_eq!(r_e, r_w);
+
+        let cut = find_min_cut_seams(&lines, &mut topo, r_e, &eastern, &wecc, 10);
+        match cut {
+            SeamCut::MinCut(corridors) => {
+                assert_eq!(corridors.len(), 1);
+                assert_eq!(
+                    corridors[0].hops,
+                    vec![CutElement::Circuit {
+                        osm_id: 7009,
+                        incident_ways: vec![101, 201],
+                    }]
+                );
+            }
+            other => panic!("expected MinCut with Circuit hub, got {other:?}"),
+        }
     }
 }
