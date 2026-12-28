@@ -455,12 +455,26 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "z11 power-point should emit is_hvdc=true (and preserve is_dc=false) for mixed-frequency HVDC converter substation"
     );
     assert!(
+        pts_z11.iter().any(|f| {
+            matches!(f.get("name"), Some(Value::String(s)) if s == "Test Semicolon Converter Station")
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
+        }),
+        "z11 power-point should emit is_hvdc=true for semicolon-tagged substation=transmission;converter"
+    );
+    assert!(
         polys_z11.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test HVDC Converter Station")
                 && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
                 && matches!(f.get("is_dc"), Some(Value::Bool(false)))
         }),
         "z11 power-polygon should emit is_hvdc=true (and preserve is_dc=false) for mixed-frequency HVDC converter substation"
+    );
+    assert!(
+        polys_z11.iter().any(|f| {
+            matches!(f.get("name"), Some(Value::String(s)) if s == "Test Semicolon Converter Station")
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
+        }),
+        "z11 power-polygon should emit is_hvdc=true for semicolon-tagged substation=transmission;converter"
     );
     assert!(
         outlines_z11.iter().any(|f| {
@@ -1045,6 +1059,32 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         grid_2082.as_deref(),
         Some(grid_115.as_str()),
         "exterior disconnected line 2082 must stay on grid_115"
+    );
+
+    // Semicolon-tagged converter substation 2095 (`substation=transmission;converter`,
+    // modeling Poste de l'Outaouais) must act as an opaque converter barrier and keep
+    // AC feeds 2096 (grid_400) and 2097 (grid_115) isolated without merging grids.
+    let grid_2096: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2096",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    let grid_2097: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2097",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        grid_2096.as_deref(),
+        Some(grid_400.as_str()),
+        "315 kV feed 2096 into transmission;converter substation 2095 must stay on grid_400"
+    );
+    assert_eq!(
+        grid_2097.as_deref(),
+        Some(grid_115.as_str()),
+        "230 kV feed 2097 into transmission;converter substation 2095 must stay on grid_115"
     );
 
     let grid_dc: Option<String> = sqlx::query_scalar(
