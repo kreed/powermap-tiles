@@ -289,6 +289,13 @@
   <node id="1115" version="1" lat="49.620" lon="6.100"/>
   <node id="1116" version="1" lat="49.575" lon="6.065"/>
   <node id="1117" version="1" lat="49.615" lon="6.105"/>
+  <!-- Semicolon-tagged converter substation (substation=transmission;converter, models Poste de l'Outaouais) -->
+  <node id="1118" version="1" lat="49.6180" lon="6.1380"/>
+  <node id="1119" version="1" lat="49.6180" lon="6.1390"/>
+  <node id="1120" version="1" lat="49.6190" lon="6.1390"/>
+  <node id="1121" version="1" lat="49.6190" lon="6.1380"/>
+  <node id="1122" version="1" lat="49.6185" lon="6.1382"/>
+  <node id="1123" version="1" lat="49.6185" lon="6.1388"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -851,6 +858,24 @@
     <tag k="power" v="minor_cable"/>
     <tag k="voltage" v="66000"/>
     <tag k="name" v="Test 66kV Promoted Minor Cable"/>
+  </way>
+  <!-- Semicolon-tagged HVDC converter station without internal power=converter buildings (models Poste de l'Outaouais) -->
+  <way id="2095" version="1">
+    <nd ref="1118"/><nd ref="1119"/><nd ref="1120"/><nd ref="1121"/><nd ref="1118"/>
+    <tag k="power" v="substation"/>
+    <tag k="substation" v="transmission;converter"/>
+    <tag k="voltage" v="315000;230000"/>
+    <tag k="name" v="Test Semicolon Converter Station"/>
+  </way>
+  <way id="2096" version="1">
+    <nd ref="103"/><nd ref="1122"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="315000"/>
+  </way>
+  <way id="2097" version="1">
+    <nd ref="113"/><nd ref="1123"/>
+    <tag k="power" v="line"/>
+    <tag k="voltage" v="230000"/>
   </way>
 
   <!-- Relations -->

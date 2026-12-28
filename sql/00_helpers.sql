@@ -73,6 +73,21 @@ AS $$
     END;
 $$;
 
+-- True when a substation=* tag (possibly semicolon-delimited, e.g.
+-- `transmission;converter` or `traction;converter`) contains any of `kinds`.
+CREATE OR REPLACE FUNCTION power_substation_has_any(
+    substation text,
+    kinds text[]
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT substation IS NOT NULL
+        AND string_to_array(lower(replace(substation, ' ', '')), ';') && kinds;
+$$;
+
 -- True when a substation should be deferred to z12+ (minor_distribution, traction,
 -- transition, or tagged voltage < 40 kV). Unknown-voltage substations stay visible at z10-z11.
 CREATE OR REPLACE FUNCTION power_substation_is_minor(
@@ -90,8 +105,9 @@ $$;
 
 -- True when a substation represents an HVDC facility for tile coloring.
 -- Matches explicit DC frequency (`0` or semicolon-delimited `0;50`/`60;0`) and HVDC converter
--- substations (`substation=converter`), while excluding railway traction substations and
--- AC-to-AC railway frequency converters (`16.7`/`25` Hz).
+-- substations (`substation=converter` or semicolon-delimited `transmission;converter`), while
+-- excluding railway traction substations (including `traction;converter`) and AC-to-AC railway
+-- frequency converters (`16.7`/`25` Hz).
 CREATE OR REPLACE FUNCTION power_substation_is_hvdc(
     substation text,
     frequency text,
@@ -102,7 +118,7 @@ LANGUAGE sql
 IMMUTABLE
 PARALLEL SAFE
 AS $$
-    SELECT COALESCE(substation, '') <> 'traction'
+    SELECT NOT power_substation_has_any(substation, ARRAY['traction'])
         AND (
             COALESCE(is_dc, false)
             OR (
@@ -110,7 +126,7 @@ AS $$
                 AND '0' = ANY(string_to_array(replace(frequency, ' ', ''), ';'))
             )
             OR (
-                substation = 'converter'
+                power_substation_has_any(substation, ARRAY['converter'])
                 AND NOT (
                     frequency IS NOT NULL
                     AND string_to_array(replace(frequency, ' ', ''), ';') && ARRAY['16.7', '25']

@@ -246,8 +246,8 @@ BEGIN
         'G',
         r.osm_type,
         r.osm_id,
-        bool_or(COALESCE(r.substation, '') = 'converter'),
-        bool_or(COALESCE(r.substation, '') = 'converter'),
+        bool_or(power_substation_has_any(r.substation, ARRAY['converter'])),
+        bool_or(power_substation_has_any(r.substation, ARRAY['converter'])),
         ST_Collect(r.geom),
         now()
     FROM changed_rows r
@@ -281,12 +281,12 @@ BEGIN
         n.osm_type,
         n.osm_id,
         bool_or(
-            (n.kind = 'substation' AND COALESCE(n.substation, '') = 'converter')
-            OR (o.kind = 'substation' AND COALESCE(o.substation, '') = 'converter')
+            (n.kind = 'substation' AND power_substation_has_any(n.substation, ARRAY['converter']))
+            OR (o.kind = 'substation' AND power_substation_has_any(o.substation, ARRAY['converter']))
         ),
         bool_or(
-            (n.kind = 'substation' AND COALESCE(n.substation, '') = 'converter')
-            OR (o.kind = 'substation' AND COALESCE(o.substation, '') = 'converter')
+            (n.kind = 'substation' AND power_substation_has_any(n.substation, ARRAY['converter']))
+            OR (o.kind = 'substation' AND power_substation_has_any(o.substation, ARRAY['converter']))
         ),
         ST_Collect(
             CASE

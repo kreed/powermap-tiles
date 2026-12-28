@@ -1673,7 +1673,7 @@ pub(crate) async fn fetch_grid_graph(
                  SELECT poly.osm_type, poly.osm_id, poly.geom
                  FROM power_polygon poly
                  WHERE poly.kind = 'substation'
-                   AND COALESCE(poly.substation, '') = 'converter'
+                   AND power_substation_has_any(poly.substation, ARRAY['converter'])
                  UNION
                  SELECT poly.osm_type, poly.osm_id, poly.geom
                  FROM tmp_barrier_pts c
@@ -1708,7 +1708,7 @@ pub(crate) async fn fetch_grid_graph(
              SELECT poly.osm_type, poly.osm_id, poly.geom
              FROM power_polygon poly
              WHERE poly.kind = 'substation'
-               AND COALESCE(poly.substation, '') = 'converter'
+               AND power_substation_has_any(poly.substation, ARRAY['converter'])
              UNION
              SELECT poly.osm_type, poly.osm_id, poly.geom
              FROM tmp_barrier_pts c
@@ -1964,7 +1964,7 @@ pub(crate) async fn fetch_grid_graph(
                ON poly.kind = 'substation'
               AND NOT poly.disused
               AND NOT poly.construction
-              AND COALESCE(poly.substation, '') NOT IN ('converter', 'traction', 'transition')
+              AND NOT power_substation_has_any(poly.substation, ARRAY['converter', 'traction', 'transition'])
               AND ST_DWithin(poly.geom, e.pt, 15)
              WHERE NOT EXISTS (
                  SELECT 1 FROM tmp_conv_polys cp
@@ -2503,7 +2503,7 @@ async fn compute_and_store_grids_locked(
              FROM tmp_labeled_line_endpoints e
              JOIN power_polygon p
                ON p.kind = 'substation'
-              AND COALESCE(p.substation, '') = 'transition'
+              AND power_substation_has_any(p.substation, ARRAY['transition'])
               AND NOT p.disused
               AND NOT p.construction
               AND ST_DWithin(p.geom, e.pt, 15)
@@ -2532,7 +2532,7 @@ async fn compute_and_store_grids_locked(
                ON pt.kind IN ('substation', 'plant', 'generator')
               AND NOT pt.disused
               AND NOT pt.construction
-              AND COALESCE(pt.substation, '') NOT IN ('converter', 'traction')
+              AND NOT power_substation_has_any(pt.substation, ARRAY['converter', 'traction'])
               AND ST_DWithin(pt.geom, e.pt, 30)
              WHERE NOT EXISTS (
                  SELECT 1 FROM power_grid_membership_stage ex
@@ -2571,7 +2571,7 @@ async fn compute_and_store_grids_locked(
                        ON poly.kind = 'substation'
                       AND NOT poly.disused
                       AND NOT poly.construction
-                      AND COALESCE(poly.substation, '') NOT IN ('traction', 'transition')
+                      AND NOT power_substation_has_any(poly.substation, ARRAY['traction', 'transition'])
                       AND ST_DWithin(poly.geom, d.pt, 30)
                  ),
                  sub_grids AS MATERIALIZED (
@@ -2625,7 +2625,7 @@ async fn compute_and_store_grids_locked(
                        ON poly.kind = 'substation'
                       AND NOT poly.disused
                       AND NOT poly.construction
-                      AND COALESCE(poly.substation, '') = 'transition'
+                      AND power_substation_has_any(poly.substation, ARRAY['transition'])
                       AND ST_DWithin(poly.geom, d.pt, 30)
                      ORDER BY d.osm_id, d.is_start, ST_Distance(poly.geom, d.pt)
                  )
