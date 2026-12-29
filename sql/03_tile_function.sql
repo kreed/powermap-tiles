@@ -448,6 +448,114 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Layer 5: power-junction (z14 electrical connection dots inside substations)
+-- Emits deg >= 3 shared vertices involving busbars/bays or inside substation
+-- polygons, excluding equipment/support/crossing nodes.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION power_tile_junctions(
+    z integer,
+    bounds geometry
+)
+RETURNS bytea
+LANGUAGE plpgsql
+STABLE
+PARALLEL SAFE
+AS $$
+DECLARE
+    mvt      bytea;
+    expanded geometry;
+BEGIN
+    IF z < 14 THEN
+        RETURN NULL;
+    END IF;
+
+    expanded := ST_Expand(bounds, 80);
+
+    WITH raw_junctions AS (
+        SELECT
+            ST_SnapToGrid((dp).geom, 0.01) AS gpt,
+            array_agg(DISTINCT l.osm_id) AS way_ids,
+            bool_or(l.line_subtype = 'busbar') AS on_busbar,
+            bool_or(l.line_subtype IN ('busbar', 'bay')) AS has_sub_line,
+            MAX(l.max_voltage) AS max_voltage,
+            bool_or(l.is_dc) AS is_dc,
+            bool_and(l.disused) AS disused,
+            bool_and(l.construction) AS construction
+        FROM power_line l
+        CROSS JOIN LATERAL ST_DumpPoints(l.geom) AS dp
+        WHERE l.geom && expanded
+          AND l.kind IN ('line', 'minor_line')
+          AND COALESCE(l.location, '') <> 'underground'
+          AND (dp).geom && expanded
+        GROUP BY 1
+        HAVING SUM(CASE WHEN (dp).path[1] IN (1, ST_NPoints(l.geom)) THEN 1 ELSE 2 END) >= 3
+           AND COUNT(DISTINCT l.osm_id) >= 2
+    ),
+    junctions AS (
+        SELECT j.*
+        FROM raw_junctions j
+        WHERE (
+            j.has_sub_line
+            OR EXISTS (
+                SELECT 1
+                FROM power_polygon s
+                WHERE s.kind IN ('substation', 'switchgear')
+                  AND s.geom && j.gpt
+                  AND ST_Intersects(s.geom, j.gpt)
+            )
+        )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM power_point p
+              WHERE p.geom && ST_Expand(j.gpt, 0.6)
+                AND ST_DWithin(p.geom, j.gpt, 0.6)
+                AND (
+                    p.kind IN ('tower', 'pole', 'switch', 'transformer', 'compensator', 'converter')
+                    OR p.line_management = 'cross'
+                )
+          )
+    ),
+    way_meta AS MATERIALIZED (
+        SELECT
+            w.osm_id,
+            COALESCE(sp.grid_id, g.grid_id) AS grid_id,
+            cs.circuit_ids
+        FROM (SELECT DISTINCT unnest(way_ids) AS osm_id FROM junctions) w
+        LEFT JOIN power_grid_line_split sp
+            ON sp.osm_id = w.osm_id
+        LEFT JOIN power_grid_membership g
+            ON g.osm_type = 'W' AND g.osm_id = w.osm_id AND sp.osm_id IS NULL
+        LEFT JOIN power_circuit_summary cs
+            ON cs.member_kind = 'L' AND cs.osm_type = 'W' AND cs.osm_id = w.osm_id
+    )
+    SELECT ST_AsMVT(q, 'power-junction', 8192, 'geom') INTO mvt
+    FROM (
+        SELECT
+            j.on_busbar,
+            j.construction,
+            j.disused,
+            j.max_voltage,
+            j.is_dc,
+            MIN(wm.grid_id) AS grid_id,
+            CASE
+                WHEN COUNT(DISTINCT wm.grid_id) > 1
+                THEN ';' || string_agg(DISTINCT wm.grid_id, ';' ORDER BY wm.grid_id) || ';'
+            END AS grid_ids,
+            string_agg(DISTINCT wm.circuit_ids, '') AS circuit_ids,
+            ST_AsMVTGeom(j.gpt, bounds, 8192, 256, true) AS geom
+        FROM junctions j
+        CROSS JOIN LATERAL unnest(j.way_ids) AS wid
+        LEFT JOIN way_meta wm
+            ON wm.osm_id = wid
+        GROUP BY j.gpt, j.on_busbar, j.construction, j.disused, j.max_voltage, j.is_dc
+    ) q
+    WHERE q.geom IS NOT NULL;
+
+    RETURN mvt;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Entry point published by Martin at /power/{z}/{x}/{y}
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION power_tile(z integer, x integer, y integer)
@@ -469,7 +577,8 @@ BEGIN
 
     RETURN COALESCE(power_tile_lines(z, bounds, mvt_unit), ''::bytea)
         || COALESCE(power_tile_points(z, bounds), ''::bytea)
-        || COALESCE(power_tile_polygons(z, bounds), ''::bytea);
+        || COALESCE(power_tile_polygons(z, bounds), ''::bytea)
+        || COALESCE(power_tile_junctions(z, bounds), ''::bytea);
 END;
 $$;
 
@@ -482,6 +591,7 @@ COMMENT ON FUNCTION power_tile(integer, integer, integer) IS $tj${
     {"id": "power-line", "minzoom": 0, "maxzoom": 14, "fields": {}},
     {"id": "power-point", "minzoom": 5, "maxzoom": 14, "fields": {}},
     {"id": "power-polygon", "minzoom": 11, "maxzoom": 14, "fields": {}},
-    {"id": "power-polygon-outline", "minzoom": 11, "maxzoom": 14, "fields": {}}
+    {"id": "power-polygon-outline", "minzoom": 11, "maxzoom": 14, "fields": {}},
+    {"id": "power-junction", "minzoom": 14, "maxzoom": 14, "fields": {}}
   ]
 }$tj$;

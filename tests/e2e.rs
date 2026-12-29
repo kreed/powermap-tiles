@@ -565,6 +565,7 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(!has_str(&pts_z13, "kind", "pole"));
     assert!(!has_str(&pts_z13, "kind", "portal_post"));
     assert!(!has_str(&pts_z13, "kind", "switchgear"));
+    assert!(layer_features(&mvt_z13, "power-junction").is_empty());
     let polys_z13 = layer_features(&mvt_z13, "power-polygon");
     assert!(has_str(&polys_z13, "kind", "switchgear"));
     assert!(has_str(&polys_z13, "name", "Test GIS Hall"));
@@ -580,6 +581,29 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let pts_z14 = layer_features(&mvt_z14, "power-point");
     assert!(has_str(&pts_z14, "kind", "pole"));
     assert!(has_str(&pts_z14, "kind", "portal_post"));
+    let junction_pts = layer_features(&mvt_z14, "power-junction");
+    assert!(
+        junction_pts.iter().any(|f| {
+            matches!(f.get("on_busbar"), Some(Value::Bool(true)))
+                && as_int(f.get("max_voltage")) == Some(20_000)
+        }),
+        "z14 power-junction should emit a busbar junction dot (on_busbar=true) for T-junction node 1125"
+    );
+    assert!(
+        junction_pts.iter().any(|f| {
+            !matches!(f.get("on_busbar"), Some(Value::Bool(true)))
+                && as_int(f.get("max_voltage")) == Some(20_000)
+        }),
+        "z14 power-junction should emit a non-busbar junction dot for bay T-junction node 1130"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| as_int(f.get("max_voltage")) == Some(20_000))
+            .count(),
+        2,
+        "only connected junctions 1125 and 1130 should emit 20 kV dots (non-connecting crossing 2100 must not)"
+    );
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
     assert!(has_str(&pts_z14, "switch", "circuit_breaker"));
