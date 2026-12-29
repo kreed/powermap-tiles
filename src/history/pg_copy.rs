@@ -345,7 +345,7 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         match &iv.feature.geom {
             Geom::LineString(pts) => {
                 let refs_json = format_refs_json(&p.refs);
-                // Columns: osm_id, kind, line_subtype, location, construction, disused,
+                // Columns: osm_id, kind, line_subtype, location, layer, construction, disused,
                 //          voltages, max_voltage, voltage_pretty, frequency, is_dc,
                 //          cables, circuits, name, ref, refs,
                 //          operator, operator_wikidata, start_date, wikidata, wikipedia, website,
@@ -354,6 +354,8 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
                 write_pg_opt_text(&mut self.lines, p.line_subtype.as_deref())?;
                 self.lines.write_all(b"\t")?;
                 write_pg_opt_text(&mut self.lines, p.location.as_deref())?;
+                self.lines.write_all(b"\t")?;
+                write_pg_opt_i32(&mut self.lines, p.layer)?;
                 self.lines.write_all(b"\t")?;
                 write_pg_bool(&mut self.lines, p.construction)?;
                 self.lines.write_all(b"\t")?;
@@ -477,6 +479,7 @@ mod tests {
             feature: VisualFeature {
                 power: parse_power_tags([
                     ("power", "line"),
+                    ("layer", "1"),
                     ("voltage", "345000;138000"),
                     ("circuits", "2"),
                     ("cables", "6"),
@@ -524,18 +527,19 @@ mod tests {
 
         let line_row = String::from_utf8(writers.lines).unwrap();
         let lcols: Vec<&str> = line_row.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(lcols.len(), 25);
+        assert_eq!(lcols.len(), 26);
         assert_eq!(lcols[0], "42");
         assert_eq!(lcols[1], "line");
-        assert_eq!(lcols[6], "{345000,138000}");
-        assert_eq!(lcols[7], "345000");
-        assert_eq!(lcols[8], "345 kV; 138 kV");
-        assert_eq!(lcols[11], "6");
-        assert_eq!(lcols[12], "2");
-        assert_eq!(lcols[15], "{\"US:EIA\":\"123\"}");
-        assert_eq!(lcols[16], "Oncor");
-        assert_eq!(lcols[18], "1985");
-        assert!(lcols[24].starts_with("0102000020110F000002000000"));
+        assert_eq!(lcols[4], "1");
+        assert_eq!(lcols[7], "{345000,138000}");
+        assert_eq!(lcols[8], "345000");
+        assert_eq!(lcols[9], "345 kV; 138 kV");
+        assert_eq!(lcols[12], "6");
+        assert_eq!(lcols[13], "2");
+        assert_eq!(lcols[16], "{\"US:EIA\":\"123\"}");
+        assert_eq!(lcols[17], "Oncor");
+        assert_eq!(lcols[19], "1985");
+        assert!(lcols[25].starts_with("0102000020110F000002000000"));
 
         let point_row = String::from_utf8(writers.points).unwrap();
         let pcols: Vec<&str> = point_row.trim_end_matches('\n').split('\t').collect();

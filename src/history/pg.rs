@@ -102,7 +102,7 @@ pub async fn load_into_postgis(
 
     let lines_loaded = copy_tsv(
         &pool,
-        "COPY power_line_history_next (osm_id, kind, line_subtype, location, construction, disused, voltages, max_voltage, voltage_pretty, frequency, is_dc, cables, circuits, name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, vf, vt, geom) FROM STDIN",
+        "COPY power_line_history_next (osm_id, kind, line_subtype, location, layer, construction, disused, voltages, max_voltage, voltage_pretty, frequency, is_dc, cables, circuits, name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, vf, vt, geom) FROM STDIN",
         &tsv_dir.join(LINES_TSV_NAME),
     )
     .await?;

@@ -18,6 +18,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS power_line_history_next (
     kind              text NOT NULL,
     line_subtype      text,
     location          text,
+    layer             integer,
     construction      boolean NOT NULL,
     disused           boolean NOT NULL,
     voltages          integer[] NOT NULL,

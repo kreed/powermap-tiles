@@ -305,6 +305,21 @@
   <node id="1129" version="1" lat="49.6114" lon="6.1321"/>
   <node id="1130" version="1" lat="49.6114" lon="6.1320"/>
   <node id="1131" version="1" lat="49.6114" lon="6.1318"/>
+  <!-- Z-tier fixtures (<40 kV): non-connecting flyover over breaker 1106, line-mounted switch, mixed & overhead-only junctions inside substation 2087 -->
+  <node id="1132" version="1" lat="49.6121" lon="6.1318"/>
+  <node id="1133" version="1" lat="49.6123" lon="6.1318"/>
+  <node id="1134" version="1" lat="49.6132" lon="6.1333"/>
+  <node id="1135" version="1" lat="49.6132" lon="6.1335"/>
+  <node id="1136" version="1" lat="49.6132" lon="6.1337"/>
+  <node id="1137" version="1" lat="49.6134" lon="6.1335"/>
+  <node id="1138" version="1" lat="49.6134" lon="6.1333"/>
+  <node id="1139" version="1" lat="49.6134" lon="6.1337"/>
+  <node id="1140" version="1" lat="49.6135" lon="6.1335">
+    <tag k="power" v="switch"/>
+    <tag k="switch" v="disconnector"/>
+    <tag k="name" v="Test Overhead Switch"/>
+  </node>
+  <node id="1141" version="1" lat="49.61355" lon="6.1335"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -910,6 +925,31 @@
     <tag k="power" v="line"/>
     <tag k="line" v="bay"/>
     <tag k="voltage" v="20000"/>
+  </way>
+  <!-- Non-connecting layer=2 overhead flyover passing directly above breaker 1106 (must not raise 1106's tier) -->
+  <way id="2102" version="1">
+    <nd ref="1132"/><nd ref="1133"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="25000"/>
+    <tag k="layer" v="2"/>
+  </way>
+  <!-- Mixed-tier junction at 1135 (busbar 2103 tier 0 + overhead tap 2104 tier 1) & overhead-only junction at 1137 (2104 + 2105) inside substation 2087 -->
+  <way id="2103" version="1">
+    <nd ref="1134"/><nd ref="1135"/><nd ref="1136"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="25000"/>
+  </way>
+  <way id="2104" version="1">
+    <nd ref="1135"/><nd ref="1137"/><nd ref="1140"/><nd ref="1141"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="25000"/>
+    <tag k="layer" v="1"/>
+  </way>
+  <way id="2105" version="1">
+    <nd ref="1138"/><nd ref="1137"/><nd ref="1139"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="25000"/>
   </way>
 
   <!-- Relations -->

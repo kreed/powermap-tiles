@@ -195,6 +195,7 @@ const LINE_ANY_COL_CHANGED_EXPR: &str = "(
     h.kind IS DISTINCT FROM l.kind
     OR h.line_subtype IS DISTINCT FROM l.line_subtype
     OR h.location IS DISTINCT FROM l.location
+    OR h.layer IS DISTINCT FROM l.layer
     OR h.construction IS DISTINCT FROM l.construction
     OR h.disused IS DISTINCT FROM l.disused
     OR h.voltages IS DISTINCT FROM l.voltages
@@ -326,6 +327,7 @@ async fn sync_lines_batch(tx: &mut Transaction<'_, Postgres>) -> Result<(u64, bo
          SET kind = l.kind,
              line_subtype = l.line_subtype,
              location = l.location,
+             layer = l.layer,
              construction = l.construction,
              disused = l.disused,
              voltages = l.voltages,
@@ -399,13 +401,13 @@ async fn sync_lines_batch(tx: &mut Transaction<'_, Postgres>) -> Result<(u64, bo
     // 3. New live lines (or just-split lines from 2b) with no open row -> insert open interval.
     let insert_sql = format!(
         "INSERT INTO power_line_history (
-             osm_id, kind, line_subtype, location, construction, disused,
+             osm_id, kind, line_subtype, location, layer, construction, disused,
              voltages, max_voltage, voltage_pretty, frequency, is_dc,
              cables, circuits, name, ref, refs, operator, operator_wikidata,
              start_date, wikidata, wikipedia, website, vf, vt, geom
          )
          SELECT
-             l.osm_id, l.kind, l.line_subtype, l.location, l.construction, l.disused,
+             l.osm_id, l.kind, l.line_subtype, l.location, l.layer, l.construction, l.disused,
              l.voltages, l.max_voltage, l.voltage_pretty, l.frequency, l.is_dc,
              l.cables, l.circuits, l.name, l.ref, l.refs, l.operator, l.operator_wikidata,
              l.start_date, l.wikidata, l.wikipedia, l.website, d.day_ts, $1, l.geom
@@ -1007,6 +1009,7 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
             OR h.osm_id IS NULL
             OR l.line_subtype IS DISTINCT FROM h.line_subtype
             OR l.location IS DISTINCT FROM h.location
+            OR l.layer IS DISTINCT FROM h.layer
             OR l.max_voltage IS DISTINCT FROM h.max_voltage
             OR l.name IS DISTINCT FROM h.name
             OR l.ref IS DISTINCT FROM h.ref
