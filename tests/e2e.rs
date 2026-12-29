@@ -1803,16 +1803,24 @@ async fn circuit_views_and_tiles_work_end_to_end() {
     .fetch_one(&pool)
     .await
     .expect("count power_solved_circuit kinds");
-    assert!(solved_counts.0 >= 2, "expected mapped circuits: {solved_counts:?}");
-    assert!(solved_counts.1 >= 1, "expected synthetic circuits: {solved_counts:?}");
-    assert!(solved_counts.2 >= 1, "expected synthetic substation buses: {solved_counts:?}");
+    assert!(
+        solved_counts.0 >= 2,
+        "expected mapped circuits: {solved_counts:?}"
+    );
+    assert!(
+        solved_counts.1 >= 1,
+        "expected synthetic circuits: {solved_counts:?}"
+    );
+    assert!(
+        solved_counts.2 >= 1,
+        "expected synthetic substation buses: {solved_counts:?}"
+    );
 
-    let rel1003_grid: Option<String> = sqlx::query_scalar(
-        "SELECT grid_id FROM power_solved_circuit WHERE circuit_id = 1003",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("query grid_id for mapped circuit 1003");
+    let rel1003_grid: Option<String> =
+        sqlx::query_scalar("SELECT grid_id FROM power_solved_circuit WHERE circuit_id = 1003")
+            .fetch_one(&pool)
+            .await
+            .expect("query grid_id for mapped circuit 1003");
     assert!(
         rel1003_grid.is_some(),
         "active mapped circuit 1003 must carry a solved grid_id"

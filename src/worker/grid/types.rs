@@ -272,7 +272,10 @@ impl SolvedCircuit {
         if self.normally_open || self.is_dc {
             return false;
         }
-        if matches!(self.freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed) {
+        if matches!(
+            self.freq,
+            LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed
+        ) {
             return false;
         }
         match self.kind {

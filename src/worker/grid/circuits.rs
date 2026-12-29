@@ -300,8 +300,8 @@ impl<'a> Stage1Ctx<'a> {
             member_line_indices.sort_unstable();
             member_line_indices.dedup();
 
-            let is_non_ac = mc.is_dc
-                || matches!(mc.freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed);
+            let is_non_ac =
+                mc.is_dc || matches!(mc.freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed);
             let is_sub_40kv = mc.max_voltage.is_some_and(|v| v < CORE_MIN_VOLTAGE);
             let eligible_bulk_ac = !is_non_ac && !is_sub_40kv && !member_line_indices.is_empty();
 
@@ -536,7 +536,11 @@ impl<'a> Stage1Ctx<'a> {
                         .entry((line_idx, at_start))
                         .or_default()
                         .push(sidx);
-                    let end_node = if at_start { nodes.first() } else { nodes.last() };
+                    let end_node = if at_start {
+                        nodes.first()
+                    } else {
+                        nodes.last()
+                    };
                     if let Some(&nid) = end_node {
                         self.sub_terminal_nodes.insert(nid);
                     }
@@ -619,7 +623,10 @@ impl<'a> Stage1Ctx<'a> {
                 .into_values()
                 .map(|mut rlist| {
                     rlist.sort_unstable_by_key(|&ri| {
-                        (self.lines[self.runs[ri].line_idx].osm_id, self.runs[ri].run_idx)
+                        (
+                            self.lines[self.runs[ri].line_idx].osm_id,
+                            self.runs[ri].run_idx,
+                        )
                     });
                     let max_v = rlist
                         .iter()
@@ -801,13 +808,19 @@ impl<'a> Stage1Ctx<'a> {
 
         let mut ext_comps: HashMap<usize, Vec<usize>> = HashMap::new();
         for (local_i, &ridx) in ext_run_indices.iter().enumerate() {
-            ext_comps.entry(ext_dsu.find(local_i)).or_default().push(ridx);
+            ext_comps
+                .entry(ext_dsu.find(local_i))
+                .or_default()
+                .push(ridx);
         }
 
         let mut comp_list: Vec<(usize, Vec<usize>)> = ext_comps.into_iter().collect();
         for (_, rlist) in &mut comp_list {
             rlist.sort_unstable_by_key(|&ri| {
-                (self.lines[self.runs[ri].line_idx].osm_id, self.runs[ri].run_idx)
+                (
+                    self.lines[self.runs[ri].line_idx].osm_id,
+                    self.runs[ri].run_idx,
+                )
             });
         }
         comp_list.sort_by_key(|(_, rlist)| {
@@ -892,9 +905,9 @@ impl<'a> Stage1Ctx<'a> {
             let (eff_freq, _) = merge_freq(freqs);
             let lat = lat_sum / rlist.len() as f64;
             let lon = lon_sum / rlist.len() as f64;
-            let anchor_is_split =
-                (self.line_run_range[anchor_line_idx].1 - self.line_run_range[anchor_line_idx].0)
-                    > 1;
+            let anchor_is_split = (self.line_run_range[anchor_line_idx].1
+                - self.line_run_range[anchor_line_idx].0)
+                > 1;
             let anomalies = anomalies_by_root.remove(&root).unwrap_or_default();
 
             let cidx = self.circuits.len();
@@ -1124,7 +1137,11 @@ impl<'a> Stage1Ctx<'a> {
                     if let Some(&li) = self.way_to_idx.get(&wid) {
                         let nodes = &self.lines[li].nodes;
                         let push_end = |at_start: bool, map: &mut HashMap<i64, Vec<i64>>| {
-                            let end_node = if at_start { nodes.first() } else { nodes.last() };
+                            let end_node = if at_start {
+                                nodes.first()
+                            } else {
+                                nodes.last()
+                            };
                             if let Some(&nid) = end_node {
                                 map.entry(nid).or_default().push(bus_cid);
                             }
@@ -1170,15 +1187,17 @@ impl<'a> Stage1Ctx<'a> {
                     };
                     for &nid in &l.nodes[r.start..r.end] {
                         if !self.crossing_nodes.contains(&nid) {
-                            node_incidents.entry(nid).or_default().push((cid, li, false));
+                            node_incidents
+                                .entry(nid)
+                                .or_default()
+                                .push((cid, li, false));
                         }
                     }
                 }
             }
         }
 
-        let mut node_list: Vec<(i64, Vec<(i64, usize, bool)>)> =
-            node_incidents.into_iter().collect();
+        let mut node_list: Vec<_> = node_incidents.into_iter().collect();
         node_list.sort_unstable_by_key(|(nid, _)| *nid);
 
         for (nid, mut inc) in node_list {
@@ -1305,9 +1324,9 @@ impl<'a> Stage1Ctx<'a> {
     fn finish(mut self) -> CircuitSolveOutput {
         let n = self.lines.len();
         let mut line_circuits: Vec<Vec<i64>> = vec![Vec::new(); n];
-        for idx in 0..n {
+        for (idx, line_slot) in line_circuits.iter_mut().enumerate() {
             if !self.line_all_mapped_circuits[idx].is_empty() {
-                line_circuits[idx] = std::mem::take(&mut self.line_all_mapped_circuits[idx]);
+                *line_slot = std::mem::take(&mut self.line_all_mapped_circuits[idx]);
                 continue;
             }
             let (rs, re) = self.line_run_range[idx];
@@ -1330,7 +1349,7 @@ impl<'a> Stage1Ctx<'a> {
                         part_idx: -1,
                     });
                 }
-                line_circuits[idx] = cids;
+                *line_slot = cids;
             }
         }
 
@@ -1423,7 +1442,7 @@ mod tests {
 
     #[test]
     fn mapped_circuit_interior_barrier_marks_whole_circuit_open_while_endpoint_barrier_keeps_it_closed()
-    {
+     {
         let lines = vec![
             make_line(10, Some(345_000), &[1, 900, 2]),
             make_line(20, Some(345_000), &[10, 11]),
@@ -1474,7 +1493,8 @@ mod tests {
     }
 
     #[test]
-    fn fine_substation_splits_busbar_at_open_breaker_into_two_buses_and_coarse_substation_bridges() {
+    fn fine_substation_splits_busbar_at_open_breaker_into_two_buses_and_coarse_substation_bridges()
+    {
         let mut busbar = make_line(100, None, &[10, 11, 900, 12, 13]);
         busbar.line_subtype = Some("busbar".to_owned());
         busbar.in_substation = Some(('W', 5000));

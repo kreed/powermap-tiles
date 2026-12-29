@@ -525,9 +525,7 @@ async fn run_delta_circuit_pass_locked(
     let new_owned_edges: Vec<&SolvedCircuitEdge> = circuit_out
         .edges
         .iter()
-        .filter(|e| {
-            new_owned_ids.contains(&e.circuit_a) || new_owned_ids.contains(&e.circuit_b)
-        })
+        .filter(|e| new_owned_ids.contains(&e.circuit_a) || new_owned_ids.contains(&e.circuit_b))
         .collect();
 
     let new_sigs: Vec<CircuitTopoSig> = new_owned_circuits
@@ -615,13 +613,18 @@ async fn run_delta_circuit_pass_locked(
     .execute(&mut **conn)
     .await?;
 
-    copy_solved_circuits(conn, "tmp_delta_new_circuit", new_owned_circuits.iter().copied(), |c| {
-        if c.is_active_ac() {
-            existing_grid_ids.get(&c.circuit_id).map(String::as_str)
-        } else {
-            None
-        }
-    })
+    copy_solved_circuits(
+        conn,
+        "tmp_delta_new_circuit",
+        new_owned_circuits.iter().copied(),
+        |c| {
+            if c.is_active_ac() {
+                existing_grid_ids.get(&c.circuit_id).map(String::as_str)
+            } else {
+                None
+            }
+        },
+    )
     .await?;
     copy_solved_circuit_members(
         conn,
@@ -910,7 +913,10 @@ async fn run_fast_stage2_locked(
                 }
             }
             if part_idx >= 0 {
-                split_part_circuits.entry((oid, part_idx)).or_default().push(cid);
+                split_part_circuits
+                    .entry((oid, part_idx))
+                    .or_default()
+                    .push(cid);
             } else {
                 way_circuits_map.entry(oid).or_default().push(cid);
             }
@@ -940,7 +946,9 @@ async fn run_fast_stage2_locked(
                 circuit_a: r.get("circuit_a"),
                 circuit_b: r.get("circuit_b"),
                 link_kind,
-                via_osm_type: r.get::<Option<String>, _>("vt").and_then(|s| s.chars().next()),
+                via_osm_type: r
+                    .get::<Option<String>, _>("vt")
+                    .and_then(|s| s.chars().next()),
                 via_osm_id: r.get("via_osm_id"),
                 weight: r.get::<i32, _>("weight").max(1) as u32,
             }
@@ -1227,22 +1235,27 @@ mod tests {
             via_osm_id: 500,
         };
         assert!(!has_topology_changed(
-            &[c1.clone()],
-            &[c1.clone()],
-            &[e1.clone()],
-            &[e1.clone()]
+            std::slice::from_ref(&c1),
+            std::slice::from_ref(&c1),
+            std::slice::from_ref(&e1),
+            std::slice::from_ref(&e1),
         ));
 
         let mut c1_open = c1.clone();
         c1_open.normally_open = true;
         c1_open.active_ac = false;
         assert!(has_topology_changed(
-            &[c1.clone()],
+            std::slice::from_ref(&c1),
             &[c1_open],
-            &[e1.clone()],
-            &[e1.clone()]
+            std::slice::from_ref(&e1),
+            std::slice::from_ref(&e1),
         ));
-        assert!(has_topology_changed(&[c1.clone()], &[c1], &[e1], &[]));
+        assert!(has_topology_changed(
+            std::slice::from_ref(&c1),
+            std::slice::from_ref(&c1),
+            std::slice::from_ref(&e1),
+            &[],
+        ));
     }
 
     #[test]

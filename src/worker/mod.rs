@@ -486,7 +486,10 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
                     info!("grid solver advisory lock held by another session; skipping");
                 }
                 delta::DeltaCircuitOutcome::NeedsFullSolve { reason } => {
-                    info!(reason, "delta pass requested full solve; running compute-grids");
+                    info!(
+                        reason,
+                        "delta pass requested full solve; running compute-grids"
+                    );
                     let summary = grids::compute_and_store_grids(&client).await?;
                     db::refresh_lowzoom(&client).await?;
                     info!(

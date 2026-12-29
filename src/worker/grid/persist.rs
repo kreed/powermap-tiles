@@ -4,9 +4,7 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use sqlx::{AssertSqlSafe, Row};
 
-use super::circuits::{
-    CircuitSolveOutput, SolvedCircuit, SolvedCircuitEdge, SolvedCircuitMember,
-};
+use super::circuits::{CircuitSolveOutput, SolvedCircuit, SolvedCircuitEdge, SolvedCircuitMember};
 use super::fetch::CircuitGraphData;
 use super::seeds::CORE_MIN_VOLTAGE;
 use super::solve::{
@@ -246,7 +244,13 @@ pub(crate) async fn copy_solved_circuit_members<'a>(
     let mut seen: HashSet<(i64, char, char, i64, i64)> = HashSet::new();
     let mut tsv = String::new();
     for m in members {
-        if seen.insert((m.circuit_id, m.member_kind, m.osm_type, m.osm_id, m.part_idx)) {
+        if seen.insert((
+            m.circuit_id,
+            m.member_kind,
+            m.osm_type,
+            m.osm_id,
+            m.part_idx,
+        )) {
             let _ = writeln!(
                 tsv,
                 "{}\t{}\t{}\t{}\t{}",
@@ -328,9 +332,8 @@ pub(crate) async fn copy_grid_memberships(
         }
         tsv.push('\n');
     }
-    let copy_sql = format!(
-        "COPY {table} (osm_type, osm_id, grid_id, grid_ids) FROM STDIN WITH (FORMAT text)"
-    );
+    let copy_sql =
+        format!("COPY {table} (osm_type, osm_id, grid_id, grid_ids) FROM STDIN WITH (FORMAT text)");
     let mut copy = conn
         .copy_in_raw(&copy_sql)
         .await
@@ -619,14 +622,25 @@ pub(crate) async fn stage_and_commit_full_solve(
     .await
     .context("creating temp staging tables")?;
 
-    copy_solved_circuits(conn, "power_solved_circuit_stage", &circuit_out.circuits, |c| {
-        stage2.circuit_grid_ids.get(&c.circuit_id).map(String::as_str)
-    })
+    copy_solved_circuits(
+        conn,
+        "power_solved_circuit_stage",
+        &circuit_out.circuits,
+        |c| {
+            stage2
+                .circuit_grid_ids
+                .get(&c.circuit_id)
+                .map(String::as_str)
+        },
+    )
     .await?;
     copy_solved_circuit_members(
         conn,
         "power_solved_circuit_member_stage",
-        circuit_out.members.iter().chain(stage2.split_members.iter()),
+        circuit_out
+            .members
+            .iter()
+            .chain(stage2.split_members.iter()),
     )
     .await?;
     copy_solved_circuit_edges(conn, "power_solved_circuit_edge_stage", &circuit_out.edges).await?;
@@ -795,7 +809,10 @@ async fn run_secondary_attachments(
 
     // Post-solve intra-grid HVDC tagging
     let (nodes_expr, slim_join) = if graph.has_slim_ways {
-        ("w.nodes AS nodes", "LEFT JOIN planet_osm_ways w ON w.id = l.osm_id")
+        (
+            "w.nodes AS nodes",
+            "LEFT JOIN planet_osm_ways w ON w.id = l.osm_id",
+        )
     } else {
         (
             "ARRAY[

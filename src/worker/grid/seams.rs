@@ -320,8 +320,12 @@ fn edge_to_seam_element(
     circuit_out: &CircuitSolveOutput,
     cid_to_idx: &HashMap<i64, usize>,
 ) -> SeamElement {
-    let ca = cid_to_idx.get(&edge.circuit_a).map(|&i| &circuit_out.circuits[i]);
-    let cb = cid_to_idx.get(&edge.circuit_b).map(|&i| &circuit_out.circuits[i]);
+    let ca = cid_to_idx
+        .get(&edge.circuit_a)
+        .map(|&i| &circuit_out.circuits[i]);
+    let cb = cid_to_idx
+        .get(&edge.circuit_b)
+        .map(|&i| &circuit_out.circuits[i]);
     let (lat, lon) = match (ca, cb) {
         (Some(a), Some(b)) => ((a.lat + b.lat) / 2.0, (a.lon + b.lon) / 2.0),
         (Some(a), None) => (a.lat, a.lon),
@@ -733,7 +737,14 @@ pub(crate) fn find_weighted_circuit_seams(
                 if hops.is_empty()
                     && let Some(kind) = split_by_in.get(&cur)
                 {
-                    append_split_hops(kind, circuit_out, lines, &way_to_idx, &cid_to_idx, &mut hops);
+                    append_split_hops(
+                        kind,
+                        circuit_out,
+                        lines,
+                        &way_to_idx,
+                        &cid_to_idx,
+                        &mut hops,
+                    );
                 }
                 break;
             };
@@ -744,7 +755,14 @@ pub(crate) fn find_weighted_circuit_seams(
             if next_node == cur + 1
                 && let Some(kind) = split_by_in.get(&cur)
             {
-                append_split_hops(kind, circuit_out, lines, &way_to_idx, &cid_to_idx, &mut hops);
+                append_split_hops(
+                    kind,
+                    circuit_out,
+                    lines,
+                    &way_to_idx,
+                    &cid_to_idx,
+                    &mut hops,
+                );
             }
 
             cur = next_node;
@@ -1299,7 +1317,10 @@ mod tests {
         let eastern =
             SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
         let root = match_anchor_root(&circuit_out, &lines, &mut topo, &ercot).unwrap();
-        assert_eq!(root, match_anchor_root(&circuit_out, &lines, &mut topo, &eastern).unwrap());
+        assert_eq!(
+            root,
+            match_anchor_root(&circuit_out, &lines, &mut topo, &eastern).unwrap()
+        );
 
         let cut = find_weighted_circuit_seams(
             &circuit_out,
@@ -1456,7 +1477,10 @@ mod tests {
                 assert!(
                     !corridors.iter().any(|c| c.hops.iter().any(|h| matches!(
                         h,
-                        SeamElement::Circuit { circuit_id: 15_001, .. }
+                        SeamElement::Circuit {
+                            circuit_id: 15_001,
+                            ..
+                        }
                     ))),
                     "should not cut Rockies circuit 15001"
                 );

@@ -694,7 +694,11 @@ fn project_child_memberships(
     circuit_out: &CircuitSolveOutput,
     lines: &[LineInput],
     circuit_grid_ids: &HashMap<i64, String>,
-) -> (Vec<GridMembership>, Vec<LineSplitPart>, Vec<SolvedCircuitMember>) {
+) -> (
+    Vec<GridMembership>,
+    Vec<LineSplitPart>,
+    Vec<SolvedCircuitMember>,
+) {
     let mut memberships: Vec<GridMembership> =
         Vec::with_capacity(lines.len() + circuit_out.substation_incident_circuits.len());
     let mut line_splits: Vec<LineSplitPart> = Vec::new();
@@ -707,10 +711,7 @@ fn project_child_memberships(
         let num_runs = re - rs;
         if num_runs <= 1 {
             let grids = if num_runs == 1 {
-                resolve_circuit_grid_set(
-                    circuit_out.run_circuits[rs].into_iter(),
-                    circuit_grid_ids,
-                )
+                resolve_circuit_grid_set(circuit_out.run_circuits[rs], circuit_grid_ids)
             } else {
                 resolve_circuit_grid_set(
                     circuit_out.line_circuits[li].iter().copied(),
@@ -731,7 +732,7 @@ fn project_child_memberships(
         let run_cids: Vec<Option<i64>> = circuit_out.run_circuits[rs..re].to_vec();
         let run_grids: Vec<Vec<String>> = run_cids
             .iter()
-            .map(|&cid| resolve_circuit_grid_set(cid.into_iter(), circuit_grid_ids))
+            .map(|&cid| resolve_circuit_grid_set(cid, circuit_grid_ids))
             .collect();
 
         if run_grids.iter().all(|g| g == &run_grids[0])
@@ -1045,14 +1046,24 @@ mod tests {
         ];
         let blocked = HashMap::from([(999, BarrierKind::Converter)]);
         let subs = vec![
-            make_sub('W', 5001, SubstationMode::Coarse, vec![(1, None), (2, None)]),
+            make_sub(
+                'W',
+                5001,
+                SubstationMode::Coarse,
+                vec![(1, None), (2, None)],
+            ),
             make_sub(
                 'W',
                 5003,
                 SubstationMode::Fine { has_barriers: true },
                 vec![(2, None), (3, None)],
             ),
-            make_sub('W', 5002, SubstationMode::Coarse, vec![(4, None), (5, None)]),
+            make_sub(
+                'W',
+                5002,
+                SubstationMode::Coarse,
+                vec![(4, None), (5, None)],
+            ),
         ];
 
         let (s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &subs, &[]);
@@ -1062,7 +1073,12 @@ mod tests {
         let by_key: HashMap<_, _> = s2
             .memberships
             .iter()
-            .map(|m| ((m.osm_type, m.osm_id), (m.grid_id.as_str(), m.grid_ids.as_deref())))
+            .map(|m| {
+                (
+                    (m.osm_type, m.osm_id),
+                    (m.grid_id.as_str(), m.grid_ids.as_deref()),
+                )
+            })
             .collect();
         assert_eq!(by_key.get(&('W', 1)), Some(&("ERCOT", None)));
         assert_eq!(by_key.get(&('W', 2)), Some(&("ERCOT", None)));
@@ -1073,7 +1089,10 @@ mod tests {
         assert!(!by_key.contains_key(&('W', 5002)));
         assert_eq!(
             by_key.get(&('W', 5003)),
-            Some(&("ERCOT", Some(&["ERCOT".to_owned(), "Eastern".to_owned()][..])))
+            Some(&(
+                "ERCOT",
+                Some(&["ERCOT".to_owned(), "Eastern".to_owned()][..])
+            ))
         );
     }
 
@@ -1112,15 +1131,40 @@ mod tests {
     #[test]
     fn interior_blocked_node_splits_unmapped_way_and_carries_circuit_id_per_part() {
         let lines = vec![
-            make_line(10, Some(138_000), LineFreq::Hz60, 30.65, -97.70, &[100, 101]),
-            make_line(50, Some(138_000), LineFreq::Hz60, 28.72, -100.49, &[101, 102, 900, 201]),
-            make_line(20, Some(138_000), LineFreq::Hz60, 19.43, -99.13, &[201, 202]),
-            make_line(70, Some(345_000), LineFreq::Hz60, 30.66, -97.69, &[100, 301, 902, 302, 100]),
+            make_line(
+                10,
+                Some(138_000),
+                LineFreq::Hz60,
+                30.65,
+                -97.70,
+                &[100, 101],
+            ),
+            make_line(
+                50,
+                Some(138_000),
+                LineFreq::Hz60,
+                28.72,
+                -100.49,
+                &[101, 102, 900, 201],
+            ),
+            make_line(
+                20,
+                Some(138_000),
+                LineFreq::Hz60,
+                19.43,
+                -99.13,
+                &[201, 202],
+            ),
+            make_line(
+                70,
+                Some(345_000),
+                LineFreq::Hz60,
+                30.66,
+                -97.69,
+                &[100, 301, 902, 302, 100],
+            ),
         ];
-        let blocked = HashMap::from([
-            (900, BarrierKind::Switch),
-            (902, BarrierKind::Switch),
-        ]);
+        let blocked = HashMap::from([(900, BarrierKind::Switch), (902, BarrierKind::Switch)]);
 
         let (_s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &[], &[]);
         assert_eq!(s2.seed_collisions, 0);
@@ -1143,15 +1187,78 @@ mod tests {
     #[test]
     fn multi_circuit_shared_pylon_isolates_grids_and_puts_grid_id_on_each_circuit() {
         let lines = vec![
-            make_line(10, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[100, 300]),
-            make_line(11, Some(345_000), LineFreq::Hz60, 41.50, -104.00, &[302, 101]),
-            make_line(12, Some(345_000), LineFreq::Hz60, 41.60, -103.80, &[101, 102]),
-            make_line(20, Some(230_000), LineFreq::Hz60, 35.95, -114.95, &[200, 300]),
-            make_line(21, Some(230_000), LineFreq::Hz60, 42.10, -104.80, &[302, 201]),
-            make_line(22, Some(230_000), LineFreq::Hz60, 42.20, -105.00, &[201, 202]),
-            make_line(30, Some(345_000), LineFreq::Hz60, 42.11, -104.88, &[300, 390, 301]),
-            make_line(31, Some(345_000), LineFreq::Hz60, 42.12, -104.86, &[301, 391, 302]),
-            make_line(32, Some(69_000), LineFreq::Hz60, 42.13, -104.87, &[390, 395]),
+            make_line(
+                10,
+                Some(345_000),
+                LineFreq::Hz60,
+                39.95,
+                -82.99,
+                &[100, 300],
+            ),
+            make_line(
+                11,
+                Some(345_000),
+                LineFreq::Hz60,
+                41.50,
+                -104.00,
+                &[302, 101],
+            ),
+            make_line(
+                12,
+                Some(345_000),
+                LineFreq::Hz60,
+                41.60,
+                -103.80,
+                &[101, 102],
+            ),
+            make_line(
+                20,
+                Some(230_000),
+                LineFreq::Hz60,
+                35.95,
+                -114.95,
+                &[200, 300],
+            ),
+            make_line(
+                21,
+                Some(230_000),
+                LineFreq::Hz60,
+                42.10,
+                -104.80,
+                &[302, 201],
+            ),
+            make_line(
+                22,
+                Some(230_000),
+                LineFreq::Hz60,
+                42.20,
+                -105.00,
+                &[201, 202],
+            ),
+            make_line(
+                30,
+                Some(345_000),
+                LineFreq::Hz60,
+                42.11,
+                -104.88,
+                &[300, 390, 301],
+            ),
+            make_line(
+                31,
+                Some(345_000),
+                LineFreq::Hz60,
+                42.12,
+                -104.86,
+                &[301, 391, 302],
+            ),
+            make_line(
+                32,
+                Some(69_000),
+                LineFreq::Hz60,
+                42.13,
+                -104.87,
+                &[390, 395],
+            ),
         ];
         let mapped = vec![
             make_mapped(
@@ -1175,13 +1282,24 @@ mod tests {
         let (s1, s2) = run_two_stage(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
         assert_eq!(s2.seed_collisions, 0);
         assert_eq!(s1.multi_circuit_ways, 2);
-        assert_eq!(s2.circuit_grid_ids.get(&9001).map(String::as_str), Some("Eastern"));
-        assert_eq!(s2.circuit_grid_ids.get(&9002).map(String::as_str), Some("WECC"));
+        assert_eq!(
+            s2.circuit_grid_ids.get(&9001).map(String::as_str),
+            Some("Eastern")
+        );
+        assert_eq!(
+            s2.circuit_grid_ids.get(&9002).map(String::as_str),
+            Some("WECC")
+        );
 
         let by_key: HashMap<_, _> = s2
             .memberships
             .iter()
-            .map(|m| ((m.osm_type, m.osm_id), (m.grid_id.as_str(), m.grid_ids.as_deref())))
+            .map(|m| {
+                (
+                    (m.osm_type, m.osm_id),
+                    (m.grid_id.as_str(), m.grid_ids.as_deref()),
+                )
+            })
             .collect();
         let dual = Some(&["Eastern".to_owned(), "WECC".to_owned()][..]);
         assert_eq!(by_key.get(&('W', 30)), Some(&("Eastern", dual)));
@@ -1193,9 +1311,30 @@ mod tests {
     #[test]
     fn mapped_circuit_with_interior_barrier_is_treated_as_open_atomically() {
         let lines = vec![
-            make_line(10, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[100, 101]),
-            make_line(20, Some(230_000), LineFreq::Hz60, 35.95, -114.95, &[200, 201]),
-            make_line(30, Some(230_000), LineFreq::Hz60, 38.00, -100.00, &[101, 999, 201]),
+            make_line(
+                10,
+                Some(345_000),
+                LineFreq::Hz60,
+                39.95,
+                -82.99,
+                &[100, 101],
+            ),
+            make_line(
+                20,
+                Some(230_000),
+                LineFreq::Hz60,
+                35.95,
+                -114.95,
+                &[200, 201],
+            ),
+            make_line(
+                30,
+                Some(230_000),
+                LineFreq::Hz60,
+                38.00,
+                -100.00,
+                &[101, 999, 201],
+            ),
         ];
         let blocked = HashMap::from([(999, BarrierKind::Switch)]);
         let mapped = vec![make_mapped(
@@ -1219,10 +1358,38 @@ mod tests {
     #[test]
     fn crossing_node_and_circuit_gap_bridge_work_in_two_stage_solver() {
         let lines = vec![
-            make_line(10, Some(115_000), LineFreq::Hz60, 35.95, -114.95, &[100, 101]),
-            make_line(11, Some(115_000), LineFreq::Hz60, 47.70, -122.16, &[110, 111]),
-            make_line(40, Some(230_000), LineFreq::Hz60, 39.95, -82.99, &[400, 777, 401]),
-            make_line(50, Some(138_000), LineFreq::Hz60, 30.65, -97.70, &[500, 777, 501]),
+            make_line(
+                10,
+                Some(115_000),
+                LineFreq::Hz60,
+                35.95,
+                -114.95,
+                &[100, 101],
+            ),
+            make_line(
+                11,
+                Some(115_000),
+                LineFreq::Hz60,
+                47.70,
+                -122.16,
+                &[110, 111],
+            ),
+            make_line(
+                40,
+                Some(230_000),
+                LineFreq::Hz60,
+                39.95,
+                -82.99,
+                &[400, 777, 401],
+            ),
+            make_line(
+                50,
+                Some(138_000),
+                LineFreq::Hz60,
+                30.65,
+                -97.70,
+                &[500, 777, 501],
+            ),
         ];
         let crossing = HashSet::from([777]);
         let mapped = vec![make_mapped(
@@ -1251,8 +1418,22 @@ mod tests {
     fn seed_anchors_to_largest_component_not_disconnected_high_voltage_stub() {
         let mut stub = make_line(100, Some(765_000), LineFreq::Hz60, -23.55, -46.63, &[1, 2]);
         stub.length_km = 0.5;
-        let main_a = make_line(200, Some(500_000), LineFreq::Hz60, -23.60, -46.60, &[10, 11]);
-        let main_b = make_line(201, Some(500_000), LineFreq::Hz60, -24.00, -47.00, &[11, 12]);
+        let main_a = make_line(
+            200,
+            Some(500_000),
+            LineFreq::Hz60,
+            -23.60,
+            -46.60,
+            &[10, 11],
+        );
+        let main_b = make_line(
+            201,
+            Some(500_000),
+            LineFreq::Hz60,
+            -24.00,
+            -47.00,
+            &[11, 12],
+        );
         let (_s1, s2) = run_two_stage(
             &[stub, main_a, main_b],
             &HashMap::new(),
@@ -1292,19 +1473,96 @@ mod tests {
     #[test]
     fn single_grid_multi_circuit_portal_and_open_circuit_on_shared_pylon() {
         let lines = vec![
-            make_line(30, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[499, 500]),
-            make_line(40, Some(345_000), LineFreq::Hz60, 39.96, -82.98, &[500, 501]),
-            make_line(41, Some(345_000), LineFreq::Hz60, 39.96, -82.97, &[500, 502]),
-            make_line(42, Some(345_000), LineFreq::Hz60, 39.97, -82.97, &[501, 502]),
-            make_line(10, Some(345_000), LineFreq::Hz60, 30.65, -97.70, &[100, 101]),
-            make_line(60, Some(345_000), LineFreq::Hz60, 39.98, -82.96, &[502, 202]),
-            make_line(61, Some(345_000), LineFreq::Hz60, 35.10, -90.10, &[202, 100]),
+            make_line(
+                30,
+                Some(345_000),
+                LineFreq::Hz60,
+                39.95,
+                -82.99,
+                &[499, 500],
+            ),
+            make_line(
+                40,
+                Some(345_000),
+                LineFreq::Hz60,
+                39.96,
+                -82.98,
+                &[500, 501],
+            ),
+            make_line(
+                41,
+                Some(345_000),
+                LineFreq::Hz60,
+                39.96,
+                -82.97,
+                &[500, 502],
+            ),
+            make_line(
+                42,
+                Some(345_000),
+                LineFreq::Hz60,
+                39.97,
+                -82.97,
+                &[501, 502],
+            ),
+            make_line(
+                10,
+                Some(345_000),
+                LineFreq::Hz60,
+                30.65,
+                -97.70,
+                &[100, 101],
+            ),
+            make_line(
+                60,
+                Some(345_000),
+                LineFreq::Hz60,
+                39.98,
+                -82.96,
+                &[502, 202],
+            ),
+            make_line(
+                61,
+                Some(345_000),
+                LineFreq::Hz60,
+                35.10,
+                -90.10,
+                &[202, 100],
+            ),
         ];
         let mapped = vec![
-            make_mapped(9101, MappedRelationKind::Circuit, false, Some(345_000), LineFreq::Hz60, &[30]),
-            make_mapped(9102, MappedRelationKind::Circuit, false, Some(345_000), LineFreq::Hz60, &[30]),
-            make_mapped(9302, MappedRelationKind::Circuit, false, Some(345_000), LineFreq::Hz60, &[60]),
-            make_mapped(9303, MappedRelationKind::Circuit, true, Some(345_000), LineFreq::Hz60, &[60, 61]),
+            make_mapped(
+                9101,
+                MappedRelationKind::Circuit,
+                false,
+                Some(345_000),
+                LineFreq::Hz60,
+                &[30],
+            ),
+            make_mapped(
+                9102,
+                MappedRelationKind::Circuit,
+                false,
+                Some(345_000),
+                LineFreq::Hz60,
+                &[30],
+            ),
+            make_mapped(
+                9302,
+                MappedRelationKind::Circuit,
+                false,
+                Some(345_000),
+                LineFreq::Hz60,
+                &[60],
+            ),
+            make_mapped(
+                9303,
+                MappedRelationKind::Circuit,
+                true,
+                Some(345_000),
+                LineFreq::Hz60,
+                &[60, 61],
+            ),
         ];
 
         let (s1, s2) = run_two_stage(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
@@ -1321,7 +1579,10 @@ mod tests {
         }
         assert_eq!(by_key.get(&('W', 10)), Some(&"ERCOT"));
         assert!(!by_key.contains_key(&('W', 61)));
-        assert_eq!(s2.circuit_grid_ids.get(&9302).map(String::as_str), Some("Eastern"));
+        assert_eq!(
+            s2.circuit_grid_ids.get(&9302).map(String::as_str),
+            Some("Eastern")
+        );
         assert!(!s2.circuit_grid_ids.contains_key(&9303));
     }
 
