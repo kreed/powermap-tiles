@@ -1395,11 +1395,33 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
     }
     assert_eq!(pending_dirty_count(&pool).await.unwrap(), 0);
 
+    let before_fixture_km: f64 = sqlx::query_scalar(
+        "SELECT gs.approx_km FROM power_grid_stats gs
+         JOIN power_grid_membership gm ON gm.grid_id = gs.grid_id
+         WHERE gm.osm_type = 'W' AND gm.osm_id = 2001",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query fixture grid approx_km before fast Stage 2");
+
     let fast_s2 = try_run_fast_stage2_solve(&pool)
         .await
         .expect("fast Stage 2 solve after delta add")
         .expect("fast Stage 2 should acquire lock");
     assert!(fast_s2.circuits_changed >= 1);
+
+    let after_fixture_km: f64 = sqlx::query_scalar(
+        "SELECT gs.approx_km FROM power_grid_stats gs
+         JOIN power_grid_membership gm ON gm.grid_id = gs.grid_id
+         WHERE gm.osm_type = 'W' AND gm.osm_id = 2001",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query fixture grid approx_km after fast Stage 2");
+    assert_eq!(
+        after_fixture_km, before_fixture_km,
+        "fast Stage 2 must not clobber approx_km on unaffected grids"
+    );
 
     let c990021_grid: Option<String> =
         sqlx::query_scalar("SELECT grid_id FROM power_solved_circuit WHERE circuit_id = 990021")

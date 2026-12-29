@@ -1001,18 +1001,28 @@ async fn run_fast_stage2_locked(
     };
     let stage2 = solve_grids_from_circuits(&circuit_out_view, &[], GRID_SEEDS);
 
-    // Compute exact diff against persisted `grid_id`s.
+    // Compute exact diff against persisted `grid_id`s and collect every grid whose
+    // circuit membership actually changed so unaffected grids keep their exact
+    // full-solve stats (including shared-pylon split route lengths).
     let mut changed_cids = Vec::new();
     let mut changed_gids = Vec::new();
+    let mut affected_grid_set: HashSet<String> = HashSet::new();
     for c in &circuit_out_view.circuits {
         let new_gid = stage2.circuit_grid_ids.get(&c.circuit_id).cloned();
         let prev = old_grid_ids.get(&c.circuit_id).and_then(|o| o.as_deref());
         if prev != new_gid.as_deref() {
+            if let Some(p) = prev {
+                affected_grid_set.insert(p.to_string());
+            }
+            if let Some(ref g) = new_gid {
+                affected_grid_set.insert(g.clone());
+            }
             changed_cids.push(c.circuit_id);
             changed_gids.push(new_gid);
         }
     }
     let changed_set: HashSet<i64> = changed_cids.iter().copied().collect();
+    let affected_grids: Vec<String> = affected_grid_set.into_iter().collect();
 
     let mut updated_mems: Vec<GridMembership> = Vec::new();
     let mut dropped_types: Vec<String> = Vec::new();
@@ -1068,12 +1078,16 @@ async fn run_fast_stage2_locked(
 
     // 3. Stage & commit minimal diff-upsert transaction using shared COPY helpers.
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_fast_stats, tmp_fast_seams_raw, tmp_fast_mem,
-                              tmp_fast_dropped_mem, tmp_fast_changed_circuits, tmp_fast_split_updates;
+        "DROP TABLE IF EXISTS tmp_fast_stats, tmp_fast_affected_grids, tmp_fast_seams_raw,
+                              tmp_fast_mem, tmp_fast_dropped_mem, tmp_fast_changed_circuits,
+                              tmp_fast_split_updates;
          CREATE TEMP TABLE tmp_fast_stats (
              grid_id text PRIMARY KEY, name text, way_count integer NOT NULL,
              approx_km double precision NOT NULL, max_voltage integer,
              colliding_seeds text[], seams jsonb
+         );
+         CREATE TEMP TABLE tmp_fast_affected_grids (
+             grid_id text PRIMARY KEY
          );
          CREATE TEMP TABLE tmp_fast_seams_raw (
              seed_a text NOT NULL, seed_b text NOT NULL,
@@ -1107,6 +1121,17 @@ async fn run_fast_stage2_locked(
     copy_grid_stats(conn, "tmp_fast_stats", &stage2.stats).await?;
     copy_seams_raw(conn, "tmp_fast_seams_raw", &stage2.seams).await?;
     copy_grid_memberships(conn, "tmp_fast_mem", &updated_mems).await?;
+
+    if !affected_grids.is_empty() {
+        sqlx::query(
+            "INSERT INTO tmp_fast_affected_grids (grid_id)
+             SELECT grid_id FROM unnest($1::text[]) AS u(grid_id)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&affected_grids)
+        .execute(&mut **conn)
+        .await?;
+    }
 
     if !dropped_ids.is_empty() {
         sqlx::query(
@@ -1183,9 +1208,29 @@ async fn run_fast_stage2_locked(
          SELECT grid_id, name, way_count, approx_km, max_voltage, colliding_seeds, seams, now()
          FROM tmp_fast_stats
          ON CONFLICT (grid_id) DO UPDATE
-         SET name = EXCLUDED.name, way_count = EXCLUDED.way_count, approx_km = EXCLUDED.approx_km,
-             max_voltage = EXCLUDED.max_voltage, colliding_seeds = EXCLUDED.colliding_seeds,
-             seams = EXCLUDED.seams, updated_at = now();
+         SET name = EXCLUDED.name,
+             way_count = CASE
+                 WHEN EXISTS (SELECT 1 FROM tmp_fast_affected_grids ag WHERE ag.grid_id = EXCLUDED.grid_id)
+                 THEN EXCLUDED.way_count
+                 ELSE power_grid_stats.way_count
+             END,
+             approx_km = CASE
+                 WHEN EXISTS (SELECT 1 FROM tmp_fast_affected_grids ag WHERE ag.grid_id = EXCLUDED.grid_id)
+                 THEN EXCLUDED.approx_km
+                 ELSE power_grid_stats.approx_km
+             END,
+             max_voltage = CASE
+                 WHEN EXISTS (SELECT 1 FROM tmp_fast_affected_grids ag WHERE ag.grid_id = EXCLUDED.grid_id)
+                 THEN EXCLUDED.max_voltage
+                 ELSE power_grid_stats.max_voltage
+             END,
+             colliding_seeds = EXCLUDED.colliding_seeds,
+             seams = EXCLUDED.seams,
+             updated_at = now()
+         WHERE EXISTS (SELECT 1 FROM tmp_fast_affected_grids ag WHERE ag.grid_id = EXCLUDED.grid_id)
+            OR power_grid_stats.name IS DISTINCT FROM EXCLUDED.name
+            OR power_grid_stats.colliding_seeds IS DISTINCT FROM EXCLUDED.colliding_seeds
+            OR power_grid_stats.seams IS DISTINCT FROM EXCLUDED.seams;
 
          DELETE FROM power_grid_seams;
          INSERT INTO power_grid_seams (
