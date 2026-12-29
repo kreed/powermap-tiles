@@ -21,6 +21,10 @@ use super::seeds::{
 };
 use super::solve::{GridMembership, partition_split_way, solve_grids_from_circuits};
 
+/// Maximum number of pending `power_grid_dirty` rows before skipping local
+/// delta expansion and falling back directly to a full Stage 1 + Stage 2 pass.
+pub const MAX_DELTA_DIRTY_ROWS: usize = 1_000;
+
 /// Maximum number of ways pulled into a single Stage 1 delta neighborhood
 /// before falling back to a full Stage 1 + Stage 2 reconciliation pass.
 pub const MAX_DELTA_WAYS: usize = 5_000;
@@ -254,9 +258,21 @@ async fn expand_delta_scope(
          FROM power_solved_circuit_member m
          JOIN tmp_delta_old_owned oo ON oo.circuit_id = m.circuit_id
          WHERE m.member_kind = 'L' AND m.osm_type = 'W'
-         ON CONFLICT DO NOTHING;
+         ON CONFLICT DO NOTHING;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("seeding Stage 1 delta owned ways")?;
 
-         -- Bounded transitive closure across shared-node unmapped ways (stopping at mapped circuits).
+    let pre_walk_ways: i64 = sqlx::query_scalar("SELECT count(*) FROM tmp_delta_owned_ways")
+        .fetch_one(&mut **conn)
+        .await?;
+    if pre_walk_ways as usize > MAX_DELTA_WAYS {
+        return Ok(pre_walk_ways);
+    }
+
+    sqlx::raw_sql(
+        "-- Bounded transitive closure across shared-node unmapped ways (stopping at mapped circuits).
          WITH RECURSIVE unmapped_walk(osm_id, depth) AS (
              SELECT ow.osm_id, 0 FROM tmp_delta_owned_ways ow
              UNION
@@ -431,6 +447,11 @@ async fn run_delta_circuit_pass_locked(
     .await?;
     if dirty_rows == 0 {
         return Ok(DeltaCircuitOutcome::NothingDirty);
+    }
+    if dirty_rows as usize > MAX_DELTA_DIRTY_ROWS {
+        return Ok(DeltaCircuitOutcome::NeedsFullSolve {
+            reason: "dirty_rows_exceeded_limit",
+        });
     }
 
     let has_slim_ways: bool =
