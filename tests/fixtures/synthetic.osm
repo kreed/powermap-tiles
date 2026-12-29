@@ -296,6 +296,15 @@
   <node id="1121" version="1" lat="49.6190" lon="6.1380"/>
   <node id="1122" version="1" lat="49.6185" lon="6.1382"/>
   <node id="1123" version="1" lat="49.6185" lon="6.1388"/>
+  <!-- Substation busbar/bay junction dot fixtures (z14): 1125 = busbar T-junction, 1130 = bay T-junction, 1128-1129 = non-connecting crossing -->
+  <node id="1124" version="1" lat="49.6112" lon="6.1318"/>
+  <node id="1125" version="1" lat="49.6112" lon="6.1320"/>
+  <node id="1126" version="1" lat="49.6112" lon="6.1322"/>
+  <node id="1127" version="1" lat="49.6116" lon="6.1320"/>
+  <node id="1128" version="1" lat="49.6110" lon="6.1321"/>
+  <node id="1129" version="1" lat="49.6114" lon="6.1321"/>
+  <node id="1130" version="1" lat="49.6114" lon="6.1320"/>
+  <node id="1131" version="1" lat="49.6114" lon="6.1318"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -876,6 +885,31 @@
     <nd ref="113"/><nd ref="1123"/>
     <tag k="power" v="line"/>
     <tag k="voltage" v="230000"/>
+  </way>
+  <!-- Junction dot fixtures (<40 kV so grid topology tests are unaffected) -->
+  <way id="2098" version="1">
+    <nd ref="1124"/><nd ref="1125"/><nd ref="1126"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="20000"/>
+  </way>
+  <way id="2099" version="1">
+    <nd ref="1125"/><nd ref="1130"/><nd ref="1127"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="bay"/>
+    <tag k="voltage" v="20000"/>
+  </way>
+  <way id="2100" version="1">
+    <nd ref="1128"/><nd ref="1129"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="bay"/>
+    <tag k="voltage" v="20000"/>
+  </way>
+  <way id="2101" version="1">
+    <nd ref="1130"/><nd ref="1131"/>
+    <tag k="power" v="line"/>
+    <tag k="line" v="bay"/>
+    <tag k="voltage" v="20000"/>
   </way>
 
   <!-- Relations -->
