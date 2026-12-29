@@ -219,3 +219,33 @@ AS $$
     ) s
     WHERE s.delta IS NOT NULL;
 $$;
+
+-- Structural vertical z-tier for a power line way:
+--   -1 = underground (cables or location=underground)
+--    0 = yard-level buswork (busbars and bays)
+--    1 = overhead conductors (default for line/minor_line)
+--    2 = multi-level elevated flyovers (explicit layer >= 2)
+-- Returns NULL for portal gantries, which span tiers structurally.
+CREATE OR REPLACE FUNCTION power_line_z_tier(
+    kind text,
+    line_subtype text,
+    location text,
+    layer integer
+)
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE
+        WHEN kind = 'portal' THEN NULL
+        WHEN kind IN ('cable', 'minor_cable')
+          OR COALESCE(location, '') = 'underground'
+            THEN -1
+        WHEN line_subtype IN ('busbar', 'bay')
+            THEN 0
+        WHEN COALESCE(layer, 0) >= 2
+            THEN 2
+        ELSE 1
+    END;
+$$;

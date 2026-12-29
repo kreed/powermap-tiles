@@ -586,15 +586,19 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         junction_pts.iter().any(|f| {
             matches!(f.get("on_busbar"), Some(Value::Bool(true)))
                 && as_int(f.get("max_voltage")) == Some(20_000)
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(0)
         }),
-        "z14 power-junction should emit a busbar junction dot (on_busbar=true) for T-junction node 1125"
+        "z14 power-junction should emit a yard-level busbar junction dot (min_tier=0, max_tier=0) for T-junction node 1125"
     );
     assert!(
         junction_pts.iter().any(|f| {
             !matches!(f.get("on_busbar"), Some(Value::Bool(true)))
                 && as_int(f.get("max_voltage")) == Some(20_000)
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(0)
         }),
-        "z14 power-junction should emit a non-busbar junction dot for bay T-junction node 1130"
+        "z14 power-junction should emit a yard-level non-busbar junction dot for bay T-junction node 1130"
     );
     assert_eq!(
         junction_pts
@@ -604,15 +608,74 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         2,
         "only connected junctions 1125 and 1130 should emit 20 kV dots (non-connecting crossing 2100 must not)"
     );
+    // Z-tier verification across lines, junctions, and equipment:
+    assert!(
+        lines_z14.iter().any(|f| {
+            as_int(f.get("osm_id")) == Some(2091) && as_int(f.get("z_tier")) == Some(-1)
+        }),
+        "underground minor_cable 2091 should emit z_tier=-1"
+    );
+    assert!(
+        lines_z14.iter().any(|f| {
+            as_int(f.get("osm_id")) == Some(2090) && as_int(f.get("z_tier")) == Some(0)
+        }),
+        "busbar 2090 should emit z_tier=0"
+    );
+    assert!(
+        lines_z14.iter().any(|f| {
+            as_int(f.get("osm_id")) == Some(2104)
+                && as_int(f.get("layer")) == Some(1)
+                && as_int(f.get("z_tier")) == Some(1)
+        }),
+        "layer=1 overhead line 2104 should emit layer=1 and z_tier=1"
+    );
+    assert!(
+        lines_z14.iter().any(|f| {
+            as_int(f.get("osm_id")) == Some(2102)
+                && as_int(f.get("layer")) == Some(2)
+                && as_int(f.get("z_tier")) == Some(2)
+        }),
+        "layer=2 overhead flyover 2102 should emit layer=2 and z_tier=2"
+    );
+    assert!(
+        junction_pts.iter().any(|f| {
+            matches!(f.get("on_busbar"), Some(Value::Bool(true)))
+                && as_int(f.get("max_voltage")) == Some(25_000)
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(1)
+        }),
+        "mixed-tier busbar-to-overhead junction 1135 should emit min_tier=0, max_tier=1"
+    );
+    assert!(
+        junction_pts.iter().any(|f| {
+            !matches!(f.get("on_busbar"), Some(Value::Bool(true)))
+                && as_int(f.get("max_voltage")) == Some(25_000)
+                && as_int(f.get("min_tier")) == Some(1)
+                && as_int(f.get("max_tier")) == Some(1)
+        }),
+        "overhead-only junction 1137 inside substation 2087 should emit min_tier=1, max_tier=1"
+    );
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
     assert!(has_str(&pts_z14, "switch", "circuit_breaker"));
     assert!(
         pts_z14.iter().any(|f| {
             matches!(f.get("kind"), Some(Value::String(s)) if s == "switch")
+                && matches!(f.get("switch"), Some(Value::String(s)) if s == "circuit_breaker")
                 && as_int(f.get("angle")) == Some(90)
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(0)
         }),
-        "z14 power-point should emit angle=90 for circuit breaker 1106 on East-West bay 2090"
+        "z14 power-point should emit angle=90 and min_tier=0, max_tier=0 for breaker 1106 on busbar 2090 (ignoring non-connecting flyover 2102)"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "switch")
+                && matches!(f.get("name"), Some(Value::String(s)) if s == "Test Overhead Switch")
+                && as_int(f.get("min_tier")) == Some(1)
+                && as_int(f.get("max_tier")) == Some(1)
+        }),
+        "overhead line-mounted switch 1140 on way 2104 should emit min_tier=1, max_tier=1"
     );
     assert!(
         !pts_z14.iter().any(|f| {
@@ -628,15 +691,19 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
                 && matches!(f.get("rating"), Some(Value::String(s)) if s == "150 MVA")
                 && matches!(f.get("voltage_pretty"), Some(Value::String(s)) if s == "230 kV; 115 kV")
                 && as_int(f.get("angle")) == Some(90)
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(0)
         }),
-        "z14 power-point should emit transformer subtype, rating, primary/secondary voltage_pretty, and angle=90"
+        "z14 power-point should emit transformer subtype, rating, primary/secondary voltage_pretty, angle=90, and tier=0"
     );
     assert!(
         pts_z14.iter().any(|f| {
             matches!(f.get("kind"), Some(Value::String(s)) if s == "portal")
                 && as_int(f.get("angle")) == Some(90)
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(1)
         }),
-        "z14 power-point should align portal 1112 to East-West busbar 2090 (angle=90) over angled outgoing line 2092"
+        "z14 power-point should align portal 1112 to busbar 2090 (angle=90) and span min_tier=0..max_tier=1"
     );
     let (px14, py14) = tile_coords(49.702, 6.260, 14);
     let portal_pts = layer_features(&fetch_tile(&pool, 14, px14, py14).await, "power-point");

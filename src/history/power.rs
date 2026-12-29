@@ -86,6 +86,7 @@ pub struct ParsedPower {
     pub kind: PowerKind,
     pub line_subtype: Option<String>,
     pub location: Option<String>,
+    pub layer: Option<i32>,
     pub construction: bool,
     pub disused: bool,
     pub voltages: Vec<i32>,
@@ -287,6 +288,12 @@ pub fn parse_fuel(raw: Option<&str>) -> Option<String> {
     Some(normalized.to_owned())
 }
 
+fn parse_layer(raw: Option<&str>) -> Option<i32> {
+    let s = trim_non_empty(raw)?;
+    let n = s.parse::<i32>().ok()?;
+    (-5..=5).contains(&n).then_some(n)
+}
+
 fn parse_operator(full: Option<&str>, short: Option<&str>) -> Option<String> {
     let full = trim_non_empty(full);
     let short = trim_non_empty(short);
@@ -310,6 +317,7 @@ where
     let mut disused_tag: Option<&str> = None;
     let mut line_subtype: Option<&str> = None;
     let mut location: Option<&str> = None;
+    let mut layer: Option<&str> = None;
     let mut voltage: Option<&str> = None;
     let mut voltage_primary: Option<&str> = None;
     let mut voltage_secondary: Option<&str> = None;
@@ -347,6 +355,7 @@ where
             "disused" => disused_tag = Some(v),
             "line" => line_subtype = Some(v),
             "location" => location = Some(v),
+            "layer" => layer = Some(v),
             "voltage" => voltage = Some(v),
             "voltage:primary" => voltage_primary = Some(v),
             "voltage:secondary" => voltage_secondary = Some(v),
@@ -449,6 +458,7 @@ where
         kind,
         line_subtype: trim_non_empty(line_subtype).map(str::to_owned),
         location: trim_non_empty(location).map(str::to_owned),
+        layer: parse_layer(layer),
         construction,
         disused,
         voltages,
@@ -626,5 +636,39 @@ mod tests {
         assert!(sg.include_in_history_node_points());
         assert!(sg.include_in_history_points());
         assert!(sg.include_in_history_polygons());
+    }
+
+    #[test]
+    fn parses_valid_layer_integers_and_rejects_out_of_range() {
+        assert_eq!(
+            parse_power_tags([("power", "line"), ("layer", "1")])
+                .unwrap()
+                .layer,
+            Some(1)
+        );
+        assert_eq!(
+            parse_power_tags([("power", "line"), ("layer", " -2 ")])
+                .unwrap()
+                .layer,
+            Some(-2)
+        );
+        assert_eq!(
+            parse_power_tags([("power", "line"), ("layer", "+5")])
+                .unwrap()
+                .layer,
+            Some(5)
+        );
+        assert_eq!(
+            parse_power_tags([("power", "line"), ("layer", "6")])
+                .unwrap()
+                .layer,
+            None
+        );
+        assert_eq!(
+            parse_power_tags([("power", "line"), ("layer", "1.5")])
+                .unwrap()
+                .layer,
+            None
+        );
     }
 }

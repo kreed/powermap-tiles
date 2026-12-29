@@ -12,6 +12,7 @@ local power_line = osm2pgsql.define_table({
         { column = 'kind',           type = 'text', not_null = true },
         { column = 'line_subtype',   type = 'text' },
         { column = 'location',       type = 'text' },
+        { column = 'layer',          type = 'int4' },
         { column = 'construction',   type = 'bool', not_null = true },
         { column = 'disused',        type = 'bool', not_null = true },
         { column = 'normally_open',  type = 'bool', not_null = true },
@@ -157,6 +158,18 @@ local function trim(s)
         return nil
     end
     return r
+end
+
+local function parse_layer(raw)
+    local s = trim(raw)
+    if not s or not s:match('^[+-]?%d+$') then
+        return nil
+    end
+    local n = tonumber(s)
+    if not n or n < -5 or n > 5 then
+        return nil
+    end
+    return n
 end
 
 local function normalize_kind(raw)
@@ -501,6 +514,7 @@ function osm2pgsql.process_way(object)
             kind = kind,
             line_subtype = trim(object.tags.line),
             location = trim(object.tags.location),
+            layer = parse_layer(object.tags.layer),
             construction = construction,
             disused = disused,
             normally_open = is_non_bridging_line(object.tags),

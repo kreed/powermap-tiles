@@ -95,7 +95,9 @@ BEGIN
     SELECT ST_AsMVT(q, 'power-line', 8192, 'geom') INTO mvt
     FROM (
         SELECT
-            l.osm_id, l.kind, l.line_subtype, l.location, l.construction, l.disused,
+            l.osm_id, l.kind, l.line_subtype, l.location, l.layer,
+            power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer) AS z_tier,
+            l.construction, l.disused,
             l.max_voltage, l.voltages[1] AS voltage1, l.voltages[2] AS voltage2,
             l.voltages[3] AS voltage3, l.voltages[4] AS voltage4,
             cardinality(l.voltages) AS voltage_count,
@@ -230,7 +232,7 @@ BEGIN
             SELECT
                 p.osm_type, p.osm_id, p.kind, p.substation, p.compensator,
                 p.switch, p.transformer, p.rating,
-                ang.angle,
+                ctx.angle, ctx.min_tier, ctx.max_tier,
                 p.location, p.construction, p.disused,
                 p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
                 CASE
@@ -257,10 +259,10 @@ BEGIN
                 ST_AsMVTGeom(p.geom, bounds, 8192, 256, true) AS geom
             FROM filtered p
             LEFT JOIN LATERAL (
-                SELECT power_line_azimuth_at(c.geom, p.geom) AS angle
-                FROM (
+                WITH candidates AS (
                     SELECT
                         l.geom,
+                        power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer) AS z_tier,
                         ST_DWithin(ST_Points(l.geom), p.geom, 0.001) AS is_vertex,
                         (COALESCE(l.location, '') = 'underground') AS is_ug,
                         CASE l.line_subtype
@@ -271,19 +273,28 @@ BEGIN
                         ST_Distance(l.geom, p.geom) AS dist
                     FROM power_line l
                     WHERE z >= 13
-                      AND p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
+                      AND p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator', 'converter')
                       AND l.kind <> 'portal'
                       AND ST_DWithin(l.geom, p.geom, 2.0)
                       AND ST_Length(l.geom) > 0
-                ) c
-                WHERE c.is_vertex OR c.is_ug = (COALESCE(p.location, '') = 'underground')
-                ORDER BY
-                    (NOT c.is_vertex) ASC,
-                    (c.is_ug <> (COALESCE(p.location, '') = 'underground')) ASC,
-                    c.subtype_rank ASC,
-                    c.dist ASC
-                LIMIT 1
-            ) ang ON true
+                )
+                SELECT
+                    (
+                        SELECT power_line_azimuth_at(c.geom, p.geom)
+                        FROM candidates c
+                        WHERE p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
+                          AND (c.is_vertex OR c.is_ug = (COALESCE(p.location, '') = 'underground'))
+                        ORDER BY
+                            (NOT c.is_vertex) ASC,
+                            (c.is_ug <> (COALESCE(p.location, '') = 'underground')) ASC,
+                            c.subtype_rank ASC,
+                            c.dist ASC
+                        LIMIT 1
+                    ) AS angle,
+                    MIN(c.z_tier) FILTER (WHERE c.is_vertex) AS min_tier,
+                    MAX(c.z_tier) FILTER (WHERE c.is_vertex) AS max_tier
+                FROM candidates c
+            ) ctx ON true
             LEFT JOIN power_grid_membership g
                 ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
             LEFT JOIN power_grid_stats gs
@@ -306,6 +317,8 @@ BEGIN
             NULL::text AS transformer,
             NULL::text AS rating,
             NULL::integer AS angle,
+            NULL::integer AS min_tier,
+            NULL::integer AS max_tier,
             l.location,
             l.construction,
             l.disused,
@@ -501,6 +514,8 @@ BEGIN
             array_agg(DISTINCT l.osm_id) AS way_ids,
             bool_or(l.line_subtype = 'busbar') AS on_busbar,
             bool_or(l.line_subtype IN ('busbar', 'bay')) AS has_sub_line,
+            MIN(power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer)) AS min_tier,
+            MAX(power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer)) AS max_tier,
             MAX(l.max_voltage) AS max_voltage,
             bool_or(l.is_dc) AS is_dc,
             bool_and(l.disused) AS disused,
@@ -556,6 +571,8 @@ BEGIN
     FROM (
         SELECT
             j.on_busbar,
+            j.min_tier,
+            j.max_tier,
             j.construction,
             j.disused,
             j.max_voltage,
@@ -571,7 +588,7 @@ BEGIN
         CROSS JOIN LATERAL unnest(j.way_ids) AS wid
         LEFT JOIN way_meta wm
             ON wm.osm_id = wid
-        GROUP BY j.gpt, j.on_busbar, j.construction, j.disused, j.max_voltage, j.is_dc
+        GROUP BY j.gpt, j.on_busbar, j.min_tier, j.max_tier, j.construction, j.disused, j.max_voltage, j.is_dc
     ) q
     WHERE q.geom IS NOT NULL;
 
