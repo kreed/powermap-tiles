@@ -54,6 +54,29 @@ pub fn format_voltage_pretty(volts: i32) -> String {
     }
 }
 
+pub fn format_voltages_pretty(voltages: impl IntoIterator<Item = i32>) -> Option<String> {
+    let mut vals: Vec<i32> = voltages.into_iter().filter(|&v| v > 0).collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable_by(|a, b| b.cmp(a));
+    vals.dedup();
+    Some(
+        vals.into_iter()
+            .map(format_voltage_pretty)
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+fn push_line_voltages(dst: &mut Vec<i32>, line: &LineInput) {
+    if !line.voltages.is_empty() {
+        dst.extend(line.voltages.iter().copied());
+    } else if let Some(v) = line.max_voltage {
+        dst.push(v);
+    }
+}
+
 fn merge_bbox(acc: &mut Option<[f64; 4]>, b: [f64; 4]) {
     if b == [0.0, 0.0, 0.0, 0.0] {
         return;
@@ -349,12 +372,14 @@ impl<'a> Stage1Ctx<'a> {
             let mut anchor_osm_id = i64::MAX;
             let mut way_ids_present = Vec::with_capacity(member_line_indices.len());
 
+            let mut member_voltages = Vec::new();
             for &li in &member_line_indices {
                 let l = &self.lines[li];
                 length_km += l.length_km;
                 if max_voltage.is_none() || l.max_voltage > max_voltage {
                     max_voltage = max_voltage.or(l.max_voltage);
                 }
+                push_line_voltages(&mut member_voltages, l);
                 merge_bbox(&mut bbox, l.bbox);
                 lat_sum += l.lat;
                 lon_sum += l.lon;
@@ -399,6 +424,7 @@ impl<'a> Stage1Ctx<'a> {
             let voltage_pretty = mc
                 .voltage_pretty
                 .clone()
+                .or_else(|| format_voltages_pretty(member_voltages))
                 .or_else(|| max_voltage.map(format_voltage_pretty));
 
             let cidx = self.circuits.len();
@@ -671,6 +697,7 @@ impl<'a> Stage1Ctx<'a> {
                 let mut way_runs_list = Vec::with_capacity(rlist.len());
                 let mut freqs = Vec::with_capacity(rlist.len());
                 let mut freq_raw: Option<String> = None;
+                let mut island_voltages = Vec::new();
 
                 for &ridx in &rlist {
                     self.runs[ridx].circuit_id = Some(cid);
@@ -678,6 +705,7 @@ impl<'a> Stage1Ctx<'a> {
                     let l = &self.lines[li];
                     let total_runs = self.line_run_range[li].1 - self.line_run_range[li].0;
                     length_km += l.length_km / total_runs.max(1) as f64;
+                    push_line_voltages(&mut island_voltages, l);
                     merge_bbox(&mut bbox, l.bbox);
                     way_ids_set.push(l.osm_id);
                     way_runs_list.push((li, self.runs[ridx].run_idx));
@@ -691,9 +719,9 @@ impl<'a> Stage1Ctx<'a> {
 
                 let (eff_freq, _) = merge_freq(freqs);
                 let max_voltage = island_max_v.or(sub.max_voltage);
-                let voltage_pretty = max_voltage
-                    .map(format_voltage_pretty)
-                    .or_else(|| sub.voltage_pretty.clone());
+                let voltage_pretty = format_voltages_pretty(island_voltages)
+                    .or_else(|| sub.voltage_pretty.clone())
+                    .or_else(|| max_voltage.map(format_voltage_pretty));
                 let anchor_li = self.runs[rlist[0]].line_idx;
                 let anchor_is_split =
                     (self.line_run_range[anchor_li].1 - self.line_run_range[anchor_li].0) > 1;
@@ -843,6 +871,7 @@ impl<'a> Stage1Ctx<'a> {
 
             let mut length_km = 0.0;
             let mut max_voltage: Option<i32> = None;
+            let mut comp_voltages = Vec::new();
             let mut bbox: Option<[f64; 4]> = None;
             let mut lat_sum = 0.0;
             let mut lon_sum = 0.0;
@@ -862,6 +891,7 @@ impl<'a> Stage1Ctx<'a> {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
                 };
+                push_line_voltages(&mut comp_voltages, l);
                 merge_bbox(&mut bbox, l.bbox);
                 lat_sum += l.lat;
                 lon_sum += l.lon;
@@ -928,7 +958,8 @@ impl<'a> Stage1Ctx<'a> {
                 bus_index: None,
                 bus_count: None,
                 max_voltage,
-                voltage_pretty: max_voltage.map(format_voltage_pretty),
+                voltage_pretty: format_voltages_pretty(comp_voltages)
+                    .or_else(|| max_voltage.map(format_voltage_pretty)),
                 freq: eff_freq,
                 frequency_raw: freq_raw,
                 is_dc: false,
@@ -1089,6 +1120,14 @@ impl<'a> Stage1Ctx<'a> {
                 let voltage_pretty = sub
                     .voltage_pretty
                     .clone()
+                    .or_else(|| {
+                        format_voltages_pretty(
+                            incident_cids
+                                .iter()
+                                .filter_map(|cid| self.circuit_id_to_idx.get(cid))
+                                .filter_map(|&ci| self.circuits[ci].max_voltage),
+                        )
+                    })
                     .or_else(|| max_voltage.map(format_voltage_pretty));
 
                 let cidx = self.circuits.len();
@@ -1415,6 +1454,7 @@ mod tests {
     fn make_line(osm_id: i64, max_voltage: Option<i32>, nodes: &[i64]) -> LineInput {
         LineInput {
             osm_id,
+            voltages: max_voltage.into_iter().collect(),
             max_voltage,
             voltage_pretty: max_voltage.map(format_voltage_pretty),
             freq: LineFreq::Hz60,
@@ -1644,5 +1684,64 @@ mod tests {
         assert_eq!(syn[0].anomalies.len(), 1);
         assert_eq!(syn[0].anomalies[0].node_id, 50);
         assert_eq!(syn[0].anomalies[0].kind, AnomalyKind::UnmarkedCrossing);
+    }
+
+    #[test]
+    fn fine_bus_and_synthetic_circuit_report_all_distinct_voltages_descending() {
+        let mut bus_345 = make_line(100, Some(345_000), &[10, 11]);
+        bus_345.line_subtype = Some("busbar".to_owned());
+        bus_345.in_substation = Some(('R', 9001));
+
+        let mut bay_multi = make_line(101, Some(230_000), &[11, 12]);
+        bay_multi.voltages = vec![230_000, 115_000];
+        bay_multi.line_subtype = Some("bay".to_owned());
+        bay_multi.in_substation = Some(('R', 9001));
+
+        let mut ext_a = make_line(201, Some(230_000), &[20, 21]);
+        ext_a.voltages = vec![230_000];
+        let mut ext_b = make_line(202, Some(115_000), &[21, 22]);
+        ext_b.voltages = vec![115_000];
+
+        let subs = vec![SubstationInput {
+            osm_type: 'R',
+            osm_id: 9001,
+            name: Some("Multi-Voltage Sub".to_owned()),
+            max_voltage: Some(345_000),
+            voltage_pretty: Some("345 kV; 230 kV; 115 kV".to_owned()),
+            lat: 47.92,
+            lon: -122.10,
+            bbox: [-122.11, 47.91, -122.09, 47.93],
+            mode: SubstationMode::Fine {
+                has_barriers: false,
+            },
+            way_ends: vec![],
+        }];
+
+        let out = solve_circuits(
+            &[bus_345, bay_multi, ext_a, ext_b],
+            &HashMap::new(),
+            &HashSet::new(),
+            &subs,
+            &[],
+        );
+
+        let bus = out
+            .circuits
+            .iter()
+            .find(|c| c.kind == SolvedCircuitKind::SyntheticBusFine)
+            .expect("expected 1 fine bus");
+        assert_eq!(bus.max_voltage, Some(345_000));
+        assert_eq!(
+            bus.voltage_pretty.as_deref(),
+            Some("345 kV; 230 kV; 115 kV")
+        );
+
+        let ext = out
+            .circuits
+            .iter()
+            .find(|c| c.kind == SolvedCircuitKind::SyntheticCircuit)
+            .expect("expected 1 synthetic circuit");
+        assert_eq!(ext.max_voltage, Some(230_000));
+        assert_eq!(ext.voltage_pretty.as_deref(), Some("230 kV; 115 kV"));
     }
 }

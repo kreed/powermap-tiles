@@ -1242,6 +1242,7 @@ mod tests {
     fn make_line(osm_id: i64, lat: f64, lon: f64, nodes: &[i64]) -> LineInput {
         LineInput {
             osm_id,
+            voltages: vec![345_000],
             max_voltage: Some(345_000),
             voltage_pretty: Some(format_voltage_pretty(345_000)),
             freq: LineFreq::Hz60,

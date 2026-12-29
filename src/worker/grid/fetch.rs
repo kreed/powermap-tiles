@@ -49,10 +49,17 @@ pub(crate) async fn fetch_circuit_graph_scoped(
         fetch_barrier_and_crossing_nodes(conn, has_slim_ways).await?;
     let (substations, fine_types, fine_ids) = fetch_substations(conn, scope).await?;
 
-    // Materialize `tmp_fine_subs` for tagging internal busbar/bay ways with `in_substation`.
+    // Materialize `tmp_fine_subs` for tagging internal busbar/bay ways and
+    // substation-contained ties (including across multipolygon yards / holes)
+    // with `in_substation`.
     sqlx::query(
         "CREATE TEMP TABLE tmp_fine_subs AS
-         SELECT p.osm_type, p.osm_id, p.geom, ST_Area(p.geom) AS area
+         SELECT
+             p.osm_type,
+             p.osm_id,
+             p.geom,
+             ST_Buffer(ST_ConvexHull(p.geom), 30) AS hull_geom,
+             ST_Area(p.geom) AS area
          FROM unnest($1::text[], $2::bigint[]) AS f(osm_type, osm_id)
          JOIN power_polygon p
            ON p.osm_type = f.osm_type::char(1) AND p.osm_id = f.osm_id",
@@ -572,6 +579,7 @@ async fn fetch_lines(
     let sql = format!(
         "SELECT
              l.osm_id,
+             l.voltages,
              l.max_voltage,
              l.voltage_pretty,
              l.frequency,
@@ -595,7 +603,15 @@ async fn fetch_lines(
              SELECT f.osm_type::text AS sub_type, f.osm_id AS sub_id
              FROM tmp_fine_subs f
              WHERE ST_Intersects(f.geom, l.geom)
-               AND (COALESCE(l.line_subtype, '') IN ('busbar', 'bay') OR ST_Covers(f.geom, l.geom))
+               AND (
+                   COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
+                   OR ST_Covers(f.geom, l.geom)
+                   OR (
+                       ST_Covers(f.geom, ST_StartPoint(l.geom))
+                       AND ST_Covers(f.geom, ST_EndPoint(l.geom))
+                       AND ST_Covers(f.hull_geom, l.geom)
+                   )
+               )
              ORDER BY f.area ASC
              LIMIT 1
          ) fs ON true
@@ -636,6 +652,7 @@ async fn fetch_lines(
         };
         lines.push(LineInput {
             osm_id: r.get("osm_id"),
+            voltages: r.get::<Option<Vec<i32>>, _>("voltages").unwrap_or_default(),
             max_voltage: r.get("max_voltage"),
             voltage_pretty: r.get("voltage_pretty"),
             freq,

@@ -1417,6 +1417,7 @@ mod tests {
         let lines = vec![
             LineInput {
                 osm_id: 10,
+                voltages: vec![230_000],
                 max_voltage: Some(230_000),
                 voltage_pretty: Some("230 kV".to_owned()),
                 freq: LineFreq::Hz60,
@@ -1433,6 +1434,7 @@ mod tests {
             },
             LineInput {
                 osm_id: 20,
+                voltages: vec![230_000],
                 max_voltage: Some(230_000),
                 voltage_pretty: Some("230 kV".to_owned()),
                 freq: LineFreq::Hz60,
