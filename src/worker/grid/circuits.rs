@@ -196,11 +196,12 @@ struct Stage1Ctx<'a> {
     members: Vec<SolvedCircuitMember>,
     edges: Vec<SolvedCircuitEdge>,
     seen_edges: HashSet<(i64, i64, CircuitLinkKind, i64)>,
+    solved_substations: Vec<SolvedSubstation>,
 
-    // Mapped-circuit way coverage
+    // Mapped-circuit & open-circuit way coverage
     line_active_mapped: Vec<Vec<i64>>,
     line_active_dc_mapped: Vec<Vec<i64>>,
-    line_open_ac_mapped: Vec<Vec<i64>>,
+    line_open_ac: Vec<Vec<i64>>,
     line_has_open_mapped: Vec<bool>,
     line_all_mapped_circuits: Vec<Vec<i64>>,
     line_is_multi_mapped: Vec<bool>,
@@ -259,9 +260,10 @@ impl<'a> Stage1Ctx<'a> {
             members: Vec::new(),
             edges: Vec::new(),
             seen_edges: HashSet::new(),
+            solved_substations: Vec::with_capacity(substations.len()),
             line_active_mapped: vec![Vec::new(); n],
             line_active_dc_mapped: vec![Vec::new(); n],
-            line_open_ac_mapped: vec![Vec::new(); n],
+            line_open_ac: vec![Vec::new(); n],
             line_has_open_mapped: vec![false; n],
             line_all_mapped_circuits: vec![Vec::new(); n],
             line_is_multi_mapped: vec![false; n],
@@ -452,6 +454,7 @@ impl<'a> Stage1Ctx<'a> {
                 frequency_raw: mc.frequency_raw.clone(),
                 is_dc: mc.is_dc || eff_freq == LineFreq::Dc,
                 length_km: (length_km * 10.0).round() / 10.0,
+                effective_km: 0.0,
                 lat,
                 lon,
                 bbox: bbox.unwrap_or([lon, lat, lon, lat]),
@@ -476,7 +479,7 @@ impl<'a> Stage1Ctx<'a> {
                 if eligible_bulk_ac {
                     if normally_open {
                         self.line_has_open_mapped[li] = true;
-                        self.line_open_ac_mapped[li].push(mc.osm_id);
+                        self.line_open_ac[li].push(mc.osm_id);
                     } else {
                         self.line_active_mapped[li].push(mc.osm_id);
                     }
@@ -526,6 +529,7 @@ impl<'a> Stage1Ctx<'a> {
             if !self.line_active_mapped[idx].is_empty()
                 || !self.line_active_dc_mapped[idx].is_empty()
                 || self.line_has_open_mapped[idx]
+                || l.normally_open
             {
                 continue;
             }
@@ -636,9 +640,9 @@ impl<'a> Stage1Ctx<'a> {
         }
 
         for sub in self.substations {
-            let SubstationMode::Fine { has_barriers } = sub.mode else {
+            if sub.detail != SubstationDetail::Detailed || sub.role == SubstationRole::Transition {
                 continue;
-            };
+            }
             let Some(sub_run_indices) = self.fine_sub_runs.get(&(sub.osm_type, sub.osm_id)) else {
                 continue;
             };
@@ -705,10 +709,10 @@ impl<'a> Stage1Ctx<'a> {
             });
 
             let bus_count = i32::try_from(island_list.len()).unwrap_or(i32::MAX);
-            let mode_reason = if has_barriers {
-                SubstationModeReason::InternalWiringWithBarriers
-            } else {
-                SubstationModeReason::InternalWiring
+            let mode_reason = match (sub.has_internal_wiring, sub.has_barriers) {
+                (true, true) => SubstationModeReason::InternalWiringWithBarriers,
+                (false, true) => SubstationModeReason::BarriersPresent,
+                _ => SubstationModeReason::InternalWiring,
             };
 
             for (bus_pos, (island_max_v, anchor_way, anchor_run, rlist)) in
@@ -775,6 +779,7 @@ impl<'a> Stage1Ctx<'a> {
                     frequency_raw: freq_raw,
                     is_dc: false,
                     length_km: (length_km * 10.0).round() / 10.0,
+                    effective_km: 0.0,
                     lat: sub.lat,
                     lon: sub.lon,
                     bbox: bbox.unwrap_or(sub.bbox),
@@ -996,6 +1001,7 @@ impl<'a> Stage1Ctx<'a> {
                 frequency_raw: freq_raw,
                 is_dc: false,
                 length_km: (length_km * 10.0).round() / 10.0,
+                effective_km: 0.0,
                 lat,
                 lon,
                 bbox: bbox.unwrap_or([lon, lat, lon, lat]),
@@ -1191,6 +1197,7 @@ impl<'a> Stage1Ctx<'a> {
                 frequency_raw: Some("0".to_owned()),
                 is_dc: true,
                 length_km: (length_km * 10.0).round() / 10.0,
+                effective_km: 0.0,
                 lat,
                 lon,
                 bbox: bbox.unwrap_or([lon, lat, lon, lat]),
@@ -1199,6 +1206,162 @@ impl<'a> Stage1Ctx<'a> {
                 anchor_is_split,
                 way_ids: way_ids_set,
                 way_runs: way_runs_list,
+                anomalies: Vec::new(),
+            });
+            self.circuit_id_to_idx.insert(cid, cidx);
+        }
+    }
+
+    /// Pass 4c: Synthesize unmapped `normally_open=yes` bulk AC ways as
+    /// `SyntheticCircuit { normally_open: true, open_reason: Some(TaggedOpen) }`
+    /// so they emit `OpenTie` boundary edges and appear under `Not connected` in
+    /// Substation Connectivity just like mapped open circuits.
+    fn synthesize_open_circuits(&mut self) {
+        let open_line_indices: Vec<usize> = (0..self.lines.len())
+            .filter(|&li| {
+                let l = &self.lines[li];
+                l.normally_open
+                    && !l.is_dc
+                    && l.in_substation.is_none()
+                    && !matches!(l.freq, LineFreq::Traction | LineFreq::Mixed)
+                    && l.max_voltage.is_some_and(|v| v >= CORE_MIN_VOLTAGE)
+                    && self.line_all_mapped_circuits[li].is_empty()
+            })
+            .collect();
+        if open_line_indices.is_empty() {
+            return;
+        }
+
+        let mut dsu = Dsu::new(open_line_indices.len());
+        let mut node_to_local: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (local_i, &li) in open_line_indices.iter().enumerate() {
+            for &nid in &self.lines[li].nodes {
+                if !self.crossing_nodes.contains(&nid) && !self.sub_terminal_nodes.contains(&nid) {
+                    node_to_local.entry(nid).or_default().push(local_i);
+                }
+            }
+        }
+        for mut inc in node_to_local.into_values() {
+            inc.sort_unstable();
+            inc.dedup();
+            if inc.len() < 2 {
+                continue;
+            }
+            let first = inc[0];
+            for &other in &inc[1..] {
+                dsu.union(first, other);
+            }
+        }
+
+        let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (local_i, &li) in open_line_indices.iter().enumerate() {
+            comps.entry(dsu.find(local_i)).or_default().push(li);
+        }
+        let mut comp_list: Vec<Vec<usize>> = comps.into_values().collect();
+        for llist in &mut comp_list {
+            llist.sort_unstable_by_key(|&li| self.lines[li].osm_id);
+        }
+        comp_list.sort_by_key(|llist| self.lines[llist[0]].osm_id);
+
+        for llist in comp_list {
+            let anchor_way = self.lines[llist[0]].osm_id;
+            let cid = alloc_synthetic_id(&mut self.used_ids, 4, 'W', anchor_way, 0);
+
+            let mut length_km = 0.0;
+            let mut max_voltage: Option<i32> = None;
+            let mut comp_voltages = Vec::new();
+            let mut bbox: Option<[f64; 4]> = None;
+            let mut lat_sum = 0.0;
+            let mut lon_sum = 0.0;
+            let mut way_ids_set = Vec::with_capacity(llist.len());
+            let mut freqs = Vec::with_capacity(llist.len());
+            let mut freq_raw: Option<String> = None;
+            let mut touched_sub_indices = Vec::new();
+
+            for &li in &llist {
+                let l = &self.lines[li];
+                length_km += l.length_km;
+                max_voltage = match (max_voltage, l.max_voltage) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                push_line_voltages(&mut comp_voltages, l);
+                merge_bbox(&mut bbox, l.bbox);
+                lat_sum += l.lat;
+                lon_sum += l.lon;
+                way_ids_set.push(l.osm_id);
+                freqs.push(l.freq);
+                if freq_raw.is_none() {
+                    freq_raw = l.frequency_raw.clone();
+                }
+                self.line_open_ac[li].push(cid);
+                self.members.push(SolvedCircuitMember {
+                    circuit_id: cid,
+                    member_kind: 'L',
+                    osm_type: 'W',
+                    osm_id: l.osm_id,
+                    part_idx: -1,
+                });
+                if let Some(slist) = self.way_end_subs.get(&(li, true)) {
+                    touched_sub_indices.extend(slist.iter().copied());
+                }
+                if let Some(slist) = self.way_end_subs.get(&(li, false)) {
+                    touched_sub_indices.extend(slist.iter().copied());
+                }
+            }
+            touched_sub_indices.sort_unstable();
+            touched_sub_indices.dedup();
+
+            let mut sub_names = Vec::new();
+            for sidx in &touched_sub_indices {
+                let s = &self.substations[*sidx];
+                if let Some(ref name) = s.name
+                    && !name.is_empty()
+                    && !sub_names.contains(name)
+                {
+                    sub_names.push(name.clone());
+                }
+                self.members.push(SolvedCircuitMember {
+                    circuit_id: cid,
+                    member_kind: 'S',
+                    osm_type: s.osm_type,
+                    osm_id: s.osm_id,
+                    part_idx: -1,
+                });
+            }
+            sub_names.sort();
+
+            let (eff_freq, _) = merge_freq(freqs);
+            let lat = lat_sum / llist.len() as f64;
+            let lon = lon_sum / llist.len() as f64;
+            let cidx = self.circuits.len();
+            self.circuits.push(SolvedCircuit {
+                circuit_id: cid,
+                kind: SolvedCircuitKind::SyntheticCircuit,
+                mode_reason: None,
+                normally_open: true,
+                open_reason: Some(OpenReason::TaggedOpen),
+                open_via_node_id: None,
+                substation_osm_type: None,
+                substation_osm_id: None,
+                bus_index: None,
+                bus_count: None,
+                max_voltage,
+                voltage_pretty: format_voltages_pretty(comp_voltages)
+                    .or_else(|| max_voltage.map(format_voltage_pretty)),
+                freq: eff_freq,
+                frequency_raw: freq_raw,
+                is_dc: false,
+                length_km: (length_km * 10.0).round() / 10.0,
+                effective_km: 0.0,
+                lat,
+                lon,
+                bbox: bbox.unwrap_or([lon, lat, lon, lat]),
+                substation_names: sub_names,
+                anchor_osm_id: anchor_way,
+                anchor_is_split: false,
+                way_ids: way_ids_set,
+                way_runs: Vec::new(),
                 anomalies: Vec::new(),
             });
             self.circuit_id_to_idx.insert(cid, cidx);
@@ -1338,8 +1501,8 @@ impl<'a> Stage1Ctx<'a> {
         out
     }
 
-    /// Pass 5: Synthesize coarse substation buses (`synthetic_bus_coarse`) +
-    /// endpoint edges (and bridge DC segments across `substation=transition`).
+    /// Pass 5: Record orthogonal substation provenance (`SolvedSubstation`) and
+    /// synthesize coarse substation buses (`synthetic_bus_coarse`) + endpoint edges.
     fn synthesize_coarse_substation_buses(&mut self) {
         for sub in self.substations {
             let mut incident_cids: Vec<i64> = Vec::new();
@@ -1348,7 +1511,8 @@ impl<'a> Stage1Ctx<'a> {
                     incident_cids.extend(self.circuits_at_way_end(li, is_start));
                 }
             }
-            if let SubstationMode::Fine { .. } = sub.mode
+            if sub.detail == SubstationDetail::Detailed
+                && sub.role != SubstationRole::Transition
                 && let Some(sub_runs) = self.fine_sub_runs.get(&(sub.osm_type, sub.osm_id))
             {
                 for &ri in sub_runs {
@@ -1359,40 +1523,32 @@ impl<'a> Stage1Ctx<'a> {
             }
             incident_cids.sort_unstable();
             incident_cids.dedup();
-            if incident_cids.is_empty() {
-                continue;
-            }
 
-            // Transition substations bridge DC overhead ↔ cable segments, never AC.
+            // Transition stations are passive overhead↔cable pass-throughs for both
+            // AC and DC — never spatially bus separate circuits together.
             if sub.role == SubstationRole::Transition {
-                let dc_cids: Vec<i64> = incident_cids
-                    .iter()
-                    .copied()
-                    .filter(|cid| {
-                        self.circuit_id_to_idx.get(cid).is_some_and(|&ci| {
-                            self.circuits[ci].is_dc && !self.circuits[ci].normally_open
-                        })
-                    })
-                    .collect();
-                if dc_cids.len() >= 2 {
-                    let hub = dc_cids[0];
-                    for &other in &dc_cids[1..] {
-                        self.push_edge(
-                            hub,
-                            other,
-                            CircuitLinkKind::SubstationEndpoint,
-                            Some(sub.osm_type),
-                            sub.osm_id,
-                            5,
-                        );
-                    }
-                }
+                self.solved_substations.push(SolvedSubstation {
+                    osm_type: sub.osm_type,
+                    osm_id: sub.osm_id,
+                    role: SubstationRole::Transition,
+                    detail: sub.detail,
+                    note: None,
+                });
                 continue;
             }
 
-            // Opaque converter substations never form AC buses or AC memberships;
-            // their AC↔DC and back-to-back AC↔AC boundary edges are emitted in Pass 7.
-            if matches!(sub.role, SubstationRole::Converter { opaque: true }) {
+            // Coarse converter substations never form AC buses; their AC↔DC and
+            // back-to-back AC↔AC boundary edges are emitted in Pass 7.
+            if sub.role == SubstationRole::Converter && sub.detail == SubstationDetail::Coarse {
+                self.solved_substations.push(SolvedSubstation {
+                    osm_type: sub.osm_type,
+                    osm_id: sub.osm_id,
+                    role: SubstationRole::Converter,
+                    detail: SubstationDetail::Coarse,
+                    note: sub
+                        .inferred_converter
+                        .then_some(SubstationSolverNote::InferredConverter),
+                });
                 continue;
             }
 
@@ -1405,128 +1561,183 @@ impl<'a> Stage1Ctx<'a> {
                         .is_some_and(|&ci| self.circuits[ci].is_active_ac())
                 })
                 .collect();
-            if ac_incident_cids.is_empty() {
+
+            if sub.detail == SubstationDetail::Detailed {
+                let note = match (sub.has_internal_wiring, sub.has_barriers) {
+                    (true, true) => Some(SubstationSolverNote::InternalWiringWithBarriers),
+                    (false, true) => Some(SubstationSolverNote::BarriersPresent),
+                    (true, false) => Some(SubstationSolverNote::InternalWiring),
+                    (false, false) => None,
+                };
+                self.solved_substations.push(SolvedSubstation {
+                    osm_type: sub.osm_type,
+                    osm_id: sub.osm_id,
+                    role: sub.role,
+                    detail: SubstationDetail::Detailed,
+                    note,
+                });
+                if !ac_incident_cids.is_empty() {
+                    self.substation_incident_circuits
+                        .insert((sub.osm_type, sub.osm_id), ac_incident_cids);
+                }
                 continue;
             }
 
-            if sub.mode == SubstationMode::Coarse {
-                if ac_incident_cids.len() >= 2
-                    && has_freq_conflict_iter(
-                        ac_incident_cids
-                            .iter()
-                            .filter_map(|cid| self.circuit_id_to_idx.get(cid))
-                            .map(|&ci| self.circuits[ci].freq),
-                    )
-                {
-                    self.freq_blocked_subs += 1;
-                    continue;
-                }
-
-                let bus_cid =
-                    alloc_synthetic_id(&mut self.used_ids, 3, sub.osm_type, sub.osm_id, 0);
-                let (eff_freq, _) = merge_freq(
+            // Standard · Coarse substation
+            if ac_incident_cids.len() >= 2
+                && has_freq_conflict_iter(
                     ac_incident_cids
                         .iter()
                         .filter_map(|cid| self.circuit_id_to_idx.get(cid))
                         .map(|&ci| self.circuits[ci].freq),
-                );
-                let max_voltage = sub.max_voltage.or_else(|| {
-                    ac_incident_cids
-                        .iter()
-                        .filter_map(|cid| self.circuit_id_to_idx.get(cid))
-                        .filter_map(|&ci| self.circuits[ci].max_voltage)
-                        .max()
-                });
-                let voltage_pretty = sub
-                    .voltage_pretty
-                    .clone()
-                    .or_else(|| {
-                        format_voltages_pretty(
-                            ac_incident_cids
-                                .iter()
-                                .filter_map(|cid| self.circuit_id_to_idx.get(cid))
-                                .filter_map(|&ci| self.circuits[ci].max_voltage),
-                        )
-                    })
-                    .or_else(|| max_voltage.map(format_voltage_pretty));
-
-                let cidx = self.circuits.len();
-                self.circuits.push(SolvedCircuit {
-                    circuit_id: bus_cid,
-                    kind: SolvedCircuitKind::SyntheticBusCoarse,
-                    mode_reason: Some(SubstationModeReason::NoInternalWiring),
-                    normally_open: false,
-                    open_reason: None,
-                    open_via_node_id: None,
-                    substation_osm_type: Some(sub.osm_type),
-                    substation_osm_id: Some(sub.osm_id),
-                    bus_index: Some(1),
-                    bus_count: Some(1),
-                    max_voltage,
-                    voltage_pretty,
-                    freq: eff_freq,
-                    frequency_raw: None,
-                    is_dc: false,
-                    length_km: 0.0,
-                    lat: sub.lat,
-                    lon: sub.lon,
-                    bbox: sub.bbox,
-                    substation_names: sub.name.clone().into_iter().collect(),
-                    anchor_osm_id: sub.osm_id,
-                    anchor_is_split: false,
-                    way_ids: Vec::new(),
-                    way_runs: Vec::new(),
-                    anomalies: Vec::new(),
-                });
-                self.circuit_id_to_idx.insert(bus_cid, cidx);
-                self.members.push(SolvedCircuitMember {
-                    circuit_id: bus_cid,
-                    member_kind: 'S',
+                )
+            {
+                self.freq_blocked_subs += 1;
+                self.solved_substations.push(SolvedSubstation {
                     osm_type: sub.osm_type,
                     osm_id: sub.osm_id,
-                    part_idx: -1,
+                    role: SubstationRole::Standard,
+                    detail: SubstationDetail::Coarse,
+                    note: Some(SubstationSolverNote::FrequencyConflict),
                 });
-
-                for &other_cid in &ac_incident_cids {
-                    self.push_edge(
-                        bus_cid,
-                        other_cid,
-                        CircuitLinkKind::SubstationEndpoint,
-                        Some(sub.osm_type),
-                        sub.osm_id,
-                        1,
-                    );
-                }
-                self.coarse_bus_members
-                    .insert(bus_cid, ac_incident_cids.iter().copied().collect());
-                for &(wid, is_start) in &sub.way_ends {
-                    if let Some(&li) = self.way_to_idx.get(&wid) {
-                        if self.lines[li].is_dc {
-                            continue;
-                        }
-                        let nodes = &self.lines[li].nodes;
-                        let push_end = |at_start: bool, map: &mut HashMap<i64, Vec<i64>>| {
-                            let end_node = if at_start {
-                                nodes.first()
-                            } else {
-                                nodes.last()
-                            };
-                            if let Some(&nid) = end_node {
-                                map.entry(nid).or_default().push(bus_cid);
-                            }
-                        };
-                        match is_start {
-                            Some(true) => push_end(true, &mut self.coarse_sub_terminal_buses),
-                            Some(false) => push_end(false, &mut self.coarse_sub_terminal_buses),
-                            None => {
-                                push_end(true, &mut self.coarse_sub_terminal_buses);
-                                push_end(false, &mut self.coarse_sub_terminal_buses);
+                if ac_incident_cids.len() <= 12 {
+                    for i in 0..ac_incident_cids.len() {
+                        for j in (i + 1)..ac_incident_cids.len() {
+                            let fa =
+                                self.circuits[self.circuit_id_to_idx[&ac_incident_cids[i]]].freq;
+                            let fb =
+                                self.circuits[self.circuit_id_to_idx[&ac_incident_cids[j]]].freq;
+                            if fa.conflicts_with(fb) {
+                                self.push_edge(
+                                    ac_incident_cids[i],
+                                    ac_incident_cids[j],
+                                    CircuitLinkKind::FrequencyBarrier,
+                                    Some(sub.osm_type),
+                                    sub.osm_id,
+                                    0,
+                                );
                             }
                         }
                     }
                 }
-                ac_incident_cids.push(bus_cid);
+                continue;
             }
+
+            self.solved_substations.push(SolvedSubstation {
+                osm_type: sub.osm_type,
+                osm_id: sub.osm_id,
+                role: SubstationRole::Standard,
+                detail: SubstationDetail::Coarse,
+                note: None,
+            });
+            if ac_incident_cids.is_empty() {
+                continue;
+            }
+
+            let bus_cid = alloc_synthetic_id(&mut self.used_ids, 3, sub.osm_type, sub.osm_id, 0);
+            let (eff_freq, _) = merge_freq(
+                ac_incident_cids
+                    .iter()
+                    .filter_map(|cid| self.circuit_id_to_idx.get(cid))
+                    .map(|&ci| self.circuits[ci].freq),
+            );
+            let max_voltage = sub.max_voltage.or_else(|| {
+                ac_incident_cids
+                    .iter()
+                    .filter_map(|cid| self.circuit_id_to_idx.get(cid))
+                    .filter_map(|&ci| self.circuits[ci].max_voltage)
+                    .max()
+            });
+            let voltage_pretty = sub
+                .voltage_pretty
+                .clone()
+                .or_else(|| {
+                    format_voltages_pretty(
+                        ac_incident_cids
+                            .iter()
+                            .filter_map(|cid| self.circuit_id_to_idx.get(cid))
+                            .filter_map(|&ci| self.circuits[ci].max_voltage),
+                    )
+                })
+                .or_else(|| max_voltage.map(format_voltage_pretty));
+
+            let cidx = self.circuits.len();
+            self.circuits.push(SolvedCircuit {
+                circuit_id: bus_cid,
+                kind: SolvedCircuitKind::SyntheticBusCoarse,
+                mode_reason: Some(SubstationModeReason::NoInternalWiring),
+                normally_open: false,
+                open_reason: None,
+                open_via_node_id: None,
+                substation_osm_type: Some(sub.osm_type),
+                substation_osm_id: Some(sub.osm_id),
+                bus_index: Some(1),
+                bus_count: Some(1),
+                max_voltage,
+                voltage_pretty,
+                freq: eff_freq,
+                frequency_raw: None,
+                is_dc: false,
+                length_km: 0.0,
+                effective_km: 0.0,
+                lat: sub.lat,
+                lon: sub.lon,
+                bbox: sub.bbox,
+                substation_names: sub.name.clone().into_iter().collect(),
+                anchor_osm_id: sub.osm_id,
+                anchor_is_split: false,
+                way_ids: Vec::new(),
+                way_runs: Vec::new(),
+                anomalies: Vec::new(),
+            });
+            self.circuit_id_to_idx.insert(bus_cid, cidx);
+            self.members.push(SolvedCircuitMember {
+                circuit_id: bus_cid,
+                member_kind: 'S',
+                osm_type: sub.osm_type,
+                osm_id: sub.osm_id,
+                part_idx: -1,
+            });
+
+            for &other_cid in &ac_incident_cids {
+                self.push_edge(
+                    bus_cid,
+                    other_cid,
+                    CircuitLinkKind::SubstationEndpoint,
+                    Some(sub.osm_type),
+                    sub.osm_id,
+                    1,
+                );
+            }
+            self.coarse_bus_members
+                .insert(bus_cid, ac_incident_cids.iter().copied().collect());
+            for &(wid, is_start) in &sub.way_ends {
+                if let Some(&li) = self.way_to_idx.get(&wid) {
+                    if self.lines[li].is_dc || self.lines[li].normally_open {
+                        continue;
+                    }
+                    let nodes = &self.lines[li].nodes;
+                    let push_end = |at_start: bool, map: &mut HashMap<i64, Vec<i64>>| {
+                        let end_node = if at_start {
+                            nodes.first()
+                        } else {
+                            nodes.last()
+                        };
+                        if let Some(&nid) = end_node {
+                            map.entry(nid).or_default().push(bus_cid);
+                        }
+                    };
+                    match is_start {
+                        Some(true) => push_end(true, &mut self.coarse_sub_terminal_buses),
+                        Some(false) => push_end(false, &mut self.coarse_sub_terminal_buses),
+                        None => {
+                            push_end(true, &mut self.coarse_sub_terminal_buses);
+                            push_end(false, &mut self.coarse_sub_terminal_buses);
+                        }
+                    }
+                }
+            }
+            ac_incident_cids.push(bus_cid);
 
             self.substation_incident_circuits
                 .insert((sub.osm_type, sub.osm_id), ac_incident_cids);
@@ -1647,6 +1858,24 @@ impl<'a> Stage1Ctx<'a> {
                     .map(|&ci| self.circuits[ci].freq),
             ) {
                 self.freq_blocked_nodes += 1;
+                if distinct_cids.len() <= 12 {
+                    for i in 0..distinct_cids.len() {
+                        for j in (i + 1)..distinct_cids.len() {
+                            let fa = self.circuits[self.circuit_id_to_idx[&distinct_cids[i]]].freq;
+                            let fb = self.circuits[self.circuit_id_to_idx[&distinct_cids[j]]].freq;
+                            if fa.conflicts_with(fb) {
+                                self.push_edge(
+                                    distinct_cids[i],
+                                    distinct_cids[j],
+                                    CircuitLinkKind::FrequencyBarrier,
+                                    Some('N'),
+                                    nid,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -1704,7 +1933,7 @@ impl<'a> Stage1Ctx<'a> {
                         .or_default()
                         .extend(self.line_active_dc_mapped[li].iter().copied());
                 }
-            } else if !self.line_open_ac_mapped[li].is_empty() {
+            } else if !self.line_open_ac[li].is_empty() {
                 for &nid in &l.nodes {
                     if self.crossing_nodes.contains(&nid) {
                         continue;
@@ -1712,7 +1941,7 @@ impl<'a> Stage1Ctx<'a> {
                     node_open_ac
                         .entry(nid)
                         .or_default()
-                        .extend(self.line_open_ac_mapped[li].iter().copied());
+                        .extend(self.line_open_ac[li].iter().copied());
                 }
             } else {
                 // For unmapped ways split at a barrier node `pos`, the adjacent runs
@@ -1783,7 +2012,7 @@ impl<'a> Stage1Ctx<'a> {
                                 self.push_edge(
                                     ac[i],
                                     ac[j],
-                                    CircuitLinkKind::Tie,
+                                    CircuitLinkKind::AsyncTie,
                                     Some('N'),
                                     nid,
                                     0,
@@ -1799,7 +2028,7 @@ impl<'a> Stage1Ctx<'a> {
                                 self.push_edge(
                                     ac[i],
                                     ac[j],
-                                    CircuitLinkKind::Tie,
+                                    CircuitLinkKind::OpenTie,
                                     Some('N'),
                                     nid,
                                     0,
@@ -1813,12 +2042,13 @@ impl<'a> Stage1Ctx<'a> {
         }
 
         // 2. Converter substations (`SubstationRole::Converter`): link touching DC
-        //    circuits to touching AC circuits/buses (`dc_converter`), or emit `tie`
-        //    edges across opaque back-to-back converter stations with no DC lines.
+        //    circuits to touching AC circuits/buses (`dc_converter`), or emit `async_tie`
+        //    edges across coarse back-to-back converter stations with no DC lines.
         for sub in self.substations {
-            let SubstationRole::Converter { opaque } = sub.role else {
+            if sub.role != SubstationRole::Converter {
                 continue;
-            };
+            }
+            let is_coarse = sub.detail == SubstationDetail::Coarse;
             let mut ac = Vec::new();
             let mut dc = Vec::new();
             for &(wid, is_start) in &sub.way_ends {
@@ -1860,13 +2090,13 @@ impl<'a> Stage1Ctx<'a> {
                         );
                     }
                 }
-            } else if opaque && dc.is_empty() && ac.len() >= 2 && ac.len() <= 12 {
+            } else if is_coarse && dc.is_empty() && ac.len() >= 2 && ac.len() <= 12 {
                 for i in 0..ac.len() {
                     for j in (i + 1)..ac.len() {
                         self.push_edge(
                             ac[i],
                             ac[j],
-                            CircuitLinkKind::Tie,
+                            CircuitLinkKind::AsyncTie,
                             Some(sub.osm_type),
                             sub.osm_id,
                             0,
@@ -1876,8 +2106,8 @@ impl<'a> Stage1Ctx<'a> {
             }
         }
 
-        // 3. Normally-open AC mapped circuits touching active AC circuits/buses:
-        //    emit `tie` edges so open cross-border AC ties are visible in the graph.
+        // 3. Normally-open AC circuits (mapped OR synthetic) touching active AC
+        //    circuits/buses: emit `open_tie` edges so open AC ties are visible.
         let mut open_nodes: Vec<(i64, Vec<i64>)> = node_open_ac.into_iter().collect();
         open_nodes.sort_unstable_by_key(|(nid, _)| *nid);
         for (nid, mut open_cids) in open_nodes {
@@ -1891,7 +2121,37 @@ impl<'a> Stage1Ctx<'a> {
             ac.dedup();
             for &open_cid in &open_cids {
                 for &a_cid in &ac {
-                    self.push_edge(open_cid, a_cid, CircuitLinkKind::Tie, Some('N'), nid, 0);
+                    self.push_edge(open_cid, a_cid, CircuitLinkKind::OpenTie, Some('N'), nid, 0);
+                }
+            }
+        }
+
+        // 4. Normally-open internal substation bay/jumper ways directly bridging
+        //    two distinct active AC buses/circuits: emit direct `open_tie` edge.
+        for l in self.lines {
+            if !l.normally_open || l.is_dc || l.in_substation.is_none() {
+                continue;
+            }
+            let mut touched = Vec::new();
+            for &nid in &l.nodes {
+                if let Some(ac_list) = node_ac.get(&nid) {
+                    touched.extend(ac_list.iter().copied());
+                }
+            }
+            touched.sort_unstable();
+            touched.dedup();
+            if touched.len() >= 2 && touched.len() <= 8 {
+                for i in 0..touched.len() {
+                    for j in (i + 1)..touched.len() {
+                        self.push_edge(
+                            touched[i],
+                            touched[j],
+                            CircuitLinkKind::OpenTie,
+                            Some('W'),
+                            l.osm_id,
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -1954,12 +2214,78 @@ impl<'a> Stage1Ctx<'a> {
         }
     }
 
+    /// Compute shared-pylon de-duplicated route length (`effective_km`) for every
+    /// active AC and active DC circuit so full and fast Stage 2 share one stats
+    /// accumulator without double-counting multi-circuit ways or bipolar DC poles.
+    fn compute_effective_km(&mut self) {
+        let mut mapped_ac_count: HashMap<i64, u32> = HashMap::new();
+        let mut mapped_dc_count: HashMap<i64, u32> = HashMap::new();
+
+        for c in &self.circuits {
+            if c.kind != SolvedCircuitKind::MappedCircuit {
+                continue;
+            }
+            if c.is_active_ac() {
+                for &wid in &c.way_ids {
+                    *mapped_ac_count.entry(wid).or_insert(0) += 1;
+                }
+            } else if c.is_dc && !c.normally_open {
+                for &wid in &c.way_ids {
+                    *mapped_dc_count.entry(wid).or_insert(0) += 1;
+                }
+            }
+        }
+
+        for c in &mut self.circuits {
+            let counts = if c.is_active_ac() {
+                &mapped_ac_count
+            } else if c.is_dc && !c.normally_open {
+                &mapped_dc_count
+            } else {
+                c.effective_km = 0.0;
+                continue;
+            };
+
+            let eff = if !c.way_runs.is_empty() {
+                // Disjoint unmapped way runs never overlap across circuits; each run
+                // contributes its exact fractional slice `length_km / total_runs`.
+                c.way_runs
+                    .iter()
+                    .map(|&(li, _)| {
+                        let l = &self.lines[li];
+                        let total_runs =
+                            (self.line_run_range[li].1 - self.line_run_range[li].0).max(1) as f64;
+                        l.length_km / total_runs
+                    })
+                    .sum()
+            } else if !c.way_ids.is_empty() {
+                c.way_ids
+                    .iter()
+                    .filter_map(|wid| self.way_to_idx.get(wid).map(|&li| (wid, li)))
+                    .map(|(wid, li)| {
+                        let mult = f64::from((*counts.get(wid).unwrap_or(&1)).max(1));
+                        self.lines[li].length_km / mult
+                    })
+                    .sum()
+            } else {
+                0.0
+            };
+            c.effective_km = (eff * 1000.0).round() / 1000.0;
+        }
+    }
+
     fn finish(mut self) -> CircuitSolveOutput {
+        self.compute_effective_km();
+
         let n = self.lines.len();
         let mut line_circuits: Vec<Vec<i64>> = vec![Vec::new(); n];
         for (idx, line_slot) in line_circuits.iter_mut().enumerate() {
             if !self.line_all_mapped_circuits[idx].is_empty() {
                 *line_slot = std::mem::take(&mut self.line_all_mapped_circuits[idx]);
+                continue;
+            }
+            if !self.line_open_ac[idx].is_empty() {
+                *line_slot = std::mem::take(&mut self.line_open_ac[idx]);
                 continue;
             }
             let (rs, re) = self.line_run_range[idx];
@@ -1991,6 +2317,7 @@ impl<'a> Stage1Ctx<'a> {
             circuits: self.circuits,
             members: self.members,
             edges: self.edges,
+            substations: self.solved_substations,
             line_runs: self.line_runs,
             line_run_range: self.line_run_range,
             run_circuits,
@@ -2009,8 +2336,9 @@ impl<'a> Stage1Ctx<'a> {
 ///
 /// Takes raw OSM lines, substations, barriers, crossings, and mapped circuit
 /// relations, and produces atomic `SolvedCircuit`s (mapped circuits, synthetic
-/// inter-substation circuits, fine substation buses, coarse substation buses)
-/// connected by weighted `SolvedCircuitEdge`s.
+/// inter-substation circuits, fine substation buses, coarse substation buses),
+/// orthogonal `SolvedSubstation` provenance, and conducting/boundary
+/// `SolvedCircuitEdge`s.
 pub fn solve_circuits(
     lines: &[LineInput],
     blocked_nodes: &HashMap<i64, BarrierKind>,
@@ -2030,6 +2358,7 @@ pub fn solve_circuits(
     ctx.synthesize_fine_substation_buses();
     ctx.synthesize_inter_substation_circuits();
     ctx.synthesize_dc_circuits();
+    ctx.synthesize_open_circuits();
     ctx.synthesize_coarse_substation_buses();
     ctx.emit_shared_node_edges();
     ctx.emit_converter_and_tie_edges();
@@ -2049,6 +2378,7 @@ mod tests {
             freq: LineFreq::Hz60,
             frequency_raw: Some("60".to_owned()),
             is_dc: false,
+            normally_open: false,
             line_subtype: None,
             operator: None,
             length_km: 15.0,
@@ -2128,14 +2458,14 @@ mod tests {
         assert_eq!(c1002.open_reason, None);
         assert!(c1002.is_active_ac());
         assert!(
-            out.edges.iter().all(|e| !e.link_kind.is_synchronous_ac()),
-            "endpoint switch must block synchronous AC edges"
+            out.edges.iter().all(|e| !e.link_kind.is_conducting()),
+            "endpoint switch must block conducting AC edges"
         );
         assert!(
             out.edges
                 .iter()
-                .any(|e| e.link_kind == CircuitLinkKind::Tie && e.via_osm_id == 901),
-            "open switch 901 should emit a non-synchronous Tie edge"
+                .any(|e| e.link_kind == CircuitLinkKind::OpenTie && e.via_osm_id == 901),
+            "open switch 901 should emit a non-conducting OpenTie edge"
         );
     }
 
@@ -2164,8 +2494,11 @@ mod tests {
                 lat: 30.65,
                 lon: -97.70,
                 bbox: [-97.71, 30.64, -97.69, 30.66],
-                mode: SubstationMode::Fine { has_barriers: true },
-                role: SubstationRole::Regular,
+                role: SubstationRole::Standard,
+                detail: SubstationDetail::Detailed,
+                has_internal_wiring: true,
+                has_barriers: true,
+                inferred_converter: false,
                 way_ends: vec![(101, Some(false)), (102, Some(true))],
             },
             SubstationInput {
@@ -2177,8 +2510,11 @@ mod tests {
                 lat: 30.70,
                 lon: -97.60,
                 bbox: [-97.61, 30.69, -97.59, 30.71],
-                mode: SubstationMode::Coarse,
-                role: SubstationRole::Regular,
+                role: SubstationRole::Standard,
+                detail: SubstationDetail::Coarse,
+                has_internal_wiring: false,
+                has_barriers: false,
+                inferred_converter: false,
                 way_ends: vec![(201, Some(false)), (202, Some(true))],
             },
         ];
@@ -2238,8 +2574,11 @@ mod tests {
             lat: 30.65,
             lon: -97.70,
             bbox: [-97.71, 30.64, -97.69, 30.66],
-            mode: SubstationMode::Coarse,
-            role: SubstationRole::Regular,
+            role: SubstationRole::Standard,
+            detail: SubstationDetail::Coarse,
+            has_internal_wiring: false,
+            has_barriers: false,
+            inferred_converter: false,
             way_ends: vec![(1, Some(false)), (2, Some(true))],
         }];
 
@@ -2312,10 +2651,11 @@ mod tests {
             lat: 47.92,
             lon: -122.10,
             bbox: [-122.11, 47.91, -122.09, 47.93],
-            mode: SubstationMode::Fine {
-                has_barriers: false,
-            },
-            role: SubstationRole::Regular,
+            role: SubstationRole::Standard,
+            detail: SubstationDetail::Detailed,
+            has_internal_wiring: true,
+            has_barriers: false,
+            inferred_converter: false,
             way_ends: vec![],
         }];
 
@@ -2345,5 +2685,131 @@ mod tests {
             .expect("expected 1 synthetic circuit");
         assert_eq!(ext.max_voltage, Some(230_000));
         assert_eq!(ext.voltage_pretty.as_deref(), Some("230 kV; 115 kV"));
+    }
+
+    #[test]
+    fn emits_substation_provenance_frequency_barriers_open_synthetic_circuits_and_no_dc_transition_bridging()
+     {
+        let mut l50 = make_line(1, Some(500_000), &[10, 11]);
+        l50.freq = LineFreq::Hz50;
+        l50.frequency_raw = Some("50".to_owned());
+
+        let mut l60 = make_line(2, Some(500_000), &[11, 12]);
+        l60.freq = LineFreq::Hz60;
+        l60.frequency_raw = Some("60".to_owned());
+
+        // Unmapped normally_open=yes bulk AC line touching l60 at node 12 and l60_b at node 13
+        let mut open_tie = make_line(3, Some(500_000), &[12, 13]);
+        open_tie.normally_open = true;
+
+        let l60_b = make_line(4, Some(500_000), &[13, 14]);
+
+        // Two disconnected unmapped DC ways touching a Transition station -> must NOT spatially bridge
+        let mut dc_a = make_line(5, Some(500_000), &[100, 101]);
+        dc_a.is_dc = true;
+        dc_a.freq = LineFreq::Dc;
+        let mut dc_b = make_line(6, Some(500_000), &[102, 103]);
+        dc_b.is_dc = true;
+        dc_b.freq = LineFreq::Dc;
+
+        let subs = vec![
+            SubstationInput {
+                osm_type: 'W',
+                osm_id: 7001,
+                name: Some("50/60 Border".to_owned()),
+                max_voltage: Some(500_000),
+                voltage_pretty: Some("500 kV".to_owned()),
+                lat: 35.0,
+                lon: 138.0,
+                bbox: [137.9, 34.9, 138.1, 35.1],
+                role: SubstationRole::Standard,
+                detail: SubstationDetail::Coarse,
+                has_internal_wiring: false,
+                has_barriers: false,
+                inferred_converter: false,
+                way_ends: vec![(1, Some(false)), (2, Some(true))],
+            },
+            SubstationInput {
+                osm_type: 'W',
+                osm_id: 7002,
+                name: Some("Cable Transition".to_owned()),
+                max_voltage: Some(500_000),
+                voltage_pretty: Some("500 kV".to_owned()),
+                lat: 45.0,
+                lon: -72.0,
+                bbox: [-72.1, 44.9, -71.9, 45.1],
+                role: SubstationRole::Transition,
+                detail: SubstationDetail::Coarse,
+                has_internal_wiring: false,
+                has_barriers: false,
+                inferred_converter: false,
+                way_ends: vec![(5, Some(false)), (6, Some(true))],
+            },
+        ];
+
+        let out = solve_circuits(
+            &[l50, l60, open_tie, l60_b, dc_a, dc_b],
+            &HashMap::new(),
+            &HashSet::new(),
+            &subs,
+            &[],
+        );
+
+        // Substation provenance emitted for both 0-bus substations
+        let s7001 = out
+            .substations
+            .iter()
+            .find(|s| s.osm_id == 7001)
+            .expect("expected SolvedSubstation for 50/60 border");
+        assert_eq!(s7001.role, SubstationRole::Standard);
+        assert_eq!(s7001.detail, SubstationDetail::Coarse);
+        assert_eq!(s7001.note, Some(SubstationSolverNote::FrequencyConflict));
+
+        let s7002 = out
+            .substations
+            .iter()
+            .find(|s| s.osm_id == 7002)
+            .expect("expected SolvedSubstation for transition");
+        assert_eq!(s7002.role, SubstationRole::Transition);
+        assert_eq!(s7002.detail, SubstationDetail::Coarse);
+        assert_eq!(s7002.note, None);
+
+        // FrequencyBarrier emitted on both the coarse sub and the shared node 11
+        assert!(
+            out.edges
+                .iter()
+                .any(|e| e.link_kind == CircuitLinkKind::FrequencyBarrier && e.via_osm_id == 7001),
+            "coarse 50/60 Hz substation must emit FrequencyBarrier edge"
+        );
+        assert!(
+            out.edges
+                .iter()
+                .any(|e| e.link_kind == CircuitLinkKind::FrequencyBarrier && e.via_osm_id == 11),
+            "shared 50/60 Hz node must emit FrequencyBarrier edge"
+        );
+
+        // Unmapped normally_open way 3 becomes an open synthetic circuit with OpenTie edges
+        let open_c = out
+            .circuits
+            .iter()
+            .find(|c| c.way_ids == vec![3])
+            .expect("expected open synthetic circuit for normally_open way 3");
+        assert!(open_c.normally_open);
+        assert_eq!(open_c.open_reason, Some(OpenReason::TaggedOpen));
+        assert_eq!(
+            out.edges
+                .iter()
+                .filter(|e| e.link_kind == CircuitLinkKind::OpenTie
+                    && (e.circuit_a == open_c.circuit_id || e.circuit_b == open_c.circuit_id))
+                .count(),
+            2,
+            "open synthetic circuit must emit OpenTie edges on both ends"
+        );
+
+        // Transition station must NOT spatially bridge DC ways 5 and 6
+        assert!(
+            !out.edges.iter().any(|e| e.via_osm_id == 7002),
+            "Transition substation must be pass-through only (no spatial DC bridging)"
+        );
     }
 }

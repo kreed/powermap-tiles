@@ -116,7 +116,7 @@ pub(crate) fn build_stage2_topology<'a>(
 
     let mut dsu = Dsu::new(nc);
     for e in &circuit_out.edges {
-        if !e.link_kind.is_synchronous_ac() {
+        if !e.link_kind.is_conducting() {
             continue;
         }
         let (Some(&ia), Some(&ib)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
@@ -131,11 +131,7 @@ pub(crate) fn build_stage2_topology<'a>(
         dsu.union(ia, ib);
     }
 
-    let comps = if !lines.is_empty() {
-        accumulate_components_from_lines(circuit_out, lines, &cid_to_idx, &mut dsu)
-    } else {
-        accumulate_components_from_circuits(circuit_out, &mut dsu)
-    };
+    let comps = accumulate_components(circuit_out, &mut dsu);
 
     // Match curated seeds to the largest compatible component within `seed.radius_km`.
     let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(lines.len());
@@ -190,97 +186,12 @@ pub(crate) fn build_stage2_topology<'a>(
     }
 }
 
-fn accumulate_components_from_lines(
-    circuit_out: &CircuitSolveOutput,
-    lines: &[LineInput],
-    cid_to_idx: &HashMap<i64, usize>,
-    dsu: &mut Dsu,
-) -> HashMap<usize, CompAcc> {
-    let mut comps: HashMap<usize, CompAcc> = HashMap::new();
-    let mut counted_roots: Vec<usize> = Vec::new();
-    let mut line_active_cidxs: Vec<usize> = Vec::new();
-
-    for (li, l) in lines.iter().enumerate() {
-        line_active_cidxs.clear();
-        let (rs, re) = circuit_out.line_run_range[li];
-        let is_split = if re > rs {
-            for ridx in rs..re {
-                if let Some(cid) = circuit_out.run_circuits[ridx]
-                    && let Some(&cidx) = cid_to_idx.get(&cid)
-                    && circuit_out.circuits[cidx].is_active_ac()
-                {
-                    line_active_cidxs.push(cidx);
-                }
-            }
-            re - rs > 1
-        } else {
-            for &cid in &circuit_out.line_circuits[li] {
-                if let Some(&cidx) = cid_to_idx.get(&cid)
-                    && circuit_out.circuits[cidx].is_active_ac()
-                {
-                    line_active_cidxs.push(cidx);
-                }
-            }
-            line_active_cidxs.len() > 1
-        };
-
-        if line_active_cidxs.is_empty() {
-            continue;
-        }
-
-        let km_per_slot = l.length_km / line_active_cidxs.len() as f64;
-        counted_roots.clear();
-        for &cidx in &line_active_cidxs {
-            let root = dsu.find(cidx);
-            let seg_v = circuit_out.circuits[cidx].max_voltage.or(l.max_voltage);
-            let v = seg_v.unwrap_or(0);
-            let acc = comps.entry(root).or_insert(CompAcc {
-                way_count: 0,
-                approx_km: 0.0,
-                max_voltage: seg_v,
-                anchor_is_split: is_split,
-                anchor_voltage: v,
-                anchor_osm_id: l.osm_id,
-            });
-            if !counted_roots.contains(&root) {
-                counted_roots.push(root);
-                acc.way_count += 1;
-            }
-            acc.approx_km += km_per_slot;
-            acc.max_voltage = match (acc.max_voltage, seg_v) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            let better_anchor = (!is_split && acc.anchor_is_split)
-                || (is_split == acc.anchor_is_split
-                    && (v > acc.anchor_voltage
-                        || (v == acc.anchor_voltage && l.osm_id < acc.anchor_osm_id)));
-            if better_anchor {
-                acc.anchor_is_split = is_split;
-                acc.anchor_voltage = v;
-                acc.anchor_osm_id = l.osm_id;
-            }
-        }
-    }
-    comps
-}
-
-fn accumulate_components_from_circuits(
+/// Unified component stats accumulator shared identically by full and fast Stage 2,
+/// relying on Stage 1's shared-pylon de-duplicated `effective_km` per circuit.
+fn accumulate_components(
     circuit_out: &CircuitSolveOutput,
     dsu: &mut Dsu,
 ) -> HashMap<usize, CompAcc> {
-    // Count how many active AC circuits share each way so shared-pylon double-circuit
-    // corridors don't double-count route length in fast non-spatial Stage 2.
-    let mut way_active_count: HashMap<i64, usize> = HashMap::new();
-    for c in &circuit_out.circuits {
-        if !c.is_active_ac() {
-            continue;
-        }
-        for &wid in &c.way_ids {
-            *way_active_count.entry(wid).or_insert(0) += 1;
-        }
-    }
-
     let mut comps: HashMap<usize, CompAcc> = HashMap::new();
     let mut comp_ways_seen: HashMap<usize, HashSet<i64>> = HashMap::new();
     for (cidx, c) in circuit_out.circuits.iter().enumerate() {
@@ -294,21 +205,11 @@ fn accumulate_components_from_circuits(
             way_count: 0,
             approx_km: 0.0,
             max_voltage: c.max_voltage,
-            anchor_is_split: false,
+            anchor_is_split: true,
             anchor_voltage: -1,
             anchor_osm_id: i64::MAX,
         });
-        let eff_km = if has_ways {
-            let share_sum: f64 = c
-                .way_ids
-                .iter()
-                .map(|wid| 1.0 / (*way_active_count.get(wid).unwrap_or(&1)).max(1) as f64)
-                .sum();
-            c.length_km * (share_sum / c.way_ids.len() as f64)
-        } else {
-            c.length_km
-        };
-        acc.approx_km += eff_km;
+        acc.approx_km += c.effective_km;
         acc.max_voltage = match (acc.max_voltage, c.max_voltage) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -319,14 +220,18 @@ fn accumulate_components_from_circuits(
                 acc.way_count += 1;
             }
         }
-        // Match full Stage 2 (`accumulate_components_from_lines`): only circuits owning
-        // line ways anchor unnamed `#<way_osm_id>` grid IDs (never wayless coarse buses).
-        if has_ways
-            && (v > acc.anchor_voltage
-                || (v == acc.anchor_voltage && c.anchor_osm_id < acc.anchor_osm_id))
-        {
-            acc.anchor_voltage = v;
-            acc.anchor_osm_id = c.anchor_osm_id;
+        // Only circuits owning line ways anchor unnamed `#<way_osm_id>` grid IDs
+        // (never wayless coarse substation buses), preferring unsplit ways.
+        if has_ways {
+            let better_anchor = (!c.anchor_is_split && acc.anchor_is_split)
+                || (c.anchor_is_split == acc.anchor_is_split
+                    && (v > acc.anchor_voltage
+                        || (v == acc.anchor_voltage && c.anchor_osm_id < acc.anchor_osm_id)));
+            if better_anchor {
+                acc.anchor_is_split = c.anchor_is_split;
+                acc.anchor_voltage = v;
+                acc.anchor_osm_id = c.anchor_osm_id;
+            }
         }
     }
     for acc in comps.values_mut() {
@@ -762,10 +667,10 @@ fn resolve_dc_grids_and_interties(
         c.is_dc && !c.normally_open
     };
 
-    // Union connected active DC circuits along DC-to-DC edges.
+    // Union connected active DC circuits along conducting DC-to-DC edges.
     let mut dc_dsu = Dsu::new(nc);
     for e in &circuit_out.edges {
-        if !e.link_kind.is_synchronous_ac() {
+        if !e.link_kind.is_conducting() {
             continue;
         }
         let (Some(&ia), Some(&ib)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
@@ -866,7 +771,7 @@ fn resolve_dc_grids_and_interties(
                         }
                     }
                     row.way_count = row.way_count.saturating_add(added_ways);
-                    row.approx_km = ((row.approx_km + c.length_km) * 10.0).round() / 10.0;
+                    row.approx_km = ((row.approx_km + c.effective_km) * 10.0).round() / 10.0;
                     row.max_voltage = match (row.max_voltage, c.max_voltage) {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
@@ -890,16 +795,21 @@ fn resolve_dc_grids_and_interties(
         });
     }
 
-    // Mark true interties on `Tie` edges:
-    //   1. Direct `Tie` between two gridded circuits on different grids (e.g. back-to-back
-    //      converter, VFT, or open cross-border switch).
-    //   2. `Tie` edges attached to a normally-open AC circuit whose incident neighbors span
-    //      >= 2 distinct AC grids (e.g. an open cross-border tie circuit).
+    // Mark true interties on non-DC boundary edges (`AsyncTie`, `OpenTie`, `FrequencyBarrier`):
+    //   1. Direct boundary edge between two gridded circuits on different grids
+    //      (back-to-back converter, VFT, open cross-border switch, or 50/60 Hz border).
+    //   2. `OpenTie` edges attached to a normally-open AC circuit (mapped or synthetic)
+    //      whose incident neighbors span >= 2 distinct AC grids.
     let mut open_tie_grids: HashMap<i64, HashSet<&str>> = HashMap::new();
     let mut open_tie_edges: HashMap<i64, Vec<EdgeKey>> = HashMap::new();
 
     for e in &circuit_out.edges {
-        if e.link_kind != CircuitLinkKind::Tie {
+        if !matches!(
+            e.link_kind,
+            CircuitLinkKind::AsyncTie
+                | CircuitLinkKind::OpenTie
+                | CircuitLinkKind::FrequencyBarrier
+        ) {
             continue;
         }
         let key = (e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id);
@@ -909,6 +819,9 @@ fn resolve_dc_grids_and_interties(
             if a != b {
                 intertie_edges.insert(key);
             }
+            continue;
+        }
+        if e.link_kind != CircuitLinkKind::OpenTie {
             continue;
         }
         let a_open = cid_to_idx
@@ -1046,8 +959,8 @@ fn project_child_memberships(
 #[cfg(test)]
 mod tests {
     use super::super::circuits::{
-        BarrierKind, MappedCircuitInput, MappedRelationKind, OpenReason, SubstationInput,
-        SubstationMode, SubstationRole, format_voltage_pretty, solve_circuits,
+        BarrierKind, MappedCircuitInput, MappedRelationKind, OpenReason, SubstationDetail,
+        SubstationInput, SubstationRole, format_voltage_pretty, solve_circuits,
     };
     use super::super::seeds::{GRID_SEEDS, LineFreq};
     use super::*;
@@ -1072,6 +985,7 @@ mod tests {
                 _ => None,
             },
             is_dc: freq == LineFreq::Dc,
+            normally_open: false,
             line_subtype: None,
             operator: None,
             length_km: 20.0,
@@ -1086,7 +1000,8 @@ mod tests {
     fn make_sub(
         osm_type: char,
         osm_id: i64,
-        mode: SubstationMode,
+        role: SubstationRole,
+        detail: SubstationDetail,
         way_ends: Vec<(i64, Option<bool>)>,
     ) -> SubstationInput {
         SubstationInput {
@@ -1098,8 +1013,11 @@ mod tests {
             lat: 30.65,
             lon: -97.70,
             bbox: [-97.71, 30.64, -97.69, 30.66],
-            mode,
-            role: SubstationRole::Regular,
+            role,
+            detail,
+            has_internal_wiring: detail == SubstationDetail::Detailed,
+            has_barriers: false,
+            inferred_converter: false,
             way_ends,
         }
     }
@@ -1150,23 +1068,28 @@ mod tests {
             make_line(5, Some(500_000), LineFreq::Hz60, 34.70, 135.50, &[40, 41]),
         ];
         let blocked = HashMap::from([(999, BarrierKind::Converter)]);
+        let mut detailed_yard = make_sub(
+            'W',
+            5003,
+            SubstationRole::Standard,
+            SubstationDetail::Detailed,
+            vec![(2, None), (3, None)],
+        );
+        detailed_yard.has_barriers = true;
         let subs = vec![
             make_sub(
                 'W',
                 5001,
-                SubstationMode::Coarse,
+                SubstationRole::Standard,
+                SubstationDetail::Coarse,
                 vec![(1, None), (2, None)],
             ),
-            make_sub(
-                'W',
-                5003,
-                SubstationMode::Fine { has_barriers: true },
-                vec![(2, None), (3, None)],
-            ),
+            detailed_yard,
             make_sub(
                 'W',
                 5002,
-                SubstationMode::Coarse,
+                SubstationRole::Standard,
+                SubstationDetail::Coarse,
                 vec![(4, None), (5, None)],
             ),
         ];
@@ -1733,34 +1656,34 @@ mod tests {
             (777, BarrierKind::Converter),
         ]);
 
-        let mut conv_ercot_a = make_sub(
+        let conv_ercot_a = make_sub(
             'W',
             8010,
-            SubstationMode::NonBridging,
+            SubstationRole::Converter,
+            SubstationDetail::Coarse,
             vec![(10, Some(true)), (101, Some(true))],
         );
-        conv_ercot_a.role = SubstationRole::Converter { opaque: true };
-        let mut conv_ercot_b = make_sub(
+        let conv_ercot_b = make_sub(
             'W',
             8011,
-            SubstationMode::NonBridging,
+            SubstationRole::Converter,
+            SubstationDetail::Coarse,
             vec![(10, Some(true)), (102, Some(false)), (201, Some(true))],
         );
-        conv_ercot_b.role = SubstationRole::Converter { opaque: true };
-        let mut conv_eastern = make_sub(
+        let conv_eastern = make_sub(
             'W',
             8020,
-            SubstationMode::NonBridging,
+            SubstationRole::Converter,
+            SubstationDetail::Coarse,
             vec![(20, Some(false)), (201, Some(false))],
         );
-        conv_eastern.role = SubstationRole::Converter { opaque: true };
-        let mut trans_sub = make_sub(
+        let trans_sub = make_sub(
             'W',
             8001,
-            SubstationMode::NonBridging,
+            SubstationRole::Transition,
+            SubstationDetail::Coarse,
             vec![(101, Some(false)), (102, Some(true))],
         );
-        trans_sub.role = SubstationRole::Transition;
 
         let subs = vec![conv_ercot_a, conv_ercot_b, conv_eastern, trans_sub];
         let mapped = vec![make_mapped(
@@ -1799,13 +1722,13 @@ mod tests {
             "50 AC + 70 DC km"
         );
 
-        // Both the back-to-back converter Tie (node 777) and the inter-grid DcConverter edges
+        // Both the back-to-back converter AsyncTie (node 777) and the inter-grid DcConverter edges
         // must be flagged as true interties!
         assert!(
             s2.intertie_edges
                 .iter()
-                .any(|e| e.2 == CircuitLinkKind::Tie && e.3 == 777),
-            "back-to-back converter node 777 must be marked as a Tie intertie"
+                .any(|e| e.2 == CircuitLinkKind::AsyncTie && e.3 == 777),
+            "back-to-back converter node 777 must be marked as an AsyncTie intertie"
         );
         assert!(
             s2.intertie_edges
@@ -1833,7 +1756,13 @@ mod tests {
         short_double.length_km = 6.0;
         let long_line = make_line(2000, Some(500_000), LineFreq::Hz60, 20.0, 20.0, &[10, 11]);
         let lines = vec![short_double, long_line];
-        let mut coarse_sub = make_sub('W', 100, SubstationMode::Coarse, vec![(2000, Some(true))]);
+        let mut coarse_sub = make_sub(
+            'W',
+            100,
+            SubstationRole::Standard,
+            SubstationDetail::Coarse,
+            vec![(2000, Some(true))],
+        );
         coarse_sub.max_voltage = Some(500_000);
         let subs = vec![coarse_sub];
         let circuits = vec![
@@ -1873,6 +1802,95 @@ mod tests {
         assert_eq!(
             fast.stats[0].grid_id, "#2000",
             "fast Stage 2 must anchor unnamed grid to line way #2000, not coarse substation #100"
+        );
+    }
+
+    #[test]
+    fn bipolar_shared_way_dc_deduplicates_km_and_unmapped_open_tie_marks_intertie() {
+        // ERCOT AC way 10, Eastern AC way 20, unmapped normally_open way 30 connecting them,
+        // plus two mapped DC pole circuits (9601, 9602) sharing a single 80 km way 101 inside ERCOT.
+        let mut ac_ercot = make_line(10, Some(345_000), LineFreq::Hz60, 30.65, -97.70, &[1, 50]);
+        ac_ercot.length_km = 50.0;
+        let mut open_cross = make_line(30, Some(345_000), LineFreq::Hz60, 35.0, -90.0, &[50, 51]);
+        open_cross.normally_open = true;
+        open_cross.length_km = 10.0;
+        let mut ac_eastern = make_line(20, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[51, 2]);
+        ac_eastern.length_km = 60.0;
+        let mut dc_bipolar = make_line(101, Some(500_000), LineFreq::Dc, 31.0, -97.5, &[100, 101]);
+        dc_bipolar.length_km = 80.0;
+
+        let subs = vec![
+            make_sub(
+                'W',
+                9010,
+                SubstationRole::Converter,
+                SubstationDetail::Coarse,
+                vec![(10, Some(true)), (101, Some(true))],
+            ),
+            make_sub(
+                'W',
+                9011,
+                SubstationRole::Converter,
+                SubstationDetail::Coarse,
+                vec![(10, Some(true)), (101, Some(false))],
+            ),
+        ];
+        let mapped = vec![
+            make_mapped(
+                9601,
+                MappedRelationKind::Circuit,
+                false,
+                Some(500_000),
+                LineFreq::Dc,
+                &[101],
+            ),
+            make_mapped(
+                9602,
+                MappedRelationKind::Circuit,
+                false,
+                Some(500_000),
+                LineFreq::Dc,
+                &[101],
+            ),
+        ];
+
+        let (s1, s2) = run_two_stage(
+            &[ac_ercot, open_cross, ac_eastern, dc_bipolar],
+            &HashMap::new(),
+            &HashSet::new(),
+            &subs,
+            &mapped,
+        );
+        assert_eq!(s2.seed_collisions, 0);
+        assert_eq!(
+            s2.circuit_grid_ids.get(&9601).map(String::as_str),
+            Some("ERCOT")
+        );
+        assert_eq!(
+            s2.circuit_grid_ids.get(&9602).map(String::as_str),
+            Some("ERCOT")
+        );
+
+        let ercot = s2.stats.iter().find(|s| s.grid_id == "ERCOT").unwrap();
+        assert!(
+            (ercot.approx_km - 130.0).abs() < 0.2,
+            "50 AC + 80 shared-way bipolar DC = 130 km (not 210 km), got {}",
+            ercot.approx_km
+        );
+
+        let open_cid = s1
+            .circuits
+            .iter()
+            .find(|c| c.way_ids == vec![30])
+            .expect("unmapped open way 30 must produce an open synthetic circuit")
+            .circuit_id;
+        assert_eq!(
+            s2.intertie_edges
+                .iter()
+                .filter(|e| e.2 == CircuitLinkKind::OpenTie && (e.0 == open_cid || e.1 == open_cid))
+                .count(),
+            2,
+            "both OpenTie ends of unmapped cross-grid normally_open way 30 must be flagged is_intertie"
         );
     }
 }

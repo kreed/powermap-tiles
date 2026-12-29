@@ -86,6 +86,7 @@ impl OpenReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubstationModeReason {
     InternalWiring,
+    BarriersPresent,
     InternalWiringWithBarriers,
     NoInternalWiring,
 }
@@ -94,6 +95,7 @@ impl SubstationModeReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InternalWiring => "internal_wiring",
+            Self::BarriersPresent => "barriers_present",
             Self::InternalWiringWithBarriers => "internal_wiring_with_barriers",
             Self::NoInternalWiring => "no_internal_wiring",
         }
@@ -102,15 +104,22 @@ impl SubstationModeReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CircuitLinkKind {
+    // Conducting edges (couple same-domain circuits in Stage 2)
     SharedNode,
     SubstationEndpoint,
     UnmarkedCrossing,
     VoltageMismatch,
+    // Boundary / non-conducting edges (provenance & intertie classification)
     /// Asynchronous AC↔DC link across a converter node or converter substation.
     DcConverter,
-    /// Asynchronous or normally-open AC↔AC boundary (back-to-back converter,
-    /// VFT, open switch, or normally-open AC tie circuit).
-    Tie,
+    /// Asynchronous AC↔AC link across a back-to-back converter, VFT, or coarse
+    /// converter yard.
+    AsyncTie,
+    /// Normally-open AC↔AC boundary across an open switch, `jumper=no`, or
+    /// normally-open AC circuit.
+    OpenTie,
+    /// Frequency mismatch barrier (50 Hz vs 60 Hz) preventing synchronous coupling.
+    FrequencyBarrier,
 }
 
 impl CircuitLinkKind {
@@ -121,13 +130,28 @@ impl CircuitLinkKind {
             Self::UnmarkedCrossing => "unmarked_crossing",
             Self::VoltageMismatch => "voltage_mismatch",
             Self::DcConverter => "dc_converter",
-            Self::Tie => "tie",
+            Self::AsyncTie => "async_tie",
+            Self::OpenTie => "open_tie",
+            Self::FrequencyBarrier => "frequency_barrier",
         }
     }
 
-    /// True for edges that synchronously couple active AC circuits in Stage 2a
-    /// and weighted min-cut seam tracing.
-    pub fn is_synchronous_ac(self) -> bool {
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "substation_endpoint" => Self::SubstationEndpoint,
+            "unmarked_crossing" => Self::UnmarkedCrossing,
+            "voltage_mismatch" => Self::VoltageMismatch,
+            "dc_converter" => Self::DcConverter,
+            "async_tie" => Self::AsyncTie,
+            "open_tie" | "tie" => Self::OpenTie,
+            "frequency_barrier" => Self::FrequencyBarrier,
+            _ => Self::SharedNode,
+        }
+    }
+
+    /// True for conducting edges that couple same-domain circuits in Stage 2
+    /// (synchronous AC Union-Find + min-cut seams, and DC-to-DC corridor Union-Find).
+    pub fn is_conducting(self) -> bool {
         matches!(
             self,
             Self::SharedNode
@@ -136,27 +160,82 @@ impl CircuitLinkKind {
                 | Self::VoltageMismatch
         )
     }
+
+    /// True for non-conducting boundary edges (`dc_converter`, `async_tie`,
+    /// `open_tie`, `frequency_barrier`).
+    pub fn is_boundary(self) -> bool {
+        !self.is_conducting()
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Physical OSM role of a substation (stable regardless of mapping detail).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubstationRole {
-    /// Standard AC substation.
-    Regular,
-    /// HVDC / back-to-back / VFT converter substation.
-    /// `opaque = true` when no explicit `power=converter` node is wired on its lines.
-    Converter { opaque: bool },
-    /// Overhead-to-cable transition substation (bridges DC segments, never bridges AC).
+    /// Standard switching/transforming AC substation.
+    Standard,
+    /// HVDC / back-to-back / VFT converter station.
+    Converter,
+    /// Overhead-to-cable transition compound (passive pass-through for both AC and DC).
     Transition,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubstationMode {
-    /// Coarse substation polygon with no mapped internal wiring or barriers.
+impl SubstationRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Converter => "converter",
+            Self::Transition => "transition",
+        }
+    }
+}
+
+/// Level of OSM mapping detail governing how Stage 1 solves connectivity inside a substation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubstationDetail {
+    /// Internal wiring and/or wired electrical barriers are mapped: follow OSM nodes only.
+    Detailed,
+    /// Polygon-only mapping without wired internal detail: apply role-specific fallback.
     Coarse,
-    /// Finely mapped substation with mapped internal wiring and/or barriers.
-    Fine { has_barriers: bool },
-    /// Non-bridging substation (`transition`, `opaque_converter`, `traction`).
-    NonBridging,
+}
+
+impl SubstationDetail {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Detailed => "detailed",
+            Self::Coarse => "coarse",
+        }
+    }
+}
+
+/// Optional provenance annotation on a solved substation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubstationSolverNote {
+    InternalWiring,
+    BarriersPresent,
+    InternalWiringWithBarriers,
+    FrequencyConflict,
+    InferredConverter,
+}
+
+impl SubstationSolverNote {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InternalWiring => "internal_wiring",
+            Self::BarriersPresent => "barriers_present",
+            Self::InternalWiringWithBarriers => "internal_wiring_with_barriers",
+            Self::FrequencyConflict => "frequency_conflict",
+            Self::InferredConverter => "inferred_converter",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolvedSubstation {
+    pub osm_type: char,
+    pub osm_id: i64,
+    pub role: SubstationRole,
+    pub detail: SubstationDetail,
+    pub note: Option<SubstationSolverNote>,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +247,7 @@ pub struct LineInput {
     pub freq: LineFreq,
     pub frequency_raw: Option<String>,
     pub is_dc: bool,
+    pub normally_open: bool,
     pub line_subtype: Option<String>,
     pub operator: Option<String>,
     pub length_km: f64,
@@ -190,8 +270,11 @@ pub struct SubstationInput {
     pub lat: f64,
     pub lon: f64,
     pub bbox: [f64; 4],
-    pub mode: SubstationMode,
     pub role: SubstationRole,
+    pub detail: SubstationDetail,
+    pub has_internal_wiring: bool,
+    pub has_barriers: bool,
+    pub inferred_converter: bool,
     /// `(way_osm_id, is_start)` for bulk AC/DC line endpoints touching this substation
     /// (`None` matches all runs of a way in unit tests).
     pub way_ends: Vec<(i64, Option<bool>)>,
@@ -289,6 +372,8 @@ pub struct SolvedCircuit {
     pub frequency_raw: Option<String>,
     pub is_dc: bool,
     pub length_km: f64,
+    /// Shared-pylon de-duplicated route length (km) contributed to `power_grid_stats`.
+    pub effective_km: f64,
     pub lat: f64,
     pub lon: f64,
     pub bbox: [f64; 4],
@@ -342,6 +427,7 @@ pub struct CircuitSolveOutput {
     pub circuits: Vec<SolvedCircuit>,
     pub members: Vec<SolvedCircuitMember>,
     pub edges: Vec<SolvedCircuitEdge>,
+    pub substations: Vec<SolvedSubstation>,
     /// Per-line unblocked runs for unmapped ways split by interior barriers.
     pub line_runs: Vec<(usize, usize)>,
     pub line_run_range: Vec<(usize, usize)>,

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit (
     mode_reason         text,
     normally_open       boolean NOT NULL DEFAULT false,
     open_reason         text,
+    open_via_node_id    bigint,
     grid_id             text,
     substation_osm_type char(1),
     substation_osm_id   bigint,
@@ -55,9 +56,11 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit (
     frequency           text,
     is_dc               boolean NOT NULL DEFAULT false,
     length_km           double precision NOT NULL DEFAULT 0.0,
+    effective_km        double precision NOT NULL DEFAULT 0.0,
     substation_names    text[],
     bbox                double precision[],
-    anomaly_count       integer NOT NULL DEFAULT 0
+    anomaly_count       integer NOT NULL DEFAULT 0,
+    anomalies           jsonb
 );
 
 CREATE INDEX IF NOT EXISTS power_solved_circuit_grid_idx
@@ -87,11 +90,22 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit_edge (
     via_osm_type char(1),
     via_osm_id   bigint NOT NULL DEFAULT 0,
     weight       integer NOT NULL,
+    is_intertie  boolean NOT NULL DEFAULT false,
     PRIMARY KEY (circuit_a, circuit_b, link_kind, via_osm_id)
 );
 
 CREATE INDEX IF NOT EXISTS power_solved_circuit_edge_b_idx
     ON power_solved_circuit_edge (circuit_b);
+
+-- Stage 1 orthogonal substation provenance (role x detail + optional note)
+CREATE TABLE IF NOT EXISTS power_solved_substation (
+    osm_type char(1) NOT NULL,
+    osm_id   bigint NOT NULL,
+    role     text NOT NULL,
+    detail   text NOT NULL,
+    note     text,
+    PRIMARY KEY (osm_type, osm_id)
+);
 
 -- Stage 2 persisted weighted min-cut seam corridors for colliding synchronous grid seeds
 CREATE TABLE IF NOT EXISTS power_grid_seams (

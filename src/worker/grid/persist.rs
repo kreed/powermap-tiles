@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result};
 use sqlx::AssertSqlSafe;
 
-use super::circuits::{CircuitSolveOutput, SolvedCircuit, SolvedCircuitEdge, SolvedCircuitMember};
+use super::circuits::{
+    CircuitSolveOutput, SolvedCircuit, SolvedCircuitEdge, SolvedCircuitMember, SolvedSubstation,
+};
 use super::seeds::CORE_MIN_VOLTAGE;
 use super::solve::{GridMembership, GridStatRow, LineSplitPart, PersistedSeamRow, Stage2Output};
 
@@ -378,6 +380,7 @@ pub(crate) async fn copy_solved_circuits<'a>(
             .opt_str(c.frequency_raw.as_deref())
             .bool_col(c.is_dc)
             .raw(format_args!("{:.1}", c.length_km))
+            .raw(format_args!("{:.3}", c.effective_km))
             .opt_text_array(Some(c.substation_names.as_slice()))
             .f64_array(&c.bbox)
             .raw(c.anomalies.len())
@@ -389,10 +392,31 @@ pub(crate) async fn copy_solved_circuits<'a>(
         table,
         "circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason, \
          open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count, \
-         max_voltage, voltage_pretty, frequency, is_dc, length_km, \
+         max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km, \
          substation_names, bbox, anomaly_count, anomalies",
     )
     .await
+}
+
+pub(crate) async fn copy_solved_substations<'a>(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    table: &str,
+    substations: impl IntoIterator<Item = &'a SolvedSubstation>,
+) -> Result<()> {
+    let mut seen: HashSet<(char, i64)> = HashSet::new();
+    let mut tsv = TsvBuf::with_capacity(1024);
+    for s in substations {
+        if seen.insert((s.osm_type, s.osm_id)) {
+            tsv.raw(s.osm_type)
+                .raw(s.osm_id)
+                .raw(s.role.as_str())
+                .raw(s.detail.as_str())
+                .opt_raw(s.note.map(|n| n.as_str()))
+                .end_row();
+        }
+    }
+    tsv.copy_into(conn, table, "osm_type, osm_id, role, detail, note")
+        .await
 }
 
 pub(crate) async fn copy_solved_circuit_members<'a>(
@@ -616,7 +640,8 @@ pub(crate) async fn stage_and_commit_full_solve(
 ) -> Result<FullCommitCounts> {
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS power_solved_circuit_stage, power_solved_circuit_member_stage,
-                              power_solved_circuit_edge_stage, power_grid_membership_stage,
+                              power_solved_circuit_edge_stage, power_solved_substation_stage,
+                              power_grid_membership_stage,
                               power_grid_line_split_raw, power_grid_line_split_stage,
                               power_grid_stats_stage, power_grid_seams_raw,
                               power_grid_seams_stage, power_circuit_summary_stage;
@@ -626,6 +651,8 @@ pub(crate) async fn stage_and_commit_full_solve(
          ALTER TABLE power_solved_circuit_member_stage ADD PRIMARY KEY (circuit_id, member_kind, osm_type, osm_id, part_idx);
          CREATE TEMP TABLE power_solved_circuit_edge_stage (LIKE power_solved_circuit_edge);
          ALTER TABLE power_solved_circuit_edge_stage ADD PRIMARY KEY (circuit_a, circuit_b, link_kind, via_osm_id);
+         CREATE TEMP TABLE power_solved_substation_stage (LIKE power_solved_substation);
+         ALTER TABLE power_solved_substation_stage ADD PRIMARY KEY (osm_type, osm_id);
          CREATE TEMP TABLE power_grid_membership_stage (
              osm_type char(1) NOT NULL, osm_id bigint NOT NULL,
              grid_id text NOT NULL, grid_ids text[],
@@ -701,6 +728,12 @@ pub(crate) async fn stage_and_commit_full_solve(
         },
     )
     .await?;
+    copy_solved_substations(
+        conn,
+        "power_solved_substation_stage",
+        &circuit_out.substations,
+    )
+    .await?;
     copy_grid_memberships(conn, "power_grid_membership_stage", &stage2.memberships).await?;
     copy_and_materialize_split_lines(
         conn,
@@ -726,7 +759,7 @@ pub(crate) async fn stage_and_commit_full_solve(
             .context("materializing power_grid_seams_stage geometries")?;
     }
 
-    run_secondary_attachments(conn).await?;
+    run_stage3_feature_inheritance(conn).await?;
     build_full_circuit_summary_stage(conn).await?;
 
     let staged_members: i64 =
@@ -757,7 +790,11 @@ pub(crate) async fn stage_and_commit_full_solve(
     })
 }
 
-async fn run_secondary_attachments(
+/// Stage 3: Feature Inheritance (UX convenience for the Grid Filter).
+/// Projects `grid_id` from gridded Stage 2 lines & substations onto nearby
+/// non-circuit features (`<40 kV` distribution stubs, `plant` polygons,
+/// `transition` substations, and `substation`/`plant`/`generator` point features).
+async fn run_stage3_feature_inheritance(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
 ) -> Result<()> {
     sqlx::raw_sql(
@@ -804,7 +841,7 @@ async fn run_secondary_attachments(
              FROM power_grid_membership_stage m
              JOIN power_line l ON m.osm_type = 'W' AND l.osm_id = m.osm_id
              WHERE l.kind IN ('line', 'cable')
-               AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+               AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
              UNION ALL
              SELECT unnest(COALESCE(sp.grid_ids, ARRAY[sp.grid_id])) AS grid_id, sp.geom
              FROM power_grid_line_split_stage sp
@@ -865,41 +902,91 @@ async fn run_secondary_attachments(
     Ok(())
 }
 
-async fn build_full_circuit_summary_stage(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
-) -> Result<()> {
-    let edges_select = circuit_edges_agg_select_sql(
-        "power_solved_circuit_stage",
-        "power_solved_circuit_edge_stage",
-        None,
-    );
-    let sql = format!(
-        "DROP TABLE IF EXISTS tmp_circuit_edges_stage;
-         CREATE TEMP TABLE tmp_circuit_edges_stage (
-             circuit_id bigint PRIMARY KEY,
-             edge_count integer NOT NULL,
-             edges jsonb NOT NULL
-         );
-         INSERT INTO tmp_circuit_edges_stage (circuit_id, edge_count, edges)
-         {edges_select};
+/// Shared SQL builder for `power_circuit_summary` rows (including both solved
+/// Stage 1 circuits and inactive `disused`/`construction` mapped circuits) used
+/// identically by full solves (`persist.rs`) and incremental delta / fast Stage 2
+/// passes (`delta.rs`).
+pub(crate) fn circuit_summary_insert_sql(
+    target_table: &str,
+    circuit_table: &str,
+    member_table: &str,
+    edges_table: &str,
+    scope_keys_table: Option<&str>,
+    on_conflict_upsert: bool,
+) -> String {
+    let (solved_links_sql, inactive_links_filter) = match scope_keys_table {
+        Some(tk) => (
+            format!(
+                "SELECT m.member_kind, m.osm_type, m.osm_id, m.circuit_id
+                 FROM {tk} tk
+                 JOIN {member_table} m
+                   ON m.member_kind = tk.member_kind AND m.osm_type = tk.osm_type
+                  AND m.osm_id = tk.osm_id AND m.part_idx = -1"
+            ),
+            format!(
+                "JOIN {tk} tk
+                   ON tk.member_kind = il.member_kind AND tk.osm_type = il.osm_type
+                  AND tk.osm_id = il.osm_id"
+            ),
+        ),
+        None => (
+            format!(
+                "SELECT member_kind, osm_type, osm_id, circuit_id
+                 FROM {member_table} WHERE part_idx = -1"
+            ),
+            String::new(),
+        ),
+    };
+    let solved_info_filter = match scope_keys_table {
+        Some(_) => "WHERE sc.circuit_id IN (SELECT DISTINCT circuit_id FROM solved_links)",
+        None => "",
+    };
+    let inactive_agg_filter = match scope_keys_table {
+        Some(_) => "WHERE iw.circuit_id IN (SELECT DISTINCT circuit_id FROM inactive_links)",
+        None => "",
+    };
+    let conflict_clause = if on_conflict_upsert {
+        "ON CONFLICT (member_kind, osm_type, osm_id) DO UPDATE
+         SET circuit_ids = EXCLUDED.circuit_ids, circuits = EXCLUDED.circuits"
+    } else {
+        ""
+    };
 
-         WITH solved_info AS (
+    format!(
+        "WITH solved_links AS MATERIALIZED (
+             {solved_links_sql}
+         ),
+         solved_info AS (
              SELECT sc.circuit_id, sc.max_voltage, pc.name, {SOLVED_CIRCUIT_JSONB_EXPR} AS info
-             FROM power_solved_circuit_stage sc
+             FROM {circuit_table} sc
              LEFT JOIN power_circuit pc ON NOT sc.is_synthetic AND pc.osm_id = sc.circuit_id
-             LEFT JOIN tmp_circuit_edges_stage ce ON ce.circuit_id = sc.circuit_id
+             LEFT JOIN {edges_table} ce ON ce.circuit_id = sc.circuit_id
+             {solved_info_filter}
          ),
          inactive_direct AS (
              SELECT c.osm_id AS circuit_id, m->>'type' AS mtype, (m->>'id')::bigint AS mid, COALESCE(m->>'role', '') AS role
              FROM power_circuit c
              CROSS JOIN LATERAL jsonb_array_elements(COALESCE(c.members, '[]'::jsonb)) AS m
              WHERE (c.disused OR c.construction)
-               AND NOT EXISTS (SELECT 1 FROM power_solved_circuit_stage sc WHERE sc.circuit_id = c.osm_id)
+               AND NOT EXISTS (SELECT 1 FROM {circuit_table} sc WHERE sc.circuit_id = c.osm_id)
          ),
          inactive_ways AS (
              SELECT circuit_id, mid AS way_id
              FROM inactive_direct
              WHERE mtype = 'w' AND role NOT IN ('substation', 'sub_station', 'endpoint')
+         ),
+         inactive_links_raw AS (
+             SELECT 'L'::char(1) AS member_kind, 'W'::char(1) AS osm_type, way_id AS osm_id, circuit_id
+             FROM inactive_ways
+             UNION
+             SELECT 'S'::char(1), CASE mtype WHEN 'w' THEN 'W'::char(1) ELSE 'R'::char(1) END, mid, circuit_id
+             FROM inactive_direct
+             WHERE mtype IN ('w', 'r') AND role IN ('substation', 'sub_station', 'endpoint')
+         ),
+         inactive_links AS MATERIALIZED (
+             SELECT il.member_kind, il.osm_type, il.osm_id, il.circuit_id
+             FROM inactive_links_raw il
+             {inactive_links_filter}
          ),
          inactive_line_agg AS (
              SELECT
@@ -908,6 +995,7 @@ async fn build_full_circuit_summary_stage(
                  round((sum(ST_Length(ST_Transform(l.geom, 4326)::geography)) / 1000.0)::numeric, 1)::double precision AS length_km
              FROM inactive_ways iw
              JOIN power_line l ON l.osm_id = iw.way_id
+             {inactive_agg_filter}
              GROUP BY iw.circuit_id
          ),
          inactive_info AS (
@@ -944,23 +1032,49 @@ async fn build_full_circuit_summary_stage(
              SELECT circuit_id, max_voltage, name, info FROM inactive_info
          ),
          whole_links AS (
-             SELECT member_kind, osm_type, osm_id, circuit_id
-             FROM power_solved_circuit_member_stage WHERE part_idx = -1
+             SELECT member_kind, osm_type, osm_id, circuit_id FROM solved_links
              UNION
-             SELECT 'L'::char(1), 'W'::char(1), way_id, circuit_id FROM inactive_ways
-             UNION
-             SELECT 'S'::char(1), CASE mtype WHEN 'w' THEN 'W'::char(1) ELSE 'R'::char(1) END, mid, circuit_id
-             FROM inactive_direct
-             WHERE mtype IN ('w', 'r') AND role IN ('substation', 'sub_station', 'endpoint')
+             SELECT member_kind, osm_type, osm_id, circuit_id FROM inactive_links
          )
-         INSERT INTO power_circuit_summary_stage (member_kind, osm_type, osm_id, circuit_ids, circuits)
+         INSERT INTO {target_table} (member_kind, osm_type, osm_id, circuit_ids, circuits)
          SELECT
              wl.member_kind, wl.osm_type, wl.osm_id,
              ';' || string_agg(ai.circuit_id::text, ';' ORDER BY ai.circuit_id) || ';',
              jsonb_agg(ai.info ORDER BY (ai.circuit_id < 0) ASC, ai.max_voltage DESC NULLS LAST, ai.name NULLS LAST, ai.circuit_id)::text
          FROM whole_links wl
          JOIN all_info ai ON ai.circuit_id = wl.circuit_id
-         GROUP BY wl.member_kind, wl.osm_type, wl.osm_id;
+         GROUP BY wl.member_kind, wl.osm_type, wl.osm_id
+         {conflict_clause}"
+    )
+}
+
+async fn build_full_circuit_summary_stage(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+) -> Result<()> {
+    let edges_select = circuit_edges_agg_select_sql(
+        "power_solved_circuit_stage",
+        "power_solved_circuit_edge_stage",
+        None,
+    );
+    let summary_insert = circuit_summary_insert_sql(
+        "power_circuit_summary_stage",
+        "power_solved_circuit_stage",
+        "power_solved_circuit_member_stage",
+        "tmp_circuit_edges_stage",
+        None,
+        false,
+    );
+    let sql = format!(
+        "DROP TABLE IF EXISTS tmp_circuit_edges_stage;
+         CREATE TEMP TABLE tmp_circuit_edges_stage (
+             circuit_id bigint PRIMARY KEY,
+             edge_count integer NOT NULL,
+             edges jsonb NOT NULL
+         );
+         INSERT INTO tmp_circuit_edges_stage (circuit_id, edge_count, edges)
+         {edges_select};
+
+         {summary_insert};
 
          UPDATE power_grid_line_split_stage sp
          SET circuits = sub.circuits
@@ -994,13 +1108,13 @@ async fn commit_full_stage_transaction(
          INSERT INTO power_solved_circuit (
              circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
              open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
-             max_voltage, voltage_pretty, frequency, is_dc, length_km,
+             max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
              substation_names, bbox, anomaly_count, anomalies
          )
          SELECT
              circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
              open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
-             max_voltage, voltage_pretty, frequency, is_dc, length_km,
+             max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
              substation_names, bbox, anomaly_count, anomalies
          FROM power_solved_circuit_stage
          ON CONFLICT (circuit_id) DO UPDATE
@@ -1013,7 +1127,8 @@ async fn commit_full_stage_transaction(
              bus_index = EXCLUDED.bus_index, bus_count = EXCLUDED.bus_count,
              max_voltage = EXCLUDED.max_voltage, voltage_pretty = EXCLUDED.voltage_pretty,
              frequency = EXCLUDED.frequency, is_dc = EXCLUDED.is_dc,
-             length_km = EXCLUDED.length_km, substation_names = EXCLUDED.substation_names,
+             length_km = EXCLUDED.length_km, effective_km = EXCLUDED.effective_km,
+             substation_names = EXCLUDED.substation_names,
              bbox = EXCLUDED.bbox, anomaly_count = EXCLUDED.anomaly_count,
              anomalies = EXCLUDED.anomalies
          WHERE power_solved_circuit.kind IS DISTINCT FROM EXCLUDED.kind
@@ -1026,6 +1141,7 @@ async fn commit_full_stage_transaction(
             OR power_solved_circuit.bus_count IS DISTINCT FROM EXCLUDED.bus_count
             OR power_solved_circuit.max_voltage IS DISTINCT FROM EXCLUDED.max_voltage
             OR power_solved_circuit.length_km IS DISTINCT FROM EXCLUDED.length_km
+            OR power_solved_circuit.effective_km IS DISTINCT FROM EXCLUDED.effective_km
             OR power_solved_circuit.substation_names IS DISTINCT FROM EXCLUDED.substation_names
             OR power_solved_circuit.bbox IS DISTINCT FROM EXCLUDED.bbox
             OR power_solved_circuit.anomaly_count IS DISTINCT FROM EXCLUDED.anomaly_count
@@ -1060,6 +1176,20 @@ async fn commit_full_stage_transaction(
          WHERE power_solved_circuit_edge.via_osm_type IS DISTINCT FROM EXCLUDED.via_osm_type
             OR power_solved_circuit_edge.weight IS DISTINCT FROM EXCLUDED.weight
             OR power_solved_circuit_edge.is_intertie IS DISTINCT FROM EXCLUDED.is_intertie;
+
+         DELETE FROM power_solved_substation s
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_solved_substation_stage st
+             WHERE st.osm_type = s.osm_type AND st.osm_id = s.osm_id
+         );
+         INSERT INTO power_solved_substation (osm_type, osm_id, role, detail, note)
+         SELECT osm_type, osm_id, role, detail, note
+         FROM power_solved_substation_stage
+         ON CONFLICT (osm_type, osm_id) DO UPDATE
+         SET role = EXCLUDED.role, detail = EXCLUDED.detail, note = EXCLUDED.note
+         WHERE power_solved_substation.role IS DISTINCT FROM EXCLUDED.role
+            OR power_solved_substation.detail IS DISTINCT FROM EXCLUDED.detail
+            OR power_solved_substation.note IS DISTINCT FROM EXCLUDED.note;
 
          DELETE FROM power_grid_membership m
          WHERE NOT EXISTS (
@@ -1155,16 +1285,18 @@ async fn commit_full_stage_transaction(
 
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
-                              tmp_conv_polys, tmp_dc_subs, tmp_fine_subs, tmp_mapped_dc_ways,
+                              tmp_conv_polys, tmp_inferred_conv_subs, tmp_fine_subs, tmp_mapped_dc_ways,
                               tmp_labeled_line_endpoints,
                               power_solved_circuit_stage, power_solved_circuit_member_stage,
-                              power_solved_circuit_edge_stage, power_grid_membership_stage,
+                              power_solved_circuit_edge_stage, power_solved_substation_stage,
+                              power_grid_membership_stage,
                               power_grid_line_split_raw, power_grid_line_split_stage,
                               power_grid_stats_stage, power_grid_seams_raw,
                               power_grid_seams_stage, power_circuit_summary_stage;
          ANALYZE power_solved_circuit;
          ANALYZE power_solved_circuit_member;
          ANALYZE power_solved_circuit_edge;
+         ANALYZE power_solved_substation;
          ANALYZE power_grid_membership;
          ANALYZE power_grid_line_split;
          ANALYZE power_grid_stats;
