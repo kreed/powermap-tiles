@@ -514,12 +514,32 @@ async fn fetch_substations(
                  s.is_explicit_converter,
                  s.is_inferred_converter,
                  s.is_opaque_conv,
-                 EXISTS (
-                     SELECT 1 FROM power_line b
-                     WHERE b.kind IN ('line', 'cable')
-                       AND NOT b.is_dc AND NOT b.disused AND NOT b.construction
-                       AND ST_Intersects(s.geom, b.geom)
-                       AND COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
+                 (
+                     EXISTS (
+                         SELECT 1 FROM power_line b
+                         WHERE b.kind IN ('line', 'cable')
+                           AND NOT b.is_dc AND NOT b.disused AND NOT b.construction
+                           AND ST_Intersects(s.geom, b.geom)
+                           AND COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
+                     )
+                     OR (
+                         EXISTS (
+                             SELECT 1 FROM power_point ep
+                             WHERE ep.kind IN ('switch', 'transformer', 'compensator')
+                               AND NOT ep.disused AND NOT ep.construction
+                               AND ST_Intersects(s.geom, ep.geom)
+                         )
+                         AND (
+                             SELECT count(*) FROM (
+                                 SELECT 1 FROM power_line b
+                                 WHERE b.kind IN ('line', 'cable')
+                                   AND NOT b.is_dc AND NOT b.disused AND NOT b.construction
+                                   AND b.max_voltage >= $1
+                                   AND ST_Covers(s.geom, b.geom)
+                                 LIMIT 3
+                             ) cov
+                         ) >= 3
+                     )
                  ) AS has_internal_wiring,
                  (
                      EXISTS (
