@@ -286,6 +286,7 @@ async fn materialize_barriers_and_converters(
                  WHERE ac.kind IN ('line', 'cable')
                    AND NOT ac.is_dc AND NOT ac.disused AND NOT ac.construction
                    AND ac.max_voltage >= $1
+                   AND ST_DWithin(c.geom, ac.geom, 30)
                    AND (ST_DWithin(c.geom, ST_StartPoint(ac.geom), 30) OR ST_DWithin(c.geom, ST_EndPoint(ac.geom), 30))
              )
                AND NOT EXISTS (
@@ -303,6 +304,7 @@ async fn materialize_barriers_and_converters(
              JOIN tmp_delta_scope_subs ss ON ss.osm_type = poly.osm_type AND ss.osm_id = poly.osm_id
              JOIN power_line dc
                ON dc.is_dc AND NOT dc.disused AND NOT dc.construction
+              AND ST_DWithin(poly.geom, dc.geom, 30)
               AND (ST_DWithin(poly.geom, ST_StartPoint(dc.geom), 30) OR ST_DWithin(poly.geom, ST_EndPoint(dc.geom), 30))
              WHERE poly.kind = 'substation'
                AND NOT poly.disused AND NOT poly.construction
@@ -316,6 +318,7 @@ async fn materialize_barriers_and_converters(
                    WHERE ac.kind IN ('line', 'cable')
                      AND NOT ac.is_dc AND NOT ac.disused AND NOT ac.construction
                      AND ac.max_voltage >= $1
+                     AND ST_DWithin(poly.geom, ac.geom, 30)
                      AND (ST_DWithin(poly.geom, ST_StartPoint(ac.geom), 30) OR ST_DWithin(poly.geom, ST_EndPoint(ac.geom), 30))
                )
                AND NOT EXISTS (
@@ -708,6 +711,7 @@ async fn fetch_lines(
              l.frequency,
              l.is_dc,
              l.normally_open,
+             (COALESCE(lower(l.transmission_system), '') = 'switchable') AS is_switchable,
              l.line_subtype,
              l.operator,
              ST_Length(l.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(l.geom), 4326)))) / 1000.0 AS length_km,
@@ -793,6 +797,7 @@ async fn fetch_lines(
             frequency_raw: freq_raw,
             is_dc,
             normally_open: r.get("normally_open"),
+            is_switchable: r.get("is_switchable"),
             line_subtype: r.get("line_subtype"),
             operator: r.get("operator"),
             length_km: r.get::<Option<f64>, _>("length_km").unwrap_or(0.0).max(0.0),

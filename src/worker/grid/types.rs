@@ -248,6 +248,7 @@ pub struct LineInput {
     pub frequency_raw: Option<String>,
     pub is_dc: bool,
     pub normally_open: bool,
+    pub is_switchable: bool,
     pub line_subtype: Option<String>,
     pub operator: Option<String>,
     pub length_km: f64,
