@@ -499,9 +499,12 @@ pub(crate) fn find_weighted_circuit_seams(
         return SeamCut::Disconnected;
     }
 
-    // 3. Gather edges inside this component.
+    // 3. Gather synchronous AC edges inside this component.
     let mut active_edges: Vec<(usize, usize, usize)> = Vec::new(); // (edge_idx, local_a, local_b)
     for (eidx, e) in circuit_out.edges.iter().enumerate() {
+        if !e.link_kind.is_synchronous_ac() {
+            continue;
+        }
         let (Some(&ga), Some(&gb)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
         else {
             continue;
@@ -1234,7 +1237,7 @@ fn print_corridor(
 #[cfg(test)]
 mod tests {
     use super::super::circuits::{
-        MappedCircuitInput, MappedRelationKind, SubstationInput, SubstationMode,
+        MappedCircuitInput, MappedRelationKind, SubstationInput, SubstationMode, SubstationRole,
         format_voltage_pretty,
     };
     use super::*;
@@ -1280,6 +1283,7 @@ mod tests {
             lon: -91.50,
             bbox: [-91.51, 34.49, -91.49, 34.51],
             mode: SubstationMode::Coarse,
+            role: SubstationRole::Regular,
             way_ends: vec![(102, Some(false)), (202, Some(false))],
         }];
         let mapped = vec![

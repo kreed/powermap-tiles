@@ -106,6 +106,11 @@ pub enum CircuitLinkKind {
     SubstationEndpoint,
     UnmarkedCrossing,
     VoltageMismatch,
+    /// Asynchronous AC↔DC link across a converter node or converter substation.
+    DcConverter,
+    /// Asynchronous or normally-open AC↔AC boundary (back-to-back converter,
+    /// VFT, open switch, or normally-open AC tie circuit).
+    Tie,
 }
 
 impl CircuitLinkKind {
@@ -115,8 +120,33 @@ impl CircuitLinkKind {
             Self::SubstationEndpoint => "substation_endpoint",
             Self::UnmarkedCrossing => "unmarked_crossing",
             Self::VoltageMismatch => "voltage_mismatch",
+            Self::DcConverter => "dc_converter",
+            Self::Tie => "tie",
         }
     }
+
+    /// True for edges that synchronously couple active AC circuits in Stage 2a
+    /// and weighted min-cut seam tracing.
+    pub fn is_synchronous_ac(self) -> bool {
+        matches!(
+            self,
+            Self::SharedNode
+                | Self::SubstationEndpoint
+                | Self::UnmarkedCrossing
+                | Self::VoltageMismatch
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstationRole {
+    /// Standard AC substation.
+    Regular,
+    /// HVDC / back-to-back / VFT converter substation.
+    /// `opaque = true` when no explicit `power=converter` node is wired on its lines.
+    Converter { opaque: bool },
+    /// Overhead-to-cable transition substation (bridges DC segments, never bridges AC).
+    Transition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +191,8 @@ pub struct SubstationInput {
     pub lon: f64,
     pub bbox: [f64; 4],
     pub mode: SubstationMode,
-    /// `(way_osm_id, is_start)` for bulk AC line endpoints touching this substation
+    pub role: SubstationRole,
+    /// `(way_osm_id, is_start)` for bulk AC/DC line endpoints touching this substation
     /// (`None` matches all runs of a way in unit tests).
     pub way_ends: Vec<(i64, Option<bool>)>,
 }
@@ -236,6 +267,7 @@ pub struct SolvedCircuitEdge {
     pub via_osm_type: Option<char>,
     pub via_osm_id: i64,
     pub weight: u32,
+    pub is_intertie: bool,
 }
 
 #[derive(Debug, Clone)]

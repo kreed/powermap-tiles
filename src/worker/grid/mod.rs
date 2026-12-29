@@ -15,8 +15,8 @@ use tracing::{info, warn};
 
 pub use seeds::{GRID_SEEDS, GRID_SOLVE_ADVISORY_LOCK_KEY, GridSeed, LineFreq, classify_frequency};
 pub use solve::{
-    GridMembership, GridRunSummary, GridStatRow, HvdcLine, LineSplitPart, PersistedSeamRow,
-    Stage2Output, resolve_intra_grid_hvdc, solve_grids_from_circuits,
+    GridMembership, GridRunSummary, GridStatRow, LineSplitPart, PersistedSeamRow, Stage2Output,
+    solve_grids_from_circuits,
 };
 
 /// Compute Stage 1 electrical connectivity (mapped + synthetic circuits &
@@ -87,14 +87,9 @@ async fn compute_and_store_grids_locked(
     let stage2 = solve::solve_grids_from_circuits(&circuit_out, &graph.lines, GRID_SEEDS);
     let stage2_ms = stage2_start.elapsed().as_millis();
 
-    let counts = persist::stage_and_commit_full_solve(
-        conn,
-        &solve_started_at,
-        &graph,
-        &circuit_out,
-        &stage2,
-    )
-    .await?;
+    let counts =
+        persist::stage_and_commit_full_solve(conn, &solve_started_at, &circuit_out, &stage2)
+            .await?;
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let total_circuits = circuit_out.circuits.len();
@@ -116,7 +111,8 @@ async fn compute_and_store_grids_locked(
         circuit_partitioned_nodes = circuit_out.circuit_partitioned_nodes,
         grids = stage2.stats.len(),
         members = counts.staged_members,
-        hvdc_tagged = counts.hvdc_tagged,
+        hvdc_circuits_tagged = stage2.hvdc_circuits_tagged,
+        intertie_edges = stage2.intertie_edges.len(),
         multi_grid_members = counts.staged_multi_grid_members,
         split_ways = counts.staged_split_ways,
         split_parts = counts.staged_split_parts,

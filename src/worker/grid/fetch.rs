@@ -5,7 +5,7 @@ use sqlx::{AssertSqlSafe, Row};
 
 use super::circuits::{
     BarrierKind, LineInput, MappedCircuitInput, MappedRelationKind, OpenReason, SubstationInput,
-    SubstationMode,
+    SubstationMode, SubstationRole,
 };
 use super::seeds::{CORE_MIN_VOLTAGE, LineFreq, classify_frequency};
 
@@ -19,10 +19,8 @@ pub(crate) enum FetchScope {
 }
 
 pub(crate) struct CircuitGraphData {
-    pub has_slim_ways: bool,
     pub lines: Vec<LineInput>,
     pub blocked_nodes: HashMap<i64, BarrierKind>,
-    pub dc_blocked_nodes: HashSet<i64>,
     pub crossing_nodes: HashSet<i64>,
     pub substations: Vec<SubstationInput>,
     pub mapped_circuits: Vec<MappedCircuitInput>,
@@ -45,7 +43,7 @@ pub(crate) async fn fetch_circuit_graph_scoped(
             .context("checking planet_osm_ways")?;
 
     materialize_barriers_and_converters(conn, scope, has_slim_ways).await?;
-    let (blocked_nodes, dc_blocked_nodes, crossing_nodes) =
+    let (blocked_nodes, crossing_nodes) =
         fetch_barrier_and_crossing_nodes(conn, has_slim_ways).await?;
     let (substations, fine_types, fine_ids) = fetch_substations(conn, scope).await?;
 
@@ -81,10 +79,8 @@ pub(crate) async fn fetch_circuit_graph_scoped(
     let mapped_circuits = fetch_mapped_circuits(conn, scope).await?;
 
     Ok(CircuitGraphData {
-        has_slim_ways,
         lines,
         blocked_nodes,
-        dc_blocked_nodes,
         crossing_nodes,
         substations,
         mapped_circuits,
@@ -297,9 +293,8 @@ async fn materialize_barriers_and_converters(
 async fn fetch_barrier_and_crossing_nodes(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     has_slim_ways: bool,
-) -> Result<(HashMap<i64, BarrierKind>, HashSet<i64>, HashSet<i64>)> {
+) -> Result<(HashMap<i64, BarrierKind>, HashSet<i64>)> {
     let mut blocked_nodes: HashMap<i64, BarrierKind> = HashMap::new();
-    let mut dc_blocked_nodes: HashSet<i64> = HashSet::new();
 
     let explicit_sql = if has_slim_ways {
         "SELECT osm_id AS nid, barrier_kind FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier
@@ -319,7 +314,6 @@ async fn fetch_barrier_and_crossing_nodes(
             Some("jumper_no") => BarrierKind::JumperNo,
             _ => BarrierKind::Switch,
         };
-        dc_blocked_nodes.insert(nid);
         blocked_nodes.entry(nid).or_insert(bkind);
     }
 
@@ -376,7 +370,7 @@ async fn fetch_barrier_and_crossing_nodes(
         .into_iter()
         .collect();
 
-    Ok((blocked_nodes, dc_blocked_nodes, crossing_nodes))
+    Ok((blocked_nodes, crossing_nodes))
 }
 
 async fn fetch_substations(
@@ -396,54 +390,79 @@ async fn fetch_substations(
 
     let sql = format!(
         "WITH scoped_lines AS (
-             SELECT l.osm_id, l.geom
+             SELECT l.osm_id, l.is_dc, l.geom
              FROM power_line l
              {way_scope_join}
              WHERE l.kind IN ('line', 'cable')
-               AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+               AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
                AND l.max_voltage >= $1
          ),
          bulk_endpoints AS (
-             SELECT osm_id, true AS is_start, ST_StartPoint(geom) AS pt FROM scoped_lines
+             SELECT osm_id, is_dc, true AS is_start, ST_StartPoint(geom) AS pt FROM scoped_lines
              UNION ALL
-             SELECT osm_id, false AS is_start, ST_EndPoint(geom) AS pt FROM scoped_lines
+             SELECT osm_id, is_dc, false AS is_start, ST_EndPoint(geom) AS pt FROM scoped_lines
+         ),
+         sub_base AS (
+             SELECT
+                 poly.osm_type,
+                 poly.osm_id,
+                 poly.geom,
+                 power_substation_has_any(poly.substation, ARRAY['transition']) AS is_transition,
+                 (
+                     power_substation_has_any(poly.substation, ARRAY['converter'])
+                     OR EXISTS (
+                         SELECT 1 FROM tmp_conv_polys cp
+                         WHERE cp.osm_type = poly.osm_type AND cp.osm_id = poly.osm_id
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM tmp_dc_subs ds
+                         WHERE ds.osm_type = poly.osm_type AND ds.osm_id = poly.osm_id
+                     )
+                 ) AS is_converter,
+                 EXISTS (
+                     SELECT 1 FROM tmp_conv_polys cp
+                     WHERE cp.osm_type = poly.osm_type AND cp.osm_id = poly.osm_id
+                 ) AS is_opaque_conv
+             FROM power_polygon poly
+             {sub_scope_join}
+             WHERE poly.kind = 'substation'
+               AND NOT poly.disused AND NOT poly.construction
+               AND NOT power_substation_has_any(poly.substation, ARRAY['traction'])
          ),
          sub_hits AS (
              SELECT
                  poly.osm_type,
                  poly.osm_id,
                  poly.geom,
+                 poly.is_transition,
+                 poly.is_converter,
+                 poly.is_opaque_conv,
                  array_agg(e.osm_id ORDER BY e.osm_id, e.is_start) AS way_ids,
                  array_agg(e.is_start ORDER BY e.osm_id, e.is_start) AS way_is_start,
                  array_agg(e.osm_id ORDER BY e.osm_id, e.is_start)
                      FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_ids,
                  array_agg(e.is_start ORDER BY e.osm_id, e.is_start)
                      FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_is_start
-             FROM power_polygon poly
-             {sub_scope_join}
-             JOIN bulk_endpoints e ON ST_DWithin(poly.geom, e.pt, 15)
-             WHERE poly.kind = 'substation'
-               AND NOT poly.disused AND NOT poly.construction
-               AND NOT power_substation_has_any(poly.substation, ARRAY['converter', 'traction', 'transition'])
-               AND NOT EXISTS (
-                   SELECT 1 FROM tmp_conv_polys cp
-                   WHERE cp.osm_type = poly.osm_type AND cp.osm_id = poly.osm_id
+             FROM sub_base poly
+             JOIN bulk_endpoints e
+               ON (
+                   ((poly.is_converter OR poly.is_transition OR e.is_dc) AND ST_DWithin(poly.geom, e.pt, 30))
+                   OR (NOT poly.is_converter AND NOT poly.is_transition AND NOT e.is_dc AND ST_DWithin(poly.geom, e.pt, 15))
                )
-               AND NOT EXISTS (
-                   SELECT 1 FROM tmp_dc_subs ds
-                   WHERE ds.osm_type = poly.osm_type AND ds.osm_id = poly.osm_id
-               )
-             GROUP BY poly.osm_type, poly.osm_id, poly.geom
+             GROUP BY poly.osm_type, poly.osm_id, poly.geom, poly.is_transition, poly.is_converter, poly.is_opaque_conv
          ),
          sub_classified AS (
              SELECT
                  s.osm_type::text AS osm_type,
                  s.osm_id,
                  s.geom,
+                 s.is_transition,
+                 s.is_converter,
+                 s.is_opaque_conv,
                  EXISTS (
                      SELECT 1 FROM power_line b
                      WHERE b.kind IN ('line', 'cable')
-                       AND NOT b.disused AND NOT b.construction
+                       AND NOT b.is_dc AND NOT b.disused AND NOT b.construction
                        AND ST_Intersects(s.geom, b.geom)
                        AND COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
                  ) AS has_internal_wiring,
@@ -481,15 +500,20 @@ async fn fetch_substations(
              ST_YMin(ST_Transform(ST_Envelope(sc.geom), 4326)) AS south,
              ST_XMax(ST_Transform(ST_Envelope(sc.geom), 4326)) AS east,
              ST_YMax(ST_Transform(ST_Envelope(sc.geom), 4326)) AS north,
+             sc.is_transition,
+             sc.is_converter,
+             sc.is_opaque_conv,
              sc.has_internal_wiring,
              sc.has_barriers,
              CASE
-                 WHEN (sc.has_internal_wiring OR sc.has_barriers) AND sc.inner_way_ids IS NOT NULL
+                 WHEN NOT sc.is_converter AND NOT sc.is_transition
+                  AND (sc.has_internal_wiring OR sc.has_barriers) AND sc.inner_way_ids IS NOT NULL
                  THEN sc.inner_way_ids
                  ELSE sc.way_ids
              END AS way_ids,
              CASE
-                 WHEN (sc.has_internal_wiring OR sc.has_barriers) AND sc.inner_way_ids IS NOT NULL
+                 WHEN NOT sc.is_converter AND NOT sc.is_transition
+                  AND (sc.has_internal_wiring OR sc.has_barriers) AND sc.inner_way_ids IS NOT NULL
                  THEN sc.inner_way_is_start
                  ELSE sc.way_is_start
              END AS way_is_start
@@ -502,7 +526,7 @@ async fn fetch_substations(
         .bind(CORE_MIN_VOLTAGE)
         .fetch_all(&mut **conn)
         .await
-        .context("fetching and classifying AC substations")?;
+        .context("fetching and classifying substations")?;
 
     let mut substations = Vec::with_capacity(sub_rows.len());
     let mut fine_types = Vec::new();
@@ -514,14 +538,36 @@ async fn fetch_substations(
             continue;
         };
         let osm_id: i64 = r.get("osm_id");
+        let is_transition: bool = r.get("is_transition");
+        let is_converter: bool = r.get("is_converter");
+        let is_opaque_conv: bool = r.get("is_opaque_conv");
         let has_internal_wiring: bool = r.get("has_internal_wiring");
         let has_barriers: bool = r.get("has_barriers");
-        let mode = if has_internal_wiring || has_barriers {
+        let (role, mode) = if is_transition {
+            (SubstationRole::Transition, SubstationMode::NonBridging)
+        } else if is_converter {
+            if !is_opaque_conv && (has_internal_wiring || has_barriers) {
+                fine_types.push(osm_type_str.clone());
+                fine_ids.push(osm_id);
+                (
+                    SubstationRole::Converter { opaque: false },
+                    SubstationMode::Fine { has_barriers: true },
+                )
+            } else {
+                (
+                    SubstationRole::Converter { opaque: true },
+                    SubstationMode::NonBridging,
+                )
+            }
+        } else if has_internal_wiring || has_barriers {
             fine_types.push(osm_type_str.clone());
             fine_ids.push(osm_id);
-            SubstationMode::Fine { has_barriers }
+            (
+                SubstationRole::Regular,
+                SubstationMode::Fine { has_barriers },
+            )
         } else {
-            SubstationMode::Coarse
+            (SubstationRole::Regular, SubstationMode::Coarse)
         };
         let way_ids: Vec<i64> = r.get("way_ids");
         let way_is_start: Vec<bool> = r.get("way_is_start");
@@ -542,6 +588,7 @@ async fn fetch_substations(
                 r.get::<Option<f64>, _>("north").unwrap_or(lat),
             ],
             mode,
+            role,
             way_ends: way_ids
                 .into_iter()
                 .zip(way_is_start)
@@ -576,6 +623,27 @@ async fn fetch_lines(
         )
     };
 
+    let has_circuits: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.power_circuit') IS NOT NULL")
+            .fetch_one(&mut **conn)
+            .await
+            .context("checking power_circuit for DC member ways")?;
+    sqlx::raw_sql("DROP TABLE IF EXISTS tmp_mapped_dc_ways; CREATE TEMP TABLE tmp_mapped_dc_ways (osm_id bigint PRIMARY KEY);")
+        .execute(&mut **conn)
+        .await?;
+    if has_circuits {
+        sqlx::raw_sql(
+            "INSERT INTO tmp_mapped_dc_ways (osm_id)
+             SELECT DISTINCT unnest(way_ids)
+             FROM power_circuit
+             WHERE is_dc AND NOT disused AND NOT construction
+             ON CONFLICT DO NOTHING;",
+        )
+        .execute(&mut **conn)
+        .await
+        .context("materializing tmp_mapped_dc_ways")?;
+    }
+
     let sql = format!(
         "SELECT
              l.osm_id,
@@ -602,7 +670,8 @@ async fn fetch_lines(
          LEFT JOIN LATERAL (
              SELECT f.osm_type::text AS sub_type, f.osm_id AS sub_id
              FROM tmp_fine_subs f
-             WHERE ST_Intersects(f.geom, l.geom)
+             WHERE NOT l.is_dc
+               AND ST_Intersects(f.geom, l.geom)
                AND (
                    COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
                    OR ST_Covers(f.geom, l.geom)
@@ -616,15 +685,19 @@ async fn fetch_lines(
              LIMIT 1
          ) fs ON true
          WHERE l.kind IN ('line', 'cable')
-           AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+           AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
            AND (
                l.max_voltage >= $1
-               OR (COALESCE(l.line_subtype, '') IN ('busbar', 'bay') AND fs.sub_id IS NOT NULL)
+               OR (NOT l.is_dc AND COALESCE(l.line_subtype, '') IN ('busbar', 'bay') AND fs.sub_id IS NOT NULL)
+               OR (l.is_dc AND EXISTS (SELECT 1 FROM tmp_mapped_dc_ways mdw WHERE mdw.osm_id = l.osm_id))
            )
-           AND NOT EXISTS (
-               SELECT 1 FROM tmp_conv_polys cp
-               WHERE ST_Intersects(cp.geom, l.geom)
-                 AND (ST_Within(l.geom, ST_Buffer(cp.geom, 10)) OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay'))
+           AND (
+               l.is_dc
+               OR NOT EXISTS (
+                   SELECT 1 FROM tmp_conv_polys cp
+                   WHERE ST_Intersects(cp.geom, l.geom)
+                     AND (ST_Within(l.geom, ST_Buffer(cp.geom, 10)) OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay'))
+               )
            )"
     );
 
@@ -632,32 +705,37 @@ async fn fetch_lines(
         .bind(CORE_MIN_VOLTAGE)
         .fetch_all(&mut **conn)
         .await
-        .context("fetching AC bulk and fine-substation internal lines")?;
+        .context("fetching AC/DC bulk and fine-substation internal lines")?;
 
     let mut lines = Vec::with_capacity(line_rows.len());
     for r in line_rows {
         let freq_raw: Option<String> = r.get("frequency");
         let freq = classify_frequency(freq_raw.as_deref());
-        if matches!(freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed) {
+        if matches!(freq, LineFreq::Traction | LineFreq::Mixed) {
             continue;
         }
+        let is_dc = r.get::<bool, _>("is_dc") || freq == LineFreq::Dc;
         let lat: f64 = r.get::<Option<f64>, _>("lat").unwrap_or(0.0);
         let lon: f64 = r.get::<Option<f64>, _>("lon").unwrap_or(0.0);
-        let in_substation = match (
-            r.get::<Option<String>, _>("sub_type"),
-            r.get::<Option<i64>, _>("sub_id"),
-        ) {
-            (Some(t), Some(id)) => t.chars().next().map(|ch| (ch, id)),
-            _ => None,
+        let in_substation = if is_dc {
+            None
+        } else {
+            match (
+                r.get::<Option<String>, _>("sub_type"),
+                r.get::<Option<i64>, _>("sub_id"),
+            ) {
+                (Some(t), Some(id)) => t.chars().next().map(|ch| (ch, id)),
+                _ => None,
+            }
         };
         lines.push(LineInput {
             osm_id: r.get("osm_id"),
             voltages: r.get::<Option<Vec<i32>>, _>("voltages").unwrap_or_default(),
             max_voltage: r.get("max_voltage"),
             voltage_pretty: r.get("voltage_pretty"),
-            freq,
+            freq: if is_dc { LineFreq::Dc } else { freq },
             frequency_raw: freq_raw,
-            is_dc: r.get("is_dc"),
+            is_dc,
             line_subtype: r.get("line_subtype"),
             operator: r.get("operator"),
             length_km: r.get::<Option<f64>, _>("length_km").unwrap_or(0.0).max(0.0),

@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use tracing::warn;
 
-use super::circuits::{CircuitSolveOutput, LineInput, SolvedCircuitKind, SolvedCircuitMember};
+use super::circuits::{
+    CircuitLinkKind, CircuitSolveOutput, LineInput, SolvedCircuitKind, SolvedCircuitMember,
+};
 use super::seams::{
     SeamAnchor, SeamCut, SeamElement, circuit_min_dist_to_point, find_weighted_circuit_seams,
 };
@@ -62,6 +64,8 @@ pub struct PersistedSeamRow {
 #[derive(Debug, Clone)]
 pub struct Stage2Output {
     pub circuit_grid_ids: HashMap<i64, String>,
+    pub intertie_edges: HashSet<(i64, i64, CircuitLinkKind, i64)>,
+    pub hvdc_circuits_tagged: usize,
     pub memberships: Vec<GridMembership>,
     pub line_splits: Vec<LineSplitPart>,
     pub split_members: Vec<SolvedCircuitMember>,
@@ -112,6 +116,9 @@ pub(crate) fn build_stage2_topology<'a>(
 
     let mut dsu = Dsu::new(nc);
     for e in &circuit_out.edges {
+        if !e.link_kind.is_synchronous_ac() {
+            continue;
+        }
         let (Some(&ia), Some(&ib)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
         else {
             continue;
@@ -706,12 +713,20 @@ pub fn solve_grids_from_circuits(
         }
     }
 
+    // 3b. Resolve intra-grid DC circuits from Stage 1 `dc_converter` edges, include
+    //     tagged intra-grid DC corridors in `power_grid_stats`, and mark true
+    //     interties on `tie` and inter-grid `dc_converter` edges.
+    let (hvdc_circuits_tagged, intertie_edges) =
+        resolve_dc_grids_and_interties(circuit_out, &mut circuit_grid_ids, &mut stats);
+
     // 4. Project child feature memberships & split-way parts from solved circuits.
     let (memberships, line_splits, split_members) =
         project_child_memberships(circuit_out, lines, &circuit_grid_ids);
 
     Stage2Output {
         circuit_grid_ids,
+        intertie_edges,
+        hvdc_circuits_tagged,
         memberships,
         line_splits,
         split_members,
@@ -719,6 +734,208 @@ pub fn solve_grids_from_circuits(
         seams: persisted_seams,
         seed_collisions,
     }
+}
+
+/// Pure-graph Stage 2b + 2c pass:
+/// - Unions connected non-open DC circuits across DC-to-DC edges (`SharedNode`,
+///   `SubstationEndpoint` at transitions).
+/// - Groups incident `DcConverter` edges by converter terminal `(via_osm_type, via_osm_id)`.
+///   When a DC corridor has >= 2 terminals and every terminal's AC grid set shares the
+///   exact same unique `grid_id`, assigns that `grid_id` to the DC circuits and adds
+///   their route length / way count / max voltage into `stats`.
+/// - Marks `is_intertie = true` on `DcConverter` edges of inter-grid DC corridors
+///   (terminals spanning >= 2 distinct AC grids) and on `Tie` edges bridging distinct
+///   AC grids (directly or through a normally-open AC tie circuit).
+fn resolve_dc_grids_and_interties(
+    circuit_out: &CircuitSolveOutput,
+    circuit_grid_ids: &mut HashMap<i64, String>,
+    stats: &mut [GridStatRow],
+) -> (usize, HashSet<(i64, i64, CircuitLinkKind, i64)>) {
+    let nc = circuit_out.circuits.len();
+    let mut cid_to_idx: HashMap<i64, usize> = HashMap::with_capacity(nc);
+    for (idx, c) in circuit_out.circuits.iter().enumerate() {
+        cid_to_idx.insert(c.circuit_id, idx);
+    }
+
+    let is_active_dc = |idx: usize| -> bool {
+        let c = &circuit_out.circuits[idx];
+        c.is_dc && !c.normally_open
+    };
+
+    // Union connected active DC circuits along DC-to-DC edges.
+    let mut dc_dsu = Dsu::new(nc);
+    for e in &circuit_out.edges {
+        if !e.link_kind.is_synchronous_ac() {
+            continue;
+        }
+        let (Some(&ia), Some(&ib)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
+        else {
+            continue;
+        };
+        if is_active_dc(ia) && is_active_dc(ib) {
+            dc_dsu.union(ia, ib);
+        }
+    }
+
+    let mut dc_corridors: HashMap<usize, Vec<usize>> = HashMap::new();
+    for idx in 0..nc {
+        if is_active_dc(idx) {
+            dc_corridors.entry(dc_dsu.find(idx)).or_default().push(idx);
+        }
+    }
+
+    type EdgeKey = (i64, i64, CircuitLinkKind, i64);
+    type ConvEdgeEntry = (Option<char>, i64, i64, EdgeKey);
+    let mut corridor_conv_edges: HashMap<usize, Vec<ConvEdgeEntry>> = HashMap::new();
+    for e in &circuit_out.edges {
+        if e.link_kind != CircuitLinkKind::DcConverter {
+            continue;
+        }
+        let (Some(&ia), Some(&ib)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
+        else {
+            continue;
+        };
+        let (dc_idx, ac_cid) = if is_active_dc(ia) && circuit_out.circuits[ib].is_active_ac() {
+            (ia, e.circuit_b)
+        } else if is_active_dc(ib) && circuit_out.circuits[ia].is_active_ac() {
+            (ib, e.circuit_a)
+        } else {
+            continue;
+        };
+        corridor_conv_edges
+            .entry(dc_dsu.find(dc_idx))
+            .or_default()
+            .push((
+                e.via_osm_type,
+                e.via_osm_id,
+                ac_cid,
+                (e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id),
+            ));
+    }
+
+    let mut stats_idx_by_grid: HashMap<String, usize> = HashMap::with_capacity(stats.len());
+    for (idx, row) in stats.iter().enumerate() {
+        stats_idx_by_grid.insert(row.grid_id.clone(), idx);
+    }
+
+    let mut hvdc_circuits_tagged = 0usize;
+    let mut intertie_edges: HashSet<EdgeKey> = HashSet::new();
+    let mut dc_grid_ways_seen: HashMap<usize, HashSet<i64>> = HashMap::new();
+
+    for (root, cidxs) in dc_corridors {
+        let Some(conv_list) = corridor_conv_edges.get(&root) else {
+            continue;
+        };
+        let mut terminals: HashMap<(Option<char>, i64), HashSet<&str>> = HashMap::new();
+        for &(vt, vid, ac_cid, _) in conv_list {
+            let entry = terminals.entry((vt, vid)).or_default();
+            if let Some(gid) = circuit_grid_ids.get(&ac_cid) {
+                entry.insert(gid.as_str());
+            }
+        }
+        if terminals.len() < 2 {
+            continue;
+        }
+
+        let mut all_grids: HashSet<&str> = HashSet::new();
+        let mut common: Option<HashSet<&str>> = None;
+        for term_grids in terminals.values() {
+            all_grids.extend(term_grids.iter().copied());
+            common = Some(match common {
+                None => term_grids.clone(),
+                Some(prev) => prev.intersection(term_grids).copied().collect(),
+            });
+        }
+
+        if let Some(ref cset) = common
+            && cset.len() == 1
+        {
+            let gid = (*cset.iter().next().unwrap()).to_owned();
+            for &cidx in &cidxs {
+                let c = &circuit_out.circuits[cidx];
+                circuit_grid_ids.insert(c.circuit_id, gid.clone());
+                hvdc_circuits_tagged += 1;
+
+                if let Some(&sidx) = stats_idx_by_grid.get(&gid) {
+                    let row = &mut stats[sidx];
+                    let seen = dc_grid_ways_seen.entry(sidx).or_default();
+                    let mut added_ways = 0i32;
+                    for &wid in &c.way_ids {
+                        if seen.insert(wid) {
+                            added_ways += 1;
+                        }
+                    }
+                    row.way_count = row.way_count.saturating_add(added_ways);
+                    row.approx_km = ((row.approx_km + c.length_km) * 10.0).round() / 10.0;
+                    row.max_voltage = match (row.max_voltage, c.max_voltage) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
+        } else if all_grids.len() >= 2 {
+            for &(_, _, _, edge_key) in conv_list {
+                intertie_edges.insert(edge_key);
+            }
+        }
+    }
+
+    // Re-sort stats after folding intra-grid DC route lengths in.
+    if hvdc_circuits_tagged > 0 {
+        stats.sort_by(|a, b| {
+            b.approx_km
+                .partial_cmp(&a.approx_km)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.grid_id.cmp(&b.grid_id))
+        });
+    }
+
+    // Mark true interties on `Tie` edges:
+    //   1. Direct `Tie` between two gridded circuits on different grids (e.g. back-to-back
+    //      converter, VFT, or open cross-border switch).
+    //   2. `Tie` edges attached to a normally-open AC circuit whose incident neighbors span
+    //      >= 2 distinct AC grids (e.g. an open cross-border tie circuit).
+    let mut open_tie_grids: HashMap<i64, HashSet<&str>> = HashMap::new();
+    let mut open_tie_edges: HashMap<i64, Vec<EdgeKey>> = HashMap::new();
+
+    for e in &circuit_out.edges {
+        if e.link_kind != CircuitLinkKind::Tie {
+            continue;
+        }
+        let key = (e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id);
+        let ga = circuit_grid_ids.get(&e.circuit_a).map(String::as_str);
+        let gb = circuit_grid_ids.get(&e.circuit_b).map(String::as_str);
+        if let (Some(a), Some(b)) = (ga, gb) {
+            if a != b {
+                intertie_edges.insert(key);
+            }
+            continue;
+        }
+        let a_open = cid_to_idx
+            .get(&e.circuit_a)
+            .is_some_and(|&i| circuit_out.circuits[i].normally_open);
+        let b_open = cid_to_idx
+            .get(&e.circuit_b)
+            .is_some_and(|&i| circuit_out.circuits[i].normally_open);
+        if a_open && let Some(g) = gb {
+            open_tie_grids.entry(e.circuit_a).or_default().insert(g);
+            open_tie_edges.entry(e.circuit_a).or_default().push(key);
+        } else if b_open && let Some(g) = ga {
+            open_tie_grids.entry(e.circuit_b).or_default().insert(g);
+            open_tie_edges.entry(e.circuit_b).or_default().push(key);
+        }
+    }
+    for (open_cid, grids) in open_tie_grids {
+        if grids.len() >= 2
+            && let Some(keys) = open_tie_edges.get(&open_cid)
+        {
+            for &k in keys {
+                intertie_edges.insert(k);
+            }
+        }
+    }
+
+    (hvdc_circuits_tagged, intertie_edges)
 }
 
 fn project_child_memberships(
@@ -826,157 +1043,11 @@ fn project_child_memberships(
     (memberships, line_splits, split_members)
 }
 
-#[derive(Debug, Clone)]
-pub struct HvdcLine {
-    pub osm_id: i64,
-    pub nodes: Vec<i64>,
-    pub start_grids: Vec<String>,
-    pub end_grids: Vec<String>,
-    pub start_transition: Option<(char, i64)>,
-    pub end_transition: Option<(char, i64)>,
-}
-
-/// Assigns a synchronous AC `grid_id` to active HVDC transmission corridors when
-/// every terminal endpoint of the DC component shares the exact same unique AC
-/// grid (i.e. exact set intersection across all terminals has cardinality 1).
-pub fn resolve_intra_grid_hvdc(
-    hvdc_lines: &[HvdcLine],
-    blocked_nodes: &HashSet<i64>,
-    crossing_nodes: &HashSet<i64>,
-) -> Vec<(i64, String)> {
-    if hvdc_lines.is_empty() {
-        return Vec::new();
-    }
-
-    let mut dsu = Dsu::new(hvdc_lines.len());
-    let mut normal_incidence: HashMap<i64, Vec<usize>> = HashMap::new();
-    let mut crossing_endpoints: HashMap<i64, Vec<usize>> = HashMap::new();
-    let mut transition_hits: HashMap<(char, i64), Vec<(usize, bool)>> = HashMap::new();
-
-    for (idx, line) in hvdc_lines.iter().enumerate() {
-        let mut seen_nodes: HashSet<i64> = HashSet::with_capacity(line.nodes.len());
-        let first = line.nodes.first().copied();
-        let last = line.nodes.last().copied();
-
-        for &nid in &line.nodes {
-            if !seen_nodes.insert(nid) || blocked_nodes.contains(&nid) {
-                continue;
-            }
-            if crossing_nodes.contains(&nid) {
-                if first == Some(nid) || last == Some(nid) {
-                    crossing_endpoints.entry(nid).or_default().push(idx);
-                }
-                continue;
-            }
-            normal_incidence.entry(nid).or_default().push(idx);
-        }
-
-        if let Some(tr) = line.start_transition {
-            transition_hits.entry(tr).or_default().push((idx, true));
-        }
-        if let Some(tr) = line.end_transition {
-            transition_hits.entry(tr).or_default().push((idx, false));
-        }
-    }
-
-    let mut node_degree: HashMap<i64, usize> = HashMap::new();
-    for (nid, ways) in normal_incidence {
-        let deg = ways.len();
-        node_degree.insert(nid, deg);
-        if deg >= 2 {
-            let first = ways[0];
-            for &other in &ways[1..] {
-                dsu.union(first, other);
-            }
-        }
-    }
-    for (nid, ways) in crossing_endpoints {
-        if ways.len() == 2 {
-            dsu.union(ways[0], ways[1]);
-            node_degree.insert(nid, 2);
-        }
-    }
-
-    let mut bridged_endpoints: HashSet<(usize, bool)> = HashSet::new();
-    for hits in transition_hits.values() {
-        if hits.len() >= 2 {
-            let first = hits[0].0;
-            for &(idx, is_start) in hits {
-                dsu.union(first, idx);
-                bridged_endpoints.insert((idx, is_start));
-            }
-        }
-    }
-
-    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..hvdc_lines.len() {
-        components.entry(dsu.find(idx)).or_default().push(idx);
-    }
-
-    let mut assignments: Vec<(i64, String)> = Vec::new();
-    for ways in components.into_values() {
-        let mut terminals: Vec<&[String]> = Vec::new();
-        for &idx in &ways {
-            let line = &hvdc_lines[idx];
-            let first = line.nodes.first().copied();
-            let last = line.nodes.last().copied();
-            let is_unblocked_closed_ring = line.nodes.len() >= 2
-                && first.is_some()
-                && first == last
-                && !blocked_nodes.contains(&first.unwrap());
-            if is_unblocked_closed_ring {
-                continue;
-            }
-
-            let check_end = |is_start: bool, nid: Option<i64>| -> bool {
-                if bridged_endpoints.contains(&(idx, is_start)) {
-                    return false;
-                }
-                if let Some(n) = nid
-                    && !blocked_nodes.contains(&n)
-                    && node_degree.get(&n).copied().unwrap_or(0) >= 2
-                {
-                    return false;
-                }
-                true
-            };
-
-            if check_end(true, first) {
-                terminals.push(line.start_grids.as_slice());
-            }
-            if check_end(false, last) {
-                terminals.push(line.end_grids.as_slice());
-            }
-        }
-
-        if terminals.len() < 2 {
-            continue;
-        }
-        let mut common: HashSet<&str> = terminals[0].iter().map(String::as_str).collect();
-        for term in &terminals[1..] {
-            if common.is_empty() {
-                break;
-            }
-            let term_set: HashSet<&str> = term.iter().map(String::as_str).collect();
-            common.retain(|g| term_set.contains(g));
-        }
-        if common.len() == 1 {
-            let grid_id = (*common.iter().next().unwrap()).to_owned();
-            for &idx in &ways {
-                assignments.push((hvdc_lines[idx].osm_id, grid_id.clone()));
-            }
-        }
-    }
-
-    assignments.sort_unstable_by_key(|(osm_id, _)| *osm_id);
-    assignments
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::circuits::{
         BarrierKind, MappedCircuitInput, MappedRelationKind, OpenReason, SubstationInput,
-        SubstationMode, format_voltage_pretty, solve_circuits,
+        SubstationMode, SubstationRole, format_voltage_pretty, solve_circuits,
     };
     use super::super::seeds::{GRID_SEEDS, LineFreq};
     use super::*;
@@ -1028,6 +1099,7 @@ mod tests {
             lon: -97.70,
             bbox: [-97.71, 30.64, -97.69, 30.66],
             mode,
+            role: SubstationRole::Regular,
             way_ends,
         }
     }
@@ -1620,55 +1692,135 @@ mod tests {
     }
 
     #[test]
-    fn resolve_intra_grid_hvdc_tags_only_unambiguous_same_grid_corridors() {
-        let g = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let blocked: HashSet<i64> = [100, 200, 300, 400].into_iter().collect();
-        let crossing: HashSet<i64> = HashSet::new();
-
-        let hvdc_lines = vec![
-            HvdcLine {
-                osm_id: 1,
-                nodes: vec![100, 101],
-                start_grids: g(&["WECC"]),
-                end_grids: g(&[]),
-                start_transition: None,
-                end_transition: Some(('W', 9001)),
-            },
-            HvdcLine {
-                osm_id: 2,
-                nodes: vec![102, 103],
-                start_grids: g(&[]),
-                end_grids: g(&[]),
-                start_transition: Some(('W', 9001)),
-                end_transition: None,
-            },
-            HvdcLine {
-                osm_id: 3,
-                nodes: vec![103, 200],
-                start_grids: g(&[]),
-                end_grids: g(&["WECC"]),
-                start_transition: None,
-                end_transition: None,
-            },
-            HvdcLine {
-                osm_id: 4,
-                nodes: vec![100, 300],
-                start_grids: g(&["WECC"]),
-                end_grids: g(&["Eastern"]),
-                start_transition: None,
-                end_transition: None,
-            },
-        ];
-
-        let tagged = resolve_intra_grid_hvdc(&hvdc_lines, &blocked, &crossing);
-        assert_eq!(
-            tagged,
-            vec![
-                (1, "WECC".to_owned()),
-                (2, "WECC".to_owned()),
-                (3, "WECC".to_owned()),
-            ]
+    fn stage1_and_stage2_resolve_intra_grid_dc_inter_grid_dc_and_back_to_back_interties() {
+        // ERCOT AC corridor (way 10) and Eastern AC corridor (way 20)
+        // 1. Intra-grid HVDC mapped circuit 9501 (way 101 + way 102 bridged at transition W8001)
+        //    terminating at two ERCOT converter stations W8010 & W8011 -> gets `ERCOT` and is
+        //    counted in ERCOT's `power_grid_stats`.
+        // 2. Inter-grid HVDC unmapped line (way 201) between ERCOT converter W8011 and Eastern
+        //    converter W8020 -> stays ungridded, and its `DcConverter` edges are marked `is_intertie`.
+        // 3. Back-to-back converter node 777 between ERCOT (way 10) and Eastern (way 20) ->
+        //    emits a `Tie` edge marked `is_intertie` without merging ERCOT and Eastern.
+        let mut ac_ercot = make_line(
+            10,
+            Some(345_000),
+            LineFreq::Hz60,
+            30.65,
+            -97.70,
+            &[1, 3, 777],
         );
+        ac_ercot.length_km = 50.0;
+        let mut ac_eastern = make_line(
+            20,
+            Some(345_000),
+            LineFreq::Hz60,
+            39.95,
+            -82.99,
+            &[777, 4, 2],
+        );
+        ac_eastern.length_km = 60.0;
+        let mut dc_intra_a = make_line(101, Some(500_000), LineFreq::Dc, 31.0, -97.5, &[100, 101]);
+        dc_intra_a.length_km = 30.0;
+        let mut dc_intra_b = make_line(102, Some(500_000), LineFreq::Dc, 31.5, -97.5, &[102, 103]);
+        dc_intra_b.length_km = 40.0;
+        let mut dc_inter = make_line(201, Some(500_000), LineFreq::Dc, 35.0, -90.0, &[200, 201]);
+        dc_inter.length_km = 100.0;
+
+        let lines = vec![ac_ercot, ac_eastern, dc_intra_a, dc_intra_b, dc_inter];
+        let blocked = HashMap::from([
+            (1, BarrierKind::OpaqueConverterYard),
+            (2, BarrierKind::OpaqueConverterYard),
+            (777, BarrierKind::Converter),
+        ]);
+
+        let mut conv_ercot_a = make_sub(
+            'W',
+            8010,
+            SubstationMode::NonBridging,
+            vec![(10, Some(true)), (101, Some(true))],
+        );
+        conv_ercot_a.role = SubstationRole::Converter { opaque: true };
+        let mut conv_ercot_b = make_sub(
+            'W',
+            8011,
+            SubstationMode::NonBridging,
+            vec![(10, Some(true)), (102, Some(false)), (201, Some(true))],
+        );
+        conv_ercot_b.role = SubstationRole::Converter { opaque: true };
+        let mut conv_eastern = make_sub(
+            'W',
+            8020,
+            SubstationMode::NonBridging,
+            vec![(20, Some(false)), (201, Some(false))],
+        );
+        conv_eastern.role = SubstationRole::Converter { opaque: true };
+        let mut trans_sub = make_sub(
+            'W',
+            8001,
+            SubstationMode::NonBridging,
+            vec![(101, Some(false)), (102, Some(true))],
+        );
+        trans_sub.role = SubstationRole::Transition;
+
+        let subs = vec![conv_ercot_a, conv_ercot_b, conv_eastern, trans_sub];
+        let mapped = vec![make_mapped(
+            9501,
+            MappedRelationKind::Circuit,
+            false,
+            Some(500_000),
+            LineFreq::Dc,
+            &[101, 102],
+        )];
+
+        let (s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &subs, &mapped);
+        assert_eq!(s2.seed_collisions, 0);
+        assert_eq!(
+            s2.circuit_grid_ids.get(&9501).map(String::as_str),
+            Some("ERCOT"),
+            "intra-grid mapped DC circuit 9501 must inherit ERCOT"
+        );
+        let inter_dc_cid = s1
+            .circuits
+            .iter()
+            .find(|c| c.is_dc && c.way_ids == vec![201])
+            .expect("unmapped inter-grid DC line must produce a DC synthetic_circuit")
+            .circuit_id;
+        assert!(
+            !s2.circuit_grid_ids.contains_key(&inter_dc_cid),
+            "inter-grid DC corridor must stay ungridded"
+        );
+        let ercot_stats = s2.stats.iter().find(|s| s.grid_id == "ERCOT").unwrap();
+        assert_eq!(
+            ercot_stats.way_count, 3,
+            "ERCOT stats must include 1 AC + 2 DC ways"
+        );
+        assert!(
+            (ercot_stats.approx_km - 120.0).abs() < 0.2,
+            "50 AC + 70 DC km"
+        );
+
+        // Both the back-to-back converter Tie (node 777) and the inter-grid DcConverter edges
+        // must be flagged as true interties!
+        assert!(
+            s2.intertie_edges
+                .iter()
+                .any(|e| e.2 == CircuitLinkKind::Tie && e.3 == 777),
+            "back-to-back converter node 777 must be marked as a Tie intertie"
+        );
+        assert!(
+            s2.intertie_edges
+                .iter()
+                .any(|e| e.2 == CircuitLinkKind::DcConverter
+                    && (e.0 == inter_dc_cid || e.1 == inter_dc_cid)),
+            "inter-grid HVDC converter edges must be marked as interties"
+        );
+        // Fast Stage 2 (lines = &[]) must reproduce the exact same intra-grid DC + interties!
+        let fast = solve_grids_from_circuits(&s1, &[], GRID_SEEDS);
+        assert_eq!(
+            fast.circuit_grid_ids.get(&9501).map(String::as_str),
+            Some("ERCOT")
+        );
+        assert_eq!(fast.intertie_edges, s2.intertie_edges);
     }
 
     #[test]

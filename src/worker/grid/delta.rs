@@ -265,7 +265,7 @@ async fn expand_delta_scope(
              JOIN power_line l2
                ON l2.osm_id <> uw.osm_id AND ST_Intersects(l2.geom, l1.geom)
               AND (
-                  (l2.kind IN ('line', 'cable') AND NOT l2.is_dc AND NOT l2.disused AND NOT l2.construction
+                  (l2.kind IN ('line', 'cable') AND NOT l2.disused AND NOT l2.construction
                    AND l2.max_voltage >= (SELECT min_v FROM tmp_delta_params))
                   OR COALESCE(l2.line_subtype, '') IN ('busbar', 'bay')
               )
@@ -636,7 +636,7 @@ async fn run_delta_circuit_pass_locked(
         "tmp_delta_new_circuit",
         new_owned_circuits.iter().copied(),
         |c| {
-            if c.is_active_ac() {
+            if c.is_active_ac() || (c.is_dc && !c.normally_open) {
                 existing_grid_ids.get(&c.circuit_id).map(String::as_str)
             } else {
                 None
@@ -654,7 +654,13 @@ async fn run_delta_circuit_pass_locked(
             .chain(split_members.iter()),
     )
     .await?;
-    copy_solved_circuit_edges(conn, "tmp_delta_new_edge", new_owned_edges.iter().copied()).await?;
+    copy_solved_circuit_edges(
+        conn,
+        "tmp_delta_new_edge",
+        new_owned_edges.iter().copied(),
+        |_| false,
+    )
+    .await?;
     copy_and_materialize_split_lines(
         conn,
         "tmp_delta_split_raw",
@@ -734,8 +740,11 @@ async fn run_delta_circuit_pass_locked(
          SELECT circuit_id, member_kind, osm_type, osm_id, part_idx FROM tmp_delta_new_member
          ON CONFLICT (circuit_id, member_kind, osm_type, osm_id, part_idx) DO NOTHING;
 
-         INSERT INTO power_solved_circuit_edge (circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight)
-         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight FROM tmp_delta_new_edge
+         INSERT INTO power_solved_circuit_edge (
+             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie
+         )
+         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie
+         FROM tmp_delta_new_edge
          ON CONFLICT (circuit_a, circuit_b, link_kind, via_osm_id) DO UPDATE
          SET via_osm_type = EXCLUDED.via_osm_type, weight = EXCLUDED.weight;
 
@@ -999,7 +1008,7 @@ async fn run_fast_stage2_locked(
     }
 
     let edge_rows = sqlx::query(
-        "SELECT circuit_a, circuit_b, link_kind, via_osm_type::text AS vt, via_osm_id, weight
+        "SELECT circuit_a, circuit_b, link_kind, via_osm_type::text AS vt, via_osm_id, weight, is_intertie
          FROM power_solved_circuit_edge",
     )
     .fetch_all(&mut **conn)
@@ -1013,6 +1022,8 @@ async fn run_fast_stage2_locked(
                 "substation_endpoint" => CircuitLinkKind::SubstationEndpoint,
                 "unmarked_crossing" => CircuitLinkKind::UnmarkedCrossing,
                 "voltage_mismatch" => CircuitLinkKind::VoltageMismatch,
+                "dc_converter" => CircuitLinkKind::DcConverter,
+                "tie" => CircuitLinkKind::Tie,
                 _ => CircuitLinkKind::SharedNode,
             };
             SolvedCircuitEdge {
@@ -1023,7 +1034,8 @@ async fn run_fast_stage2_locked(
                     .get::<Option<String>, _>("vt")
                     .and_then(|s| s.chars().next()),
                 via_osm_id: r.get("via_osm_id"),
-                weight: r.get::<i32, _>("weight").max(1) as u32,
+                weight: r.get::<i32, _>("weight").max(0) as u32,
+                is_intertie: r.get("is_intertie"),
             }
         })
         .collect();
@@ -1046,6 +1058,26 @@ async fn run_fast_stage2_locked(
         circuit_partitioned_nodes: 0,
     };
     let stage2 = solve_grids_from_circuits(&circuit_out_view, &[], GRID_SEEDS);
+
+    // Track `is_intertie` edge updates so fast Stage 2 keeps boundary edges in sync.
+    let mut intertie_ca = Vec::new();
+    let mut intertie_cb = Vec::new();
+    let mut intertie_lk = Vec::new();
+    let mut intertie_vid = Vec::new();
+    let mut intertie_flag = Vec::new();
+    for e in &circuit_out_view.edges {
+        let now_it =
+            stage2
+                .intertie_edges
+                .contains(&(e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id));
+        if now_it != e.is_intertie {
+            intertie_ca.push(e.circuit_a);
+            intertie_cb.push(e.circuit_b);
+            intertie_lk.push(e.link_kind.as_str().to_owned());
+            intertie_vid.push(e.via_osm_id);
+            intertie_flag.push(now_it);
+        }
+    }
 
     // Compute exact diff against persisted `grid_id`s and collect every grid whose
     // circuit membership actually changed so unaffected grids keep their exact
@@ -1126,7 +1158,13 @@ async fn run_fast_stage2_locked(
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_fast_stats, tmp_fast_affected_grids, tmp_fast_seams_raw,
                               tmp_fast_mem, tmp_fast_dropped_mem, tmp_fast_changed_circuits,
-                              tmp_fast_split_updates;
+                              tmp_fast_split_updates, tmp_fast_intertie_updates;
+         CREATE TEMP TABLE tmp_fast_intertie_updates (
+             circuit_a bigint NOT NULL, circuit_b bigint NOT NULL,
+             link_kind text NOT NULL, via_osm_id bigint NOT NULL,
+             is_intertie boolean NOT NULL,
+             PRIMARY KEY (circuit_a, circuit_b, link_kind, via_osm_id)
+         );
          CREATE TEMP TABLE tmp_fast_stats (
              grid_id text PRIMARY KEY, name text, way_count integer NOT NULL,
              approx_km double precision NOT NULL, max_voltage integer,
@@ -1213,6 +1251,21 @@ async fn run_fast_stage2_locked(
         .execute(&mut **conn)
         .await?;
     }
+    if !intertie_ca.is_empty() {
+        sqlx::query(
+            "INSERT INTO tmp_fast_intertie_updates (circuit_a, circuit_b, link_kind, via_osm_id, is_intertie)
+             SELECT circuit_a, circuit_b, link_kind, via_osm_id, is_intertie
+             FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::bigint[], $5::boolean[])
+                  AS u(circuit_a, circuit_b, link_kind, via_osm_id, is_intertie)",
+        )
+        .bind(&intertie_ca)
+        .bind(&intertie_cb)
+        .bind(&intertie_lk)
+        .bind(&intertie_vid)
+        .bind(&intertie_flag)
+        .execute(&mut **conn)
+        .await?;
+    }
 
     let seams_select = seams_materialize_select_sql("tmp_fast_seams_raw");
     let fast_edges_select = circuit_edges_agg_select_sql(
@@ -1226,6 +1279,13 @@ async fn run_fast_stage2_locked(
          SET grid_id = u.grid_id
          FROM tmp_fast_changed_circuits u
          WHERE sc.circuit_id = u.circuit_id AND sc.grid_id IS DISTINCT FROM u.grid_id;
+
+         UPDATE power_solved_circuit_edge e
+         SET is_intertie = u.is_intertie
+         FROM tmp_fast_intertie_updates u
+         WHERE e.circuit_a = u.circuit_a AND e.circuit_b = u.circuit_b
+           AND e.link_kind = u.link_kind AND e.via_osm_id = u.via_osm_id
+           AND e.is_intertie IS DISTINCT FROM u.is_intertie;
 
          DELETE FROM power_grid_membership m
          WHERE EXISTS (
@@ -1250,6 +1310,12 @@ async fn run_fast_stage2_locked(
          JOIN tmp_fast_changed_circuits fc ON fc.circuit_id = e.circuit_a OR fc.circuit_id = e.circuit_b
          JOIN power_solved_circuit_member m
            ON m.circuit_id = CASE WHEN fc.circuit_id = e.circuit_a THEN e.circuit_b ELSE e.circuit_a END
+          AND m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM tmp_fast_intertie_updates iu
+         JOIN power_solved_circuit_member m
+           ON (m.circuit_id = iu.circuit_a OR m.circuit_id = iu.circuit_b)
           AND m.part_idx = -1;
 
          CREATE TEMP TABLE tmp_fast_edge_scope (circuit_id bigint PRIMARY KEY) ON COMMIT DROP;
@@ -1370,7 +1436,7 @@ async fn run_fast_stage2_locked(
 
 #[cfg(test)]
 mod tests {
-    use super::super::circuits::{LineInput, SubstationInput, SubstationMode};
+    use super::super::circuits::{LineInput, SubstationInput, SubstationMode, SubstationRole};
     use super::*;
 
     #[test]
@@ -1460,6 +1526,7 @@ mod tests {
             lon: -97.70,
             bbox: [-97.71, 30.69, -97.69, 30.71],
             mode: SubstationMode::Coarse,
+            role: SubstationRole::Regular,
             way_ends: vec![(10, Some(false)), (20, Some(true))],
         }];
 
