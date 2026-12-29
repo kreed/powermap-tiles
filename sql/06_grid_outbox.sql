@@ -37,6 +37,7 @@ BEGIN
         now()
     FROM changed_rows r
     WHERE (r.kind IN ('line', 'cable') AND (r.max_voltage >= 40000 OR r.is_dc))
+       OR COALESCE(r.line_subtype, '') IN ('busbar', 'bay')
        OR r.normally_open
        OR lower(trim(COALESCE(r.transmission_system, ''))) = 'switchable'
     GROUP BY r.osm_id
@@ -90,9 +91,11 @@ BEGIN
     JOIN old_rows o ON o.osm_id = n.osm_id
     WHERE (
             (n.kind IN ('line', 'cable') AND (n.max_voltage >= 40000 OR n.is_dc))
+            OR COALESCE(n.line_subtype, '') IN ('busbar', 'bay')
             OR n.normally_open
             OR lower(trim(COALESCE(n.transmission_system, ''))) = 'switchable'
             OR (o.kind IN ('line', 'cable') AND (o.max_voltage >= 40000 OR o.is_dc))
+            OR COALESCE(o.line_subtype, '') IN ('busbar', 'bay')
             OR o.normally_open
             OR lower(trim(COALESCE(o.transmission_system, ''))) = 'switchable'
           )
@@ -136,12 +139,36 @@ BEGIN
         'P',
         r.osm_type,
         r.osm_id,
-        true,
-        true,
+        bool_or(
+            r.kind = 'converter'
+            OR (
+                r.osm_type = 'N'
+                AND r.normally_open
+                AND r.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+            )
+            OR (
+                r.osm_type = 'N'
+                AND r.line_management IS NOT NULL
+                AND 'cross' = ANY(string_to_array(lower(replace(r.line_management, ' ', '')), ';'))
+            )
+        ),
+        bool_or(
+            r.kind = 'converter'
+            OR (
+                r.osm_type = 'N'
+                AND r.normally_open
+                AND r.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+            )
+            OR (
+                r.osm_type = 'N'
+                AND r.line_management IS NOT NULL
+                AND 'cross' = ANY(string_to_array(lower(replace(r.line_management, ' ', '')), ';'))
+            )
+        ),
         ST_Collect(r.geom),
         now()
     FROM changed_rows r
-    WHERE r.kind = 'converter'
+    WHERE r.kind IN ('converter', 'transformer')
        OR (
             r.osm_type = 'N'
             AND r.normally_open
@@ -155,8 +182,8 @@ BEGIN
     GROUP BY r.osm_type, r.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = true,
-        high_signal = true,
+        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
+        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
         geom        = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
         dirty_at    = EXCLUDED.dirty_at;
 
@@ -180,14 +207,60 @@ BEGIN
         'P',
         n.osm_type,
         n.osm_id,
-        true,
-        true,
+        bool_or(
+            n.kind = 'converter'
+            OR o.kind = 'converter'
+            OR (
+                n.osm_type = 'N'
+                AND n.normally_open
+                AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+            )
+            OR (
+                o.osm_type = 'N'
+                AND o.normally_open
+                AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+            )
+            OR (
+                n.osm_type = 'N'
+                AND n.line_management IS NOT NULL
+                AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))
+            )
+            OR (
+                o.osm_type = 'N'
+                AND o.line_management IS NOT NULL
+                AND 'cross' = ANY(string_to_array(lower(replace(o.line_management, ' ', '')), ';'))
+            )
+        ),
+        bool_or(
+            n.kind = 'converter'
+            OR o.kind = 'converter'
+            OR (
+                n.osm_type = 'N'
+                AND n.normally_open
+                AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+            )
+            OR (
+                o.osm_type = 'N'
+                AND o.normally_open
+                AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+            )
+            OR (
+                n.osm_type = 'N'
+                AND n.line_management IS NOT NULL
+                AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))
+            )
+            OR (
+                o.osm_type = 'N'
+                AND o.line_management IS NOT NULL
+                AND 'cross' = ANY(string_to_array(lower(replace(o.line_management, ' ', '')), ';'))
+            )
+        ),
         ST_Collect(n.geom),
         now()
     FROM new_rows n
     JOIN old_rows o ON o.osm_type = n.osm_type AND o.osm_id = n.osm_id
     WHERE (
-            n.kind = 'converter'
+            n.kind IN ('converter', 'transformer')
             OR (
                 n.osm_type = 'N'
                 AND n.normally_open
@@ -198,7 +271,7 @@ BEGIN
                 AND n.line_management IS NOT NULL
                 AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))
             )
-            OR o.kind = 'converter'
+            OR o.kind IN ('converter', 'transformer')
             OR (
                 o.osm_type = 'N'
                 AND o.normally_open
@@ -221,8 +294,8 @@ BEGIN
     GROUP BY n.osm_type, n.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = true,
-        high_signal = true,
+        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
+        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
         geom        = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
         dirty_at    = EXCLUDED.dirty_at;
 
@@ -416,9 +489,20 @@ BEGIN
        OR n.disused IS DISTINCT FROM o.disused
        OR n.normally_open IS DISTINCT FROM o.normally_open
        OR n.max_voltage IS DISTINCT FROM o.max_voltage
+       OR n.voltage_pretty IS DISTINCT FROM o.voltage_pretty
        OR n.frequency IS DISTINCT FROM o.frequency
        OR n.is_dc IS DISTINCT FROM o.is_dc
+       OR n.cables IS DISTINCT FROM o.cables
        OR n.transmission_system IS DISTINCT FROM o.transmission_system
+       OR n.name IS DISTINCT FROM o.name
+       OR n.ref IS DISTINCT FROM o.ref
+       OR n.refs IS DISTINCT FROM o.refs
+       OR n.operator IS DISTINCT FROM o.operator
+       OR n.operator_wikidata IS DISTINCT FROM o.operator_wikidata
+       OR n.start_date IS DISTINCT FROM o.start_date
+       OR n.wikidata IS DISTINCT FROM o.wikidata
+       OR n.wikipedia IS DISTINCT FROM o.wikipedia
+       OR n.website IS DISTINCT FROM o.website
        OR n.way_ids IS DISTINCT FROM o.way_ids
        OR n.members IS DISTINCT FROM o.members
     GROUP BY n.osm_id

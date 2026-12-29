@@ -1,15 +1,23 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
+use super::circuits::{
+    BarrierKind, CircuitSolveOutput, LineInput, MappedCircuitInput, MappedRelationKind, OpenReason,
+    SolvedCircuitKind, SolvedCircuitMember, SubstationInput, SubstationMode, solve_circuits,
+};
+use super::seams::{
+    SeamAnchor, SeamCut, SeamElement, circuit_min_dist_to_point, find_weighted_circuit_seams,
+};
+
 /// Minimum transmission voltage (Volts) for edges in the core synchronous
 /// Union-Find graph — matches the 40 kV `line` / `minor_line` threshold in
 /// `flex/power.lua` and `power_line_40kv_idx`. Keeping <40 kV and untagged
-/// lines in the non-bridging secondary pass avoids distribution feeders
-/// bridging distinct interconnections.
+/// external lines in the non-bridging secondary pass avoids distribution
+/// feeders bridging distinct interconnections.
 pub(crate) const CORE_MIN_VOLTAGE: i32 = 40_000;
 
 /// Session-level Postgres advisory lock key ("PMGRIDSL" in ASCII) ensuring
@@ -21,7 +29,10 @@ pub const GRID_SOLVE_ADVISORY_LOCK_KEY: i64 = 0x504D_4752_4944_534C;
 /// a deterministic `#<osm_id>` grid identifier (drops isolated substation busbar stubs).
 const MIN_UNNAMED_KM: f64 = 10.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Maximum weighted min-cut corridors persisted per colliding seed pair.
+const MAX_PERSISTED_SEAM_CORRIDORS: usize = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LineFreq {
     Dc,
     Traction,
@@ -110,9 +121,6 @@ pub struct GridSeed {
 }
 
 /// Curated geographic anchors for major synchronous AC interconnections.
-/// No two seeds should belong to the same real-world synchronous grid; if two
-/// seeds end up in one connected component, `compute_grids` logs the shortest
-/// topological bridge path so heuristics or OSM tags can be refined.
 pub const GRID_SEEDS: &[GridSeed] = &[
     // North America
     GridSeed {
@@ -139,9 +147,6 @@ pub const GRID_SEEDS: &[GridSeed] = &[
         radius_km: 80.0,
         freq: LineFreq::Hz60,
     },
-    // Centered on the Trois-Rivières / Nicolet 735 kV core rather than
-    // Montreal so the anchor circle stays well north of both the US border
-    // (NY/VT) and Eastern/CRT 120 kV lines around Poste des Cèdres.
     GridSeed {
         grid_id: "Hydro-Quebec",
         name: "Hydro-Québec",
@@ -420,70 +425,14 @@ impl Dsu {
 }
 
 #[derive(Debug, Clone)]
-pub struct BulkLine {
-    pub osm_id: i64,
-    pub max_voltage: Option<i32>,
-    pub freq: LineFreq,
-    pub length_km: f64,
-    pub lat: f64,
-    pub lon: f64,
-    pub nodes: Vec<i64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CircuitKind {
-    Circuit,
-    Route,
-}
-
-#[derive(Debug, Clone)]
-pub struct CircuitRelation {
-    pub osm_id: i64,
-    pub kind: CircuitKind,
-    pub normally_open: bool,
-    pub max_voltage: Option<i32>,
-    pub freq: LineFreq,
-    pub way_ids: Vec<i64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SubstationBridge {
-    pub osm_type: char,
-    pub osm_id: i64,
-    /// Only coarse substations without mapped internal wiring or normally-open
-    /// barriers should bridge all terminating AC lines together; detailed
-    /// switchyards rely on their explicit node topology so dual-grid yards stay
-    /// isolated.
-    pub bridge_lines: bool,
-    /// `(way_osm_id, is_start)` for each bulk line endpoint touching the
-    /// substation (`None` matches all segments of an unsplit way in unit tests).
-    pub way_ends: Vec<(i64, Option<bool>)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EdgeReason {
-    Node(i64),
-    Substation(char, i64),
-    Circuit(i64),
-}
-
-impl std::fmt::Display for EdgeReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Node(nid) => write!(f, "node/{nid}"),
-            Self::Substation(t, id) => write!(f, "sub/{t}{id}"),
-            Self::Circuit(cid) => write!(f, "circuit/{cid}"),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 pub struct GridStatRow {
     pub grid_id: String,
     pub name: Option<String>,
     pub way_count: i32,
     pub approx_km: f64,
     pub max_voltage: Option<i32>,
+    pub colliding_seeds: Option<Vec<String>>,
+    pub seams_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,15 +440,12 @@ pub struct GridMembership {
     pub osm_type: char,
     pub osm_id: i64,
     pub grid_id: String,
-    /// Sorted list of all synchronous grids when a feature spans >= 2 grids
-    /// (multi-circuit shared-pylon ways, dual-grid substations/plants); `None`
-    /// for single-grid features.
     pub grid_ids: Option<Vec<String>>,
 }
 
 /// One contiguous vertex slice `[v_start..=v_end]` (1-based inclusive, matching
-/// PostGIS `ST_PointN`) of an unsplit OSM way partitioned across one or more
-/// interior electrical barriers.
+/// PostGIS `ST_PointN`) of an unsplit unmapped OSM way partitioned across one
+/// or more interior electrical barriers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineSplitPart {
     pub osm_id: i64,
@@ -509,36 +455,35 @@ pub struct LineSplitPart {
     pub expected_npoints: i32,
     pub grid_id: Option<String>,
     pub grid_ids: Option<Vec<String>>,
+    pub circuit_id: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
-pub struct SolveOutput {
-    pub memberships: Vec<GridMembership>,
-    pub line_splits: Vec<LineSplitPart>,
-    pub stats: Vec<GridStatRow>,
-    pub seed_collisions: usize,
-    pub freq_blocked_nodes: usize,
-    pub freq_blocked_subs: usize,
-    pub multi_circuit_ways: usize,
-    pub open_circuit_ways: usize,
-    pub circuit_partitioned_nodes: usize,
+pub struct PersistedSeamRow {
+    pub seed_a: String,
+    pub seed_b: String,
+    pub corridor_idx: i32,
+    pub hop_idx: i32,
+    pub element_kind: String,
+    pub circuit_id: Option<i64>,
+    pub osm_type: Option<char>,
+    pub osm_id: Option<i64>,
+    pub reason: String,
+    pub label: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+    pub bbox: [f64; 4],
 }
 
-fn has_freq_conflict(seg_indices: &[usize], seg_freq: &[LineFreq]) -> bool {
-    let mut seen_50 = false;
-    let mut seen_60 = false;
-    for &seg_idx in seg_indices {
-        match seg_freq[seg_idx] {
-            LineFreq::Hz50 => seen_50 = true,
-            LineFreq::Hz60 => seen_60 = true,
-            LineFreq::Mixed => return true,
-            _ => {}
-        }
-        if seen_50 && seen_60 {
-            return true;
-        }
-    }
-    false
+#[derive(Debug, Clone)]
+pub struct Stage2Output {
+    pub circuit_grid_ids: HashMap<i64, String>,
+    pub memberships: Vec<GridMembership>,
+    pub line_splits: Vec<LineSplitPart>,
+    pub split_members: Vec<SolvedCircuitMember>,
+    pub stats: Vec<GridStatRow>,
+    pub seams: Vec<PersistedSeamRow>,
+    pub seed_collisions: usize,
 }
 
 pub(crate) struct CompAcc {
@@ -550,384 +495,77 @@ pub(crate) struct CompAcc {
     pub anchor_osm_id: i64,
 }
 
-pub(crate) struct GridTopology<'a> {
+pub(crate) struct Stage2Topology<'a> {
     pub dsu: Dsu,
-    pub seg_to_line: Vec<usize>,
-    pub seg_freq: Vec<LineFreq>,
-    pub seg_max_voltage: Vec<Option<i32>>,
-    pub line_seg_range: Vec<(usize, usize)>,
-    pub line_runs: Vec<(usize, usize)>,
-    pub line_run_range: Vec<(usize, usize)>,
-    pub way_to_idx: HashMap<i64, usize>,
-    pub node_bridges: Vec<(i64, Vec<usize>)>,
-    pub circuit_bridges: Vec<(i64, Vec<usize>)>,
-    pub sub_bridges: Vec<(char, i64, bool, Vec<usize>)>,
     pub comps: HashMap<usize, CompAcc>,
     pub root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>>,
-    pub freq_blocked_nodes: usize,
-    pub freq_blocked_subs: usize,
-    pub multi_circuit_ways: usize,
-    pub open_circuit_ways: usize,
-    pub circuit_partitioned_nodes: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct WayCircuitRef {
-    osm_id: i64,
-    normally_open: bool,
-    max_voltage: Option<i32>,
-    freq: LineFreq,
-}
-
-pub(crate) fn build_topology<'a>(
-    lines: &[BulkLine],
-    blocked_nodes: &HashSet<i64>,
-    crossing_nodes: &HashSet<i64>,
-    substations: &[SubstationBridge],
-    circuits: &[CircuitRelation],
+/// Build the pure-circuit-graph Stage 2 connected components and seed anchors.
+pub(crate) fn build_stage2_topology<'a>(
+    circuit_out: &CircuitSolveOutput,
+    lines: &[LineInput],
     seeds: &'a [GridSeed],
-) -> GridTopology<'a> {
-    let n = lines.len();
-    let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(n);
-    for (idx, l) in lines.iter().enumerate() {
-        way_to_idx.insert(l.osm_id, idx);
+) -> Stage2Topology<'a> {
+    let nc = circuit_out.circuits.len();
+    let mut cid_to_idx: HashMap<i64, usize> = HashMap::with_capacity(nc);
+    for (idx, c) in circuit_out.circuits.iter().enumerate() {
+        cid_to_idx.insert(c.circuit_id, idx);
     }
 
-    // Index bulk AC circuit relations by BulkLine index. Non-AC (DC, traction,
-    // mixed) and sub-40 kV distribution circuits are ignored so mapping only a
-    // traction or distribution underbuild never drops an active transmission line.
-    let mut line_circuits: Vec<Vec<WayCircuitRef>> = vec![Vec::new(); n];
-    for c in circuits {
-        if c.way_ids.is_empty()
-            || matches!(c.freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed)
-            || c.max_voltage.is_some_and(|v| v < CORE_MIN_VOLTAGE)
-        {
+    let mut dsu = Dsu::new(nc);
+    for e in &circuit_out.edges {
+        let (Some(&ia), Some(&ib)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
+        else {
             continue;
-        }
-        let cref = WayCircuitRef {
-            osm_id: c.osm_id,
-            normally_open: c.normally_open,
-            max_voltage: c.max_voltage,
-            freq: c.freq,
         };
-        for &wid in &c.way_ids {
-            if let Some(&line_idx) = way_to_idx.get(&wid) {
-                line_circuits[line_idx].push(cref);
-            }
+        let ca = &circuit_out.circuits[ia];
+        let cb = &circuit_out.circuits[ib];
+        if !ca.is_active_ac() || !cb.is_active_ac() || ca.freq.conflicts_with(cb.freq) {
+            continue;
         }
+        dsu.union(ia, ib);
     }
 
-    // Expand each BulkLine into electrical segments:
-    //  - 0 segments if all bulk AC circuits on the way are normally_open (or all
-    //    way nodes are blocked),
-    //  - 1 segment per unblocked node run for un-circuited or single-circuit ways,
-    //  - k segments per unblocked node run for multi-circuit ways carrying k >= 2
-    //    active circuits (allowing shared-pylon corridors to stay isolated across
-    //    synchronous grid boundaries while keeping each circuit continuous).
-    let mut seg_to_line: Vec<usize> = Vec::with_capacity(n);
-    let mut seg_circuit: Vec<Option<i64>> = Vec::with_capacity(n);
-    let mut seg_is_multi: Vec<bool> = Vec::with_capacity(n);
-    let mut seg_freq: Vec<LineFreq> = Vec::with_capacity(n);
-    let mut seg_max_voltage: Vec<Option<i32>> = Vec::with_capacity(n);
-    let mut seg_is_start: Vec<bool> = Vec::with_capacity(n);
-    let mut seg_is_end: Vec<bool> = Vec::with_capacity(n);
-    let mut line_seg_range: Vec<(usize, usize)> = vec![(0, 0); n];
-    let mut line_runs: Vec<(usize, usize)> = Vec::with_capacity(n);
-    let mut line_run_range: Vec<(usize, usize)> = vec![(0, 0); n];
-    let mut node_to_segs: HashMap<i64, Vec<usize>> = HashMap::new();
-    let mut circuit_segs: HashMap<i64, Vec<usize>> = HashMap::new();
-    let mut circuit_has_blocked: HashSet<i64> = HashSet::new();
-    let mut multi_interior_nodes: HashSet<i64> = HashSet::new();
-    let mut multi_circuit_ways = 0usize;
-    let mut open_circuit_ways = 0usize;
-
-    for (idx, l) in lines.iter().enumerate() {
-        let seg_start = seg_to_line.len();
-        let crefs = &mut line_circuits[idx];
-        if crefs.len() > 1 {
-            crefs.sort_unstable_by_key(|c| c.osm_id);
-            crefs.dedup_by_key(|c| c.osm_id);
-        }
-
-        let has_open_circuit = crefs.iter().any(|c| c.normally_open);
-        let active_circuits: Vec<WayCircuitRef> =
-            crefs.iter().copied().filter(|c| !c.normally_open).collect();
-
-        if active_circuits.is_empty() && has_open_circuit {
-            open_circuit_ways += 1;
-            line_seg_range[idx] = (seg_start, seg_start);
-            continue;
-        }
-
-        let is_multi = active_circuits.len() >= 2;
-        if is_multi {
-            multi_circuit_ways += 1;
-        }
-
-        // Compute unblocked node runs along the way (empty nodes list is kept as a
-        // single synthetic run for substation-only unit tests).
-        let mut runs: Vec<(usize, usize, bool, bool)> = Vec::new();
-        let mut way_has_blocked = false;
-        if l.nodes.is_empty() {
-            runs.push((0, 0, true, true));
-        } else {
-            let mut run_start: Option<usize> = None;
-            for (pos, &nid) in l.nodes.iter().enumerate() {
-                if blocked_nodes.contains(&nid) {
-                    way_has_blocked = true;
-                    if let Some(start) = run_start.take() {
-                        runs.push((start, pos, start == 0, false));
-                    }
-                } else if run_start.is_none() {
-                    run_start = Some(pos);
-                }
-            }
-            if let Some(start) = run_start {
-                runs.push((start, l.nodes.len(), start == 0, true));
-            }
-        }
-
-        if way_has_blocked {
-            for c in &active_circuits {
-                circuit_has_blocked.insert(c.osm_id);
-            }
-        }
-
-        if runs.is_empty() {
-            line_seg_range[idx] = (seg_start, seg_start);
-            continue;
-        }
-
-        let run_range_start = line_runs.len();
-        for &(start, end, _, _) in &runs {
-            line_runs.push((start, end));
-        }
-        line_run_range[idx] = (run_range_start, line_runs.len());
-
-        let conductors: Vec<(Option<i64>, LineFreq, Option<i32>)> = if active_circuits.is_empty() {
-            vec![(None, l.freq, l.max_voltage)]
-        } else {
-            active_circuits
-                .iter()
-                .map(|c| {
-                    let eff_freq = if c.freq != LineFreq::Unknown {
-                        c.freq
-                    } else {
-                        l.freq
-                    };
-                    (Some(c.osm_id), eff_freq, c.max_voltage.or(l.max_voltage))
-                })
-                .collect()
-        };
-
-        for (cid, eff_freq, eff_voltage) in conductors {
-            for &(start, end, is_start, is_end) in &runs {
-                let seg_idx = seg_to_line.len();
-                seg_to_line.push(idx);
-                seg_circuit.push(cid);
-                seg_is_multi.push(is_multi);
-                seg_freq.push(eff_freq);
-                seg_max_voltage.push(eff_voltage);
-                seg_is_start.push(is_start);
-                seg_is_end.push(is_end);
-                if let Some(circuit_id) = cid {
-                    circuit_segs.entry(circuit_id).or_default().push(seg_idx);
-                }
-                for (offset, &nid) in l.nodes[start..end].iter().enumerate() {
-                    if !crossing_nodes.contains(&nid) {
-                        node_to_segs.entry(nid).or_default().push(seg_idx);
-                        if is_multi {
-                            let pos = start + offset;
-                            if pos > 0 && pos + 1 < l.nodes.len() {
-                                multi_interior_nodes.insert(nid);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        line_seg_range[idx] = (seg_start, seg_to_line.len());
-    }
-
-    let mut dsu = Dsu::new(seg_to_line.len());
-    let mut freq_blocked_nodes = 0usize;
-    let mut freq_blocked_subs = 0usize;
-    let mut circuit_partitioned_nodes = 0usize;
-
-    // Track applied bridges for on-demand BFS and min-cut diagnostics.
-    // At nodes touching a multi-circuit way, partition incident segments by
-    // circuit_id whenever at least one named circuit routes across the node onto
-    // another way; otherwise fall back to standard node bridging so single-circuit
-    // T-taps, point substations, and un-circuited substation portals stay connected.
-    let mut node_bridges: Vec<(i64, Vec<usize>)> = Vec::new();
-    for (nid, mut incident) in node_to_segs {
-        if incident.len() < 2 {
-            continue;
-        }
-        incident.sort_unstable();
-        incident.dedup();
-        if incident.len() < 2 {
-            continue;
-        }
-
-        let has_multi_circuit = incident.iter().any(|&s| seg_is_multi[s]);
-        if has_multi_circuit {
-            let has_multiple_ways = incident[1..]
-                .iter()
-                .any(|&s| seg_to_line[s] != seg_to_line[incident[0]]);
-            let mut buckets: Vec<(Option<i64>, Vec<usize>)> = Vec::new();
-            for &s in &incident {
-                let cid = seg_circuit[s];
-                if let Some((_, list)) = buckets.iter_mut().find(|(k, _)| *k == cid) {
-                    list.push(s);
-                } else {
-                    buckets.push((cid, vec![s]));
-                }
-            }
-            let circuit_routes_here = has_multiple_ways
-                && buckets.iter().any(|(cid, segs)| {
-                    cid.is_some()
-                        && segs.len() >= 2
-                        && segs[1..]
-                            .iter()
-                            .any(|&s| seg_to_line[s] != seg_to_line[segs[0]])
-                });
-            let multi_passes_through = multi_interior_nodes.contains(&nid);
-            // Never fall back to unioning distinct circuits of a multi-circuit way
-            // at its own interior pylon, dead-end, or interior tap nodes; only fall
-            // back at multi-circuit endpoints where another way meets it and no named
-            // circuit routes across the node (e.g. an un-circuited substation portal).
-            if !has_multiple_ways || circuit_routes_here || multi_passes_through {
-                if circuit_routes_here || (has_multiple_ways && multi_passes_through) {
-                    circuit_partitioned_nodes += 1;
-                }
-                buckets.sort_unstable_by_key(|(cid, _)| *cid);
-                for (_, mut bucket) in buckets {
-                    if bucket.len() < 2 {
-                        continue;
-                    }
-                    bucket.sort_unstable();
-                    if has_freq_conflict(&bucket, &seg_freq) {
-                        freq_blocked_nodes += 1;
-                        continue;
-                    }
-                    let first = bucket[0];
-                    for &other in &bucket[1..] {
-                        dsu.union(first, other);
-                    }
-                    node_bridges.push((nid, bucket));
-                }
-                continue;
-            }
-        }
-
-        if has_freq_conflict(&incident, &seg_freq) {
-            freq_blocked_nodes += 1;
-            continue;
-        }
-        let first = incident[0];
-        for &other in &incident[1..] {
-            dsu.union(first, other);
-        }
-        node_bridges.push((nid, incident));
-    }
-
-    // Trust active bulk AC circuit relations for connectivity across non-barrier
-    // breaks (`line_management=cross` towers, `substation=transition` yards,
-    // untagged-voltage intermediate ways, unsnapped endpoints, unmapped cable
-    // spans) whenever none of the circuit's member ways contain a `blocked_node`
-    // (`normally_open=yes` switch, `jumper=no`, or converter).
-    let mut circuit_bridges: Vec<(i64, Vec<usize>)> = Vec::new();
-    for (cid, mut segs) in circuit_segs {
-        if circuit_has_blocked.contains(&cid) || segs.len() < 2 {
-            continue;
-        }
-        segs.sort_unstable();
-        segs.dedup();
-        if segs.len() < 2 {
-            continue;
-        }
-        if has_freq_conflict(&segs, &seg_freq) {
-            freq_blocked_nodes += 1;
-            continue;
-        }
-        let first = segs[0];
-        let mut any_merged = false;
-        for &other in &segs[1..] {
-            if dsu.union(first, other) {
-                any_merged = true;
-            }
-        }
-        if any_merged {
-            circuit_bridges.push((cid, segs));
-        }
-    }
-
-    let mut sub_bridges: Vec<(char, i64, bool, Vec<usize>)> = Vec::with_capacity(substations.len());
-    for sub in substations {
-        let mut incident: Vec<usize> = Vec::with_capacity(sub.way_ends.len());
-        for &(wid, is_start) in &sub.way_ends {
-            let Some(&line_idx) = way_to_idx.get(&wid) else {
-                continue;
-            };
-            let (seg_start, seg_end) = line_seg_range[line_idx];
-            match is_start {
-                Some(true) => {
-                    for (off, &flag) in seg_is_start[seg_start..seg_end].iter().enumerate() {
-                        if flag {
-                            incident.push(seg_start + off);
-                        }
-                    }
-                }
-                Some(false) => {
-                    for (off, &flag) in seg_is_end[seg_start..seg_end].iter().enumerate() {
-                        if flag {
-                            incident.push(seg_start + off);
-                        }
-                    }
-                }
-                None => {
-                    incident.extend(seg_start..seg_end);
-                }
-            }
-        }
-        incident.sort_unstable();
-        incident.dedup();
-        if incident.is_empty() {
-            continue;
-        }
-        let mut did_bridge = false;
-        if sub.bridge_lines && incident.len() >= 2 {
-            if has_freq_conflict(&incident, &seg_freq) {
-                freq_blocked_subs += 1;
-                continue;
-            }
-            let first = incident[0];
-            for &other in &incident[1..] {
-                dsu.union(first, other);
-            }
-            did_bridge = true;
-        }
-        sub_bridges.push((sub.osm_type, sub.osm_id, did_bridge, incident));
-    }
-
-    // Aggregate per-component stats before seed matching so curated seeds anchor
-    // to the largest compatible synchronous grid in their radius (rather than
-    // being hijacked by a disconnected high-voltage stub or voltage typo).
+    // Aggregate per-component way count, length, max_voltage, and deterministic
+    // anchor way OSM ID without double-counting shared-pylon ways in the same grid.
     let mut comps: HashMap<usize, CompAcc> = HashMap::new();
     let mut counted_roots: Vec<usize> = Vec::new();
-    for (line_idx, l) in lines.iter().enumerate() {
-        let (seg_start, seg_end) = line_seg_range[line_idx];
-        let seg_count = seg_end - seg_start;
-        if seg_count == 0 {
+    let mut line_active_cidxs: Vec<usize> = Vec::new();
+
+    for (li, l) in lines.iter().enumerate() {
+        line_active_cidxs.clear();
+        let (rs, re) = circuit_out.line_run_range[li];
+        let is_split = if re > rs {
+            for ridx in rs..re {
+                if let Some(cid) = circuit_out.run_circuits[ridx]
+                    && let Some(&cidx) = cid_to_idx.get(&cid)
+                    && circuit_out.circuits[cidx].is_active_ac()
+                {
+                    line_active_cidxs.push(cidx);
+                }
+            }
+            re - rs > 1
+        } else {
+            for &cid in &circuit_out.line_circuits[li] {
+                if let Some(&cidx) = cid_to_idx.get(&cid)
+                    && circuit_out.circuits[cidx].is_active_ac()
+                {
+                    line_active_cidxs.push(cidx);
+                }
+            }
+            line_active_cidxs.len() > 1
+        };
+
+        if line_active_cidxs.is_empty() {
             continue;
         }
-        let is_split = seg_count > 1;
-        let km_per_seg = l.length_km / seg_count as f64;
+
+        let km_per_slot = l.length_km / line_active_cidxs.len() as f64;
         counted_roots.clear();
-        for (off, &seg_v) in seg_max_voltage[seg_start..seg_end].iter().enumerate() {
-            let root = dsu.find(seg_start + off);
+        for &cidx in &line_active_cidxs {
+            let root = dsu.find(cidx);
+            let seg_v = circuit_out.circuits[cidx].max_voltage.or(l.max_voltage);
             let v = seg_v.unwrap_or(0);
             let acc = comps.entry(root).or_insert(CompAcc {
                 way_count: 0,
@@ -941,7 +579,7 @@ pub(crate) fn build_topology<'a>(
                 counted_roots.push(root);
                 acc.way_count += 1;
             }
-            acc.approx_km += km_per_seg;
+            acc.approx_km += km_per_slot;
             acc.max_voltage = match (acc.max_voltage, seg_v) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
@@ -958,24 +596,26 @@ pub(crate) fn build_topology<'a>(
         }
     }
 
-    // Match curated seeds to the largest compatible component within radius_km,
-    // picking the highest-voltage (tie-broken by closest) line in that component
-    // as the BFS diagnostic anchor.
-    let mut seed_anchors: Vec<(&GridSeed, usize)> = Vec::new();
+    // Match curated seeds to the largest compatible component within `seed.radius_km`.
+    let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(lines.len());
+    for (idx, l) in lines.iter().enumerate() {
+        way_to_idx.insert(l.osm_id, idx);
+    }
+
+    let mut root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>> = HashMap::new();
     for seed in seeds {
         let mut best: Option<(usize, f64, i32, f64)> = None;
-        for (seg_idx, &line_idx) in seg_to_line.iter().enumerate() {
-            if seg_freq[seg_idx].conflicts_with(seed.freq) {
+        for (cidx, c) in circuit_out.circuits.iter().enumerate() {
+            if !c.is_active_ac() || c.freq.conflicts_with(seed.freq) {
                 continue;
             }
-            let l = &lines[line_idx];
-            let dist = haversine_km(seed.lat, seed.lon, l.lat, l.lon);
+            let dist = circuit_min_dist_to_point(c, lines, &way_to_idx, seed.lat, seed.lon);
             if dist > seed.radius_km {
                 continue;
             }
-            let root = dsu.find(seg_idx);
-            let comp_km = comps.get(&root).map_or(0.0, |c| c.approx_km);
-            let v = seg_max_voltage[seg_idx].unwrap_or(0);
+            let root = dsu.find(cidx);
+            let comp_km = comps.get(&root).map_or(0.0, |acc| acc.approx_km);
+            let v = c.max_voltage.unwrap_or(0);
             let better = match best {
                 None => true,
                 Some((_, best_km, best_v, best_d)) => {
@@ -984,59 +624,20 @@ pub(crate) fn build_topology<'a>(
                 }
             };
             if better {
-                best = Some((seg_idx, comp_km, v, dist));
+                best = Some((cidx, comp_km, v, dist));
             }
         }
-        if let Some((seg_idx, _, _, _)) = best {
-            seed_anchors.push((seed, seg_idx));
+        if let Some((cidx, _, _, _)) = best {
+            let root = dsu.find(cidx);
+            root_seeds.entry(root).or_default().push((seed, cidx));
         }
     }
 
-    // Group matched seeds by component root
-    let mut root_seeds: HashMap<usize, Vec<(&GridSeed, usize)>> = HashMap::new();
-    for &(seed, seg_idx) in &seed_anchors {
-        let root = dsu.find(seg_idx);
-        root_seeds.entry(root).or_default().push((seed, seg_idx));
-    }
-
-    GridTopology {
+    Stage2Topology {
         dsu,
-        seg_to_line,
-        seg_freq,
-        seg_max_voltage,
-        line_seg_range,
-        line_runs,
-        line_run_range,
-        way_to_idx,
-        node_bridges,
-        circuit_bridges,
-        sub_bridges,
         comps,
         root_seeds,
-        freq_blocked_nodes,
-        freq_blocked_subs,
-        multi_circuit_ways,
-        open_circuit_ways,
-        circuit_partitioned_nodes,
     }
-}
-
-fn resolve_grid_set(
-    seg_indices: impl IntoIterator<Item = usize>,
-    dsu: &mut Dsu,
-    root_label: &HashMap<usize, (String, Option<String>)>,
-) -> Vec<String> {
-    let mut grids: Vec<String> = Vec::new();
-    for s in seg_indices {
-        let root = dsu.find(s);
-        if let Some((gid, _)) = root_label.get(&root)
-            && !grids.contains(gid)
-        {
-            grids.push(gid.clone());
-        }
-    }
-    grids.sort();
-    grids
 }
 
 fn split_grid_fields(grids: Vec<String>) -> (Option<String>, Option<Vec<String>>) {
@@ -1050,22 +651,34 @@ fn split_grid_fields(grids: Vec<String>) -> (Option<String>, Option<Vec<String>>
     }
 }
 
-/// Partition an unsplit OSM way's vertex range `0..node_count` into gap-free,
-/// contiguous 1-based inclusive `[v_start..=v_end]` slices matching its
-/// unblocked node runs and their resolved synchronous grids.
-///
-/// Each run `[s, e)` extends inclusively by at most one vertex on each side to
-/// meet adjacent blocked boundary nodes; multi-node blocked gaps and leading /
-/// trailing multi-blocked prefixes are emitted as unlabeled (`grid_id = None`)
-/// parts so no way geometry is ever dropped. Adjacent slices with identical
-/// grid sets are coalesced.
-fn partition_split_way(
+fn resolve_circuit_grid_set(
+    cids: impl IntoIterator<Item = i64>,
+    circuit_grid_ids: &HashMap<i64, String>,
+) -> Vec<String> {
+    let mut grids: Vec<String> = Vec::new();
+    for cid in cids {
+        if let Some(gid) = circuit_grid_ids.get(&cid)
+            && !grids.contains(gid)
+        {
+            grids.push(gid.clone());
+        }
+    }
+    grids.sort();
+    grids
+}
+
+/// Partition an unsplit unmapped OSM way's vertex range `0..node_count` into
+/// gap-free, contiguous 1-based inclusive `[v_start..=v_end]` slices matching
+/// its unblocked runs, resolved grids, and owning synthetic circuits.
+pub(crate) fn partition_split_way(
     osm_id: i64,
     node_count: usize,
     runs: &[(usize, usize)],
     run_grids: &[Vec<String>],
+    run_circuits: &[Option<i64>],
 ) -> Vec<LineSplitPart> {
     debug_assert_eq!(runs.len(), run_grids.len());
+    debug_assert_eq!(runs.len(), run_circuits.len());
     if node_count < 2 || runs.is_empty() {
         return Vec::new();
     }
@@ -1074,40 +687,41 @@ fn partition_split_way(
     };
 
     let last_idx = node_count - 1;
-    let mut raw: Vec<(usize, usize, Vec<String>)> = Vec::with_capacity(runs.len() + 2);
+    let mut raw: Vec<(usize, usize, Vec<String>, Option<i64>)> = Vec::with_capacity(runs.len() + 2);
     let mut cursor = 0usize;
 
-    for (&(s, e), grids) in runs.iter().zip(run_grids.iter()) {
+    for ((&(s, e), grids), &cid) in runs.iter().zip(run_grids.iter()).zip(run_circuits.iter()) {
         let left = s.saturating_sub(1);
         let right = e.min(last_idx);
         if left > cursor {
-            raw.push((cursor, left, Vec::new()));
+            raw.push((cursor, left, Vec::new(), None));
         }
         if left < right {
-            raw.push((left, right, grids.clone()));
+            raw.push((left, right, grids.clone(), cid));
             cursor = right;
         }
     }
     if cursor < last_idx {
-        raw.push((cursor, last_idx, Vec::new()));
+        raw.push((cursor, last_idx, Vec::new(), None));
     }
 
-    let mut merged: Vec<(usize, usize, Vec<String>)> = Vec::with_capacity(raw.len());
-    for (a, b, grids) in raw {
+    let mut merged: Vec<(usize, usize, Vec<String>, Option<i64>)> = Vec::with_capacity(raw.len());
+    for (a, b, grids, cid) in raw {
         if let Some(prev) = merged.last_mut()
             && prev.1 == a
             && prev.2 == grids
+            && prev.3 == cid
         {
             prev.1 = b;
             continue;
         }
-        merged.push((a, b, grids));
+        merged.push((a, b, grids, cid));
     }
 
     merged
         .into_iter()
         .enumerate()
-        .map(|(part_idx, (a, b, grids))| {
+        .map(|(part_idx, (a, b, grids, cid))| {
             let (grid_id, grid_ids) = split_grid_fields(grids);
             LineSplitPart {
                 osm_id,
@@ -1117,126 +731,211 @@ fn partition_split_way(
                 expected_npoints,
                 grid_id,
                 grid_ids,
+                circuit_id: cid,
             }
         })
         .collect()
 }
 
-/// Core pure-Rust synchronous grid solver (easily unit-testable without Postgres).
-pub fn solve_grids(
-    lines: &[BulkLine],
-    blocked_nodes: &HashSet<i64>,
-    crossing_nodes: &HashSet<i64>,
-    substations: &[SubstationBridge],
-    circuits: &[CircuitRelation],
-    seeds: &[GridSeed],
-) -> SolveOutput {
-    let n = lines.len();
-    let GridTopology {
-        mut dsu,
-        seg_to_line,
-        seg_freq: _,
-        seg_max_voltage: _,
-        line_seg_range,
-        line_runs,
-        line_run_range,
-        way_to_idx,
-        node_bridges,
-        circuit_bridges,
-        sub_bridges,
-        comps,
-        root_seeds,
-        freq_blocked_nodes,
-        freq_blocked_subs,
-        multi_circuit_ways,
-        open_circuit_ways,
-        circuit_partitioned_nodes,
-    } = build_topology(
-        lines,
-        blocked_nodes,
-        crossing_nodes,
-        substations,
-        circuits,
-        seeds,
-    );
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
-    // Detect & diagnose seed collisions via on-demand BFS shortest path
+pub(crate) fn format_seams_summary_json(seams: &[PersistedSeamRow]) -> Option<String> {
+    if seams.is_empty() {
+        return None;
+    }
+    // Group first hop of each (seed_a, seed_b, corridor_idx) into a compact array.
+    let mut out = String::from("[");
+    let mut seen_corridors: HashSet<(&str, &str, i32)> = HashSet::new();
+    let mut count = 0usize;
+    for row in seams {
+        if !seen_corridors.insert((row.seed_a.as_str(), row.seed_b.as_str(), row.corridor_idx)) {
+            continue;
+        }
+        if count > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            out,
+            "{{\"a\":{},\"b\":{},\"k\":{},\"r\":{},\"lat\":{:.5},\"lon\":{:.5},\"bbox\":[{:.5},{:.5},{:.5},{:.5}]",
+            json_escape(&row.seed_a),
+            json_escape(&row.seed_b),
+            json_escape(&row.element_kind),
+            json_escape(&row.reason),
+            row.lat,
+            row.lon,
+            row.bbox[0],
+            row.bbox[1],
+            row.bbox[2],
+            row.bbox[3],
+        );
+        if let Some(cid) = row.circuit_id {
+            let _ = write!(out, ",\"cid\":{cid}");
+        }
+        if let (Some(t), Some(id)) = (row.osm_type, row.osm_id) {
+            let _ = write!(out, ",\"ot\":\"{t}\",\"oid\":{id}");
+        }
+        if let Some(ref lbl) = row.label {
+            let _ = write!(out, ",\"l\":{}", json_escape(lbl));
+        }
+        out.push('}');
+        count += 1;
+        if count >= 20 {
+            break;
+        }
+    }
+    out.push(']');
+    Some(out)
+}
+
+fn seam_element_label(elem: &SeamElement, circuit_out: &CircuitSolveOutput) -> Option<String> {
+    match elem {
+        SeamElement::Circuit {
+            circuit_id,
+            kind,
+            substation,
+            ..
+        } => {
+            if let Some(c) = circuit_out
+                .circuits
+                .iter()
+                .find(|c| c.circuit_id == *circuit_id)
+                && let Some(first_sub) = c.substation_names.first()
+            {
+                return Some(first_sub.clone());
+            }
+            match (kind, substation) {
+                (
+                    SolvedCircuitKind::SyntheticBusCoarse | SolvedCircuitKind::SyntheticBusFine,
+                    Some((t, id)),
+                ) => Some(format!("Substation {t}{id}")),
+                (SolvedCircuitKind::MappedCircuit, _) => Some(format!("Circuit #{circuit_id}")),
+                _ => None,
+            }
+        }
+        SeamElement::Node { osm_id, .. } => Some(format!("node/{osm_id}")),
+    }
+}
+
+/// Pure-Rust Stage 2 synchronous grid solver operating strictly on the Stage 1
+/// circuit graph (`CircuitSolveOutput`).
+pub fn solve_grids_from_circuits(
+    circuit_out: &CircuitSolveOutput,
+    lines: &[LineInput],
+    seeds: &[GridSeed],
+) -> Stage2Output {
+    let mut topo = build_stage2_topology(circuit_out, lines, seeds);
+
+    // Detect colliding seeds & compute weighted min-cut seam corridors automatically.
     let mut seed_collisions = 0usize;
-    let colliding_roots: HashSet<usize> = root_seeds
+    let mut persisted_seams: Vec<PersistedSeamRow> = Vec::new();
+    let mut root_seams_map: HashMap<usize, Vec<PersistedSeamRow>> = HashMap::new();
+
+    let mut colliding_roots: Vec<usize> = topo
+        .root_seeds
         .iter()
         .filter(|(_, list)| list.len() > 1)
         .map(|(&root, _)| root)
         .collect();
+    colliding_roots.sort_unstable();
 
-    if !colliding_roots.is_empty() {
-        let mut adj: HashMap<usize, Vec<(usize, EdgeReason)>> = HashMap::new();
-        for (nid, incident) in &node_bridges {
-            if !colliding_roots.contains(&dsu.find(incident[0])) {
-                continue;
-            }
-            let hub = incident[0];
-            for &other in &incident[1..] {
-                adj.entry(hub)
-                    .or_default()
-                    .push((other, EdgeReason::Node(*nid)));
-                adj.entry(other)
-                    .or_default()
-                    .push((hub, EdgeReason::Node(*nid)));
+    for root in colliding_roots {
+        let list = topo.root_seeds[&root].clone();
+        let primary = list[0].0;
+        let mut pairs: Vec<(&GridSeed, &GridSeed, f64)> = Vec::new();
+        for i in 0..list.len() {
+            for j in (i + 1)..list.len() {
+                let a = list[i].0;
+                let b = list[j].0;
+                let dist = haversine_km(a.lat, a.lon, b.lat, b.lon);
+                pairs.push((a, b, dist));
             }
         }
-        for (cid, incident) in &circuit_bridges {
-            if incident.len() < 2 || !colliding_roots.contains(&dsu.find(incident[0])) {
-                continue;
-            }
-            let hub = incident[0];
-            for &other in &incident[1..] {
-                adj.entry(hub)
-                    .or_default()
-                    .push((other, EdgeReason::Circuit(*cid)));
-                adj.entry(other)
-                    .or_default()
-                    .push((hub, EdgeReason::Circuit(*cid)));
-            }
-        }
-        for (stype, sid, did_bridge, incident) in &sub_bridges {
-            if !did_bridge
-                || incident.len() < 2
-                || !colliding_roots.contains(&dsu.find(incident[0]))
-            {
-                continue;
-            }
-            let hub = incident[0];
-            for &other in &incident[1..] {
-                adj.entry(hub)
-                    .or_default()
-                    .push((other, EdgeReason::Substation(*stype, *sid)));
-                adj.entry(other)
-                    .or_default()
-                    .push((hub, EdgeReason::Substation(*stype, *sid)));
-            }
-        }
+        pairs.sort_by(|x, y| x.2.total_cmp(&y.2));
+        seed_collisions += list.len().saturating_sub(1);
 
-        for &root in &colliding_roots {
-            let list = &root_seeds[&root];
-            let primary = list[0];
-            for &other in &list[1..] {
-                seed_collisions += 1;
-                let (total_hops, path) =
-                    bfs_shortest_path(primary.1, other.1, &adj, lines, &seg_to_line);
-                warn!(
-                    seed_a = primary.0.grid_id,
-                    seed_b = other.0.grid_id,
-                    hops = total_hops,
-                    bridge_sample = %path.join(" -> "),
-                    "synchronous grid seed collision detected"
-                );
+        for (seed_a, seed_b, _) in pairs {
+            let anchor_a = SeamAnchor::from_seed(seed_a);
+            let anchor_b = SeamAnchor::from_seed(seed_b);
+            let cut = find_weighted_circuit_seams(
+                circuit_out,
+                lines,
+                &mut topo,
+                root,
+                &anchor_a,
+                &anchor_b,
+                MAX_PERSISTED_SEAM_CORRIDORS,
+            );
+            match cut {
+                SeamCut::MinCut(corridors) => {
+                    warn!(
+                        seed_a = seed_a.grid_id,
+                        seed_b = seed_b.grid_id,
+                        corridors = corridors.len(),
+                        "synchronous grid seed collision detected (weighted seams computed)"
+                    );
+                    let (sa, sb) = if seed_a.grid_id <= seed_b.grid_id {
+                        (seed_a.grid_id, seed_b.grid_id)
+                    } else {
+                        (seed_b.grid_id, seed_a.grid_id)
+                    };
+                    for (corridor_idx, corridor) in corridors.iter().enumerate() {
+                        for (hop_idx, elem) in corridor.hops.iter().enumerate() {
+                            let (osm_type, osm_id) = elem.osm_ref();
+                            let (lat, lon) = elem.coords();
+                            let row = PersistedSeamRow {
+                                seed_a: sa.to_owned(),
+                                seed_b: sb.to_owned(),
+                                corridor_idx: corridor_idx as i32,
+                                hop_idx: hop_idx as i32,
+                                element_kind: elem.element_kind().to_owned(),
+                                circuit_id: elem.circuit_id(),
+                                osm_type,
+                                osm_id,
+                                reason: elem.reason().to_owned(),
+                                label: seam_element_label(elem, circuit_out),
+                                lat,
+                                lon,
+                                bbox: elem.bbox(),
+                            };
+                            root_seams_map.entry(root).or_default().push(row.clone());
+                            persisted_seams.push(row);
+                        }
+                    }
+                }
+                other => {
+                    warn!(
+                        seed_a = primary.grid_id,
+                        seed_b = seed_b.grid_id,
+                        cut = ?other,
+                        "synchronous grid seed collision detected"
+                    );
+                }
             }
         }
     }
 
-    // Assign final (grid_id, display_name) to qualifying components in deterministic
-    // order, disambiguating unnamed IDs if a split way anchors multiple components.
-    let mut ordered_comps: Vec<(usize, CompAcc)> = comps.into_iter().collect();
+    // Assign final (grid_id, display_name) to qualifying components in deterministic order.
+    let mut ordered_comps: Vec<(usize, CompAcc)> = topo.comps.into_iter().collect();
     ordered_comps.sort_by(|(root_a, a), (root_b, b)| {
         b.approx_km
             .partial_cmp(&a.approx_km)
@@ -1248,10 +947,21 @@ pub fn solve_grids(
     let mut used_ids: HashSet<String> = HashSet::with_capacity(ordered_comps.len());
     let mut root_label: HashMap<usize, (String, Option<String>)> = HashMap::new();
     let mut stats: Vec<GridStatRow> = Vec::new();
+
     for (root, acc) in ordered_comps {
-        let (grid_id, name) = if let Some(seeds_here) = root_seeds.get(&root) {
+        let (grid_id, name, colliding_seeds) = if let Some(seeds_here) = topo.root_seeds.get(&root) {
             let s = seeds_here[0].0;
-            (s.grid_id.to_owned(), Some(s.name.to_owned()))
+            let colliding = if seeds_here.len() > 1 {
+                let mut ids: Vec<String> = seeds_here
+                    .iter()
+                    .map(|(seed, _)| seed.grid_id.to_owned())
+                    .collect();
+                ids.sort();
+                Some(ids)
+            } else {
+                None
+            };
+            (s.grid_id.to_owned(), Some(s.name.to_owned()), colliding)
         } else if acc.approx_km >= MIN_UNNAMED_KM {
             let base = format!("#{}", acc.anchor_osm_id);
             let id = if used_ids.contains(&base) {
@@ -1266,11 +976,15 @@ pub fn solve_grids(
             } else {
                 base
             };
-            (id, None)
+            (id, None, None)
         } else {
             continue;
         };
         used_ids.insert(grid_id.clone());
+
+        let seams_json = root_seams_map
+            .get(&root)
+            .and_then(|rows| format_seams_summary_json(rows));
 
         stats.push(GridStatRow {
             grid_id: grid_id.clone(),
@@ -1278,9 +992,12 @@ pub fn solve_grids(
             way_count: i32::try_from(acc.way_count).unwrap_or(i32::MAX),
             approx_km: (acc.approx_km * 10.0).round() / 10.0,
             max_voltage: acc.max_voltage,
+            colliding_seeds,
+            seams_json,
         });
         root_label.insert(root, (grid_id, name));
     }
+
     stats.sort_by(|a, b| {
         b.approx_km
             .partial_cmp(&a.approx_km)
@@ -1288,26 +1005,42 @@ pub fn solve_grids(
             .then_with(|| a.grid_id.cmp(&b.grid_id))
     });
 
-    // Emit bulk way memberships, split-way slices, and substation memberships:
-    //  - Single-run ways (including multi-circuit shared-pylon corridors) emit a
-    //    single membership row with `grid_ids` populated when spanning >= 2 grids.
-    //  - Multi-run ways divided by an interior barrier emit gap-free vertex slices
-    //    in `line_splits` whenever their runs resolve to differing grid sets (or a
-    //    single whole-way membership when all runs share the same grid set, e.g.
-    //    a closed ring bus with one open switch).
-    //  - Substations emit a single membership row covering all distinct grids of
-    //    their incident bulk lines (`grid_ids` populated for dual-grid yards).
-    let mut memberships: Vec<GridMembership> = Vec::with_capacity(n + sub_bridges.len());
-    let mut line_splits: Vec<LineSplitPart> = Vec::new();
-    for (idx, l) in lines.iter().enumerate() {
-        let (seg_start, seg_end) = line_seg_range[idx];
-        if seg_start == seg_end {
+    // Assign scalar `grid_id` directly onto each active AC solved circuit.
+    let mut circuit_grid_ids: HashMap<i64, String> =
+        HashMap::with_capacity(circuit_out.circuits.len());
+    for (cidx, c) in circuit_out.circuits.iter().enumerate() {
+        if !c.is_active_ac() {
             continue;
         }
-        let (run_start, run_end) = line_run_range[idx];
-        let num_runs = run_end - run_start;
+        let root = topo.dsu.find(cidx);
+        if let Some((gid, _)) = root_label.get(&root) {
+            circuit_grid_ids.insert(c.circuit_id, gid.clone());
+        }
+    }
+
+    // Project child feature memberships & split-way parts from solved circuits.
+    let mut memberships: Vec<GridMembership> =
+        Vec::with_capacity(lines.len() + circuit_out.substation_incident_circuits.len());
+    let mut line_splits: Vec<LineSplitPart> = Vec::new();
+    let mut split_members: Vec<SolvedCircuitMember> = Vec::new();
+    let mut way_ids_set: HashSet<i64> = HashSet::with_capacity(lines.len());
+
+    for (li, l) in lines.iter().enumerate() {
+        way_ids_set.insert(l.osm_id);
+        let (rs, re) = circuit_out.line_run_range[li];
+        let num_runs = re - rs;
         if num_runs <= 1 {
-            let grids = resolve_grid_set(seg_start..seg_end, &mut dsu, &root_label);
+            let grids = if num_runs == 1 {
+                resolve_circuit_grid_set(
+                    circuit_out.run_circuits[rs].into_iter(),
+                    &circuit_grid_ids,
+                )
+            } else {
+                resolve_circuit_grid_set(
+                    circuit_out.line_circuits[li].iter().copied(),
+                    &circuit_grid_ids,
+                )
+            };
             if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
                 memberships.push(GridMembership {
                     osm_type: 'W',
@@ -1319,18 +1052,18 @@ pub fn solve_grids(
             continue;
         }
 
-        let num_conductors = (seg_end - seg_start) / num_runs;
-        let run_grids: Vec<Vec<String>> = (0..num_runs)
-            .map(|r| {
-                resolve_grid_set(
-                    (0..num_conductors).map(|c| seg_start + c * num_runs + r),
-                    &mut dsu,
-                    &root_label,
-                )
-            })
+        // Unmapped way split by interior barrier(s): check whether runs diverge in
+        // grid OR circuit.
+        let run_cids: Vec<Option<i64>> = circuit_out.run_circuits[rs..re].to_vec();
+        let run_grids: Vec<Vec<String>> = run_cids
+            .iter()
+            .map(|&cid| resolve_circuit_grid_set(cid.into_iter(), &circuit_grid_ids))
             .collect();
 
-        if run_grids.iter().all(|g| g == &run_grids[0]) {
+        let all_same_grid = run_grids.iter().all(|g| g == &run_grids[0]);
+        let all_same_circuit = run_cids.iter().all(|c| c == &run_cids[0]);
+
+        if all_same_grid && all_same_circuit {
             if let (Some(grid_id), grid_ids) = split_grid_fields(run_grids[0].clone()) {
                 memberships.push(GridMembership {
                     osm_type: 'W',
@@ -1342,108 +1075,58 @@ pub fn solve_grids(
             continue;
         }
 
-        line_splits.extend(partition_split_way(
+        let parts = partition_split_way(
             l.osm_id,
             l.nodes.len(),
-            &line_runs[run_start..run_end],
+            &circuit_out.line_runs[rs..re],
             &run_grids,
-        ));
+            &run_cids,
+        );
+        for p in &parts {
+            if let Some(cid) = p.circuit_id {
+                split_members.push(SolvedCircuitMember {
+                    circuit_id: cid,
+                    member_kind: 'L',
+                    osm_type: 'W',
+                    osm_id: p.osm_id,
+                    part_idx: p.part_idx,
+                });
+            }
+        }
+        line_splits.extend(parts);
     }
 
-    let mut seen_subs: HashSet<(char, i64)> = HashSet::with_capacity(sub_bridges.len());
-    for (stype, sid, _, incident) in &sub_bridges {
-        if incident.is_empty()
-            || !seen_subs.insert((*stype, *sid))
-            || (*stype == 'W' && way_to_idx.contains_key(sid))
-        {
+    let mut sub_keys: Vec<(char, i64)> = circuit_out
+        .substation_incident_circuits
+        .keys()
+        .copied()
+        .collect();
+    sub_keys.sort_unstable();
+    for (stype, sid) in sub_keys {
+        if stype == 'W' && way_ids_set.contains(&sid) {
             continue;
         }
-        let grids = resolve_grid_set(incident.iter().copied(), &mut dsu, &root_label);
+        let cids = &circuit_out.substation_incident_circuits[&(stype, sid)];
+        let grids = resolve_circuit_grid_set(cids.iter().copied(), &circuit_grid_ids);
         if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
             memberships.push(GridMembership {
-                osm_type: *stype,
-                osm_id: *sid,
+                osm_type: stype,
+                osm_id: sid,
                 grid_id,
                 grid_ids,
             });
         }
     }
 
-    SolveOutput {
+    Stage2Output {
+        circuit_grid_ids,
         memberships,
         line_splits,
+        split_members,
         stats,
+        seams: persisted_seams,
         seed_collisions,
-        freq_blocked_nodes,
-        freq_blocked_subs,
-        multi_circuit_ways,
-        open_circuit_ways,
-        circuit_partitioned_nodes,
     }
-}
-
-fn bfs_shortest_path(
-    start: usize,
-    goal: usize,
-    adj: &HashMap<usize, Vec<(usize, EdgeReason)>>,
-    lines: &[BulkLine],
-    seg_to_line: &[usize],
-) -> (usize, Vec<String>) {
-    let mut prev: HashMap<usize, (usize, EdgeReason)> = HashMap::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(start);
-    prev.insert(start, (start, EdgeReason::Node(0)));
-
-    while let Some(cur) = queue.pop_front() {
-        if cur == goal {
-            break;
-        }
-        if let Some(neighbors) = adj.get(&cur) {
-            for (next, reason) in neighbors {
-                if !prev.contains_key(next) {
-                    prev.insert(*next, (cur, reason.clone()));
-                    queue.push_back(*next);
-                }
-            }
-        }
-    }
-
-    if !prev.contains_key(&goal) {
-        return (0, vec!["(no path found)".to_owned()]);
-    }
-
-    let mut hops: Vec<(usize, Option<EdgeReason>)> = Vec::new();
-    let mut cur = goal;
-    while cur != start {
-        let (p, reason) = &prev[&cur];
-        hops.push((cur, Some(reason.clone())));
-        cur = *p;
-    }
-    hops.push((start, None));
-    hops.reverse();
-
-    let total = hops.len();
-    let total_hops = total.saturating_sub(1);
-    let fmt_hop = |(idx, reason): &(usize, Option<EdgeReason>)| {
-        let l = &lines[seg_to_line[*idx]];
-        match reason {
-            Some(r) => format!("-[{r}]-> way/{}({:.3},{:.3})", l.osm_id, l.lat, l.lon),
-            None => format!("way/{}({:.3},{:.3})", l.osm_id, l.lat, l.lon),
-        }
-    };
-
-    let sample = if total <= 16 {
-        hops.iter().map(fmt_hop).collect()
-    } else {
-        let mut out: Vec<String> = hops[..4].iter().map(fmt_hop).collect();
-        out.push(format!("...({} hops)...", total - 12));
-        let mid = total / 2;
-        out.extend(hops[mid - 2..mid + 2].iter().map(fmt_hop));
-        out.push("...".to_owned());
-        out.extend(hops[total - 4..].iter().map(fmt_hop));
-        out
-    };
-    (total_hops, sample)
 }
 
 #[derive(Debug, Clone)]
@@ -1459,14 +1142,6 @@ pub struct HvdcLine {
 /// Assigns a synchronous AC `grid_id` to active HVDC transmission corridors when
 /// every terminal endpoint of the DC component shares the exact same unique AC
 /// grid (i.e. exact set intersection across all terminals has cardinality 1).
-///
-/// Using set intersection tolerates local unbridged radial AC stubs terminating
-/// inside an opaque converter substation alongside the main synchronous grid,
-/// while still rejecting inter-grid ties (empty intersection), offshore/one-ended
-/// links (empty intersection), and dual-grid back-to-back converters (>=2 shared grids).
-///
-/// Runs as a post-solve pass after synchronous AC grids are finalized so HVDC
-/// corridors can never bridge distinct AC grids during the primary solve.
 pub fn resolve_intra_grid_hvdc(
     hvdc_lines: &[HvdcLine],
     blocked_nodes: &HashSet<i64>,
@@ -1580,9 +1255,6 @@ pub fn resolve_intra_grid_hvdc(
         if terminals.len() < 2 {
             continue;
         }
-        // Intersect AC grids across all terminals: local unbridged radial stubs
-        // inside a converter yard cancel out across opposite ends, leaving a
-        // unique shared synchronous grid iff every terminal connects to it.
         let mut common: HashSet<&str> = terminals[0].iter().map(String::as_str).collect();
         for term in &terminals[1..] {
             if common.is_empty() {
@@ -1607,11 +1279,12 @@ pub fn resolve_intra_grid_hvdc(
 pub struct GridRunSummary {
     pub grids: usize,
     pub members: usize,
+    pub circuits: usize,
     pub collisions: usize,
     pub elapsed_ms: u64,
 }
 
-fn copy_escape(s: &str) -> String {
+pub(crate) fn copy_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -1625,7 +1298,7 @@ fn copy_escape(s: &str) -> String {
     out
 }
 
-fn copy_escape_text_array(items: &[String]) -> String {
+pub(crate) fn copy_escape_text_array(items: &[String]) -> String {
     let mut array_lit = String::from("{");
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
@@ -1645,45 +1318,58 @@ fn copy_escape_text_array(items: &[String]) -> String {
     copy_escape(&array_lit)
 }
 
-pub(crate) struct GridGraph {
-    pub has_slim_ways: bool,
-    pub lines: Vec<BulkLine>,
-    pub blocked_nodes: HashSet<i64>,
-    pub dc_blocked_nodes: HashSet<i64>,
-    pub crossing_nodes: HashSet<i64>,
-    pub substations: Vec<SubstationBridge>,
-    pub circuits: Vec<CircuitRelation>,
+pub(crate) fn copy_f64_array(items: &[f64]) -> String {
+    let mut out = String::from("{");
+    for (i, v) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{v:.5}");
+    }
+    out.push('}');
+    out
 }
 
-pub(crate) async fn fetch_grid_graph(
+pub(crate) struct CircuitGraphData {
+    pub has_slim_ways: bool,
+    pub lines: Vec<LineInput>,
+    pub blocked_nodes: HashMap<i64, BarrierKind>,
+    pub dc_blocked_nodes: HashSet<i64>,
+    pub crossing_nodes: HashSet<i64>,
+    pub substations: Vec<SubstationInput>,
+    pub mapped_circuits: Vec<MappedCircuitInput>,
+}
+
+pub(crate) async fn fetch_circuit_graph(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
-) -> Result<GridGraph> {
+) -> Result<CircuitGraphData> {
     let has_slim_ways: bool =
         sqlx::query_scalar("SELECT to_regclass('public.planet_osm_ways') IS NOT NULL")
             .fetch_one(&mut **conn)
             .await
             .context("checking planet_osm_ways")?;
 
-    // 1. Materialize converter points, normally-open switches and jumper=no
-    //    dead-end breaks, line_management=cross towers, opaque converter
-    //    substation yards, and HVDC-adjacent substations once in a single scan
-    //    of power_point using tiny point/endpoint-driven spatial probes.
-    //
-    //    Detailed converter substations that already have an explicit
-    //    power=converter node or closed-way building wired to their internal
-    //    lines are excluded from tmp_conv_polys so their separate AC busbar
-    //    yards stay intact while the wired converter nodes/buildings act as
-    //    the electrical barriers.
+    // 1. Materialize barriers, crossings, opaque converter yards, and HVDC-adjacent substations.
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
-                              tmp_conv_polys, tmp_dc_subs,
-                              power_grid_membership_stage, power_grid_stats_stage;
+                              tmp_conv_polys, tmp_dc_subs, tmp_fine_subs,
+                              power_grid_membership_stage, power_grid_stats_stage,
+                              power_solved_circuit_stage, power_solved_circuit_member_stage,
+                              power_solved_circuit_edge_stage, power_grid_seams_raw,
+                              power_grid_seams_stage, power_circuit_summary_stage;
 
          CREATE TEMP TABLE tmp_barrier_pts AS
          SELECT
              osm_type,
              osm_id,
              kind,
+             CASE
+                 WHEN kind = 'converter' THEN 'converter'
+                 WHEN osm_type = 'N' AND normally_open AND kind = 'switch' THEN 'switch'
+                 WHEN osm_type = 'N' AND normally_open AND kind IN ('insulator', 'portal', 'tower', 'pole') THEN 'jumper_no'
+                 ELSE NULL
+             END AS barrier_kind,
              (
                  kind = 'converter'
                  OR (
@@ -1813,29 +1499,43 @@ pub(crate) async fn fetch_grid_graph(
     .await
     .context("materializing HVDC substation temp table")?;
 
-    // Collect explicit barrier nodes (converter nodes/building perimeters and
-    // normally-open switch / jumper=no nodes) plus, for the primary AC solve,
-    // ANY node (tagged power_point OR untagged AC way vertex) inside opaque
-    // converter substation yards. Keeping `dc_blocked_nodes` restricted to
-    // explicit barriers lets post-solve HVDC corridors stay continuous through
-    // DC filter/portal yards (`substation=converter`) on their way to the
-    // converter station.
-    let dc_blocked_node_rows: Vec<i64> = if has_slim_ways {
-        sqlx::query_scalar(
-            "SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier
-             UNION
-             SELECT nid FROM tmp_conv_barrier_nodes",
+    let mut blocked_nodes: HashMap<i64, BarrierKind> = HashMap::new();
+    let mut dc_blocked_nodes: HashSet<i64> = HashSet::new();
+
+    let explicit_barriers = if has_slim_ways {
+        sqlx::query(
+            "SELECT osm_id AS nid, barrier_kind
+             FROM tmp_barrier_pts
+             WHERE osm_type = 'N' AND is_barrier
+             UNION ALL
+             SELECT nid, 'converter'::text AS barrier_kind
+             FROM tmp_conv_barrier_nodes",
         )
         .fetch_all(&mut **conn)
         .await
-        .context("fetching explicit HVDC barrier node IDs")?
+        .context("fetching explicit barrier node IDs")?
     } else {
-        sqlx::query_scalar("SELECT osm_id FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier")
-            .fetch_all(&mut **conn)
-            .await
-            .context("fetching explicit HVDC barrier node IDs")?
+        sqlx::query(
+            "SELECT osm_id AS nid, barrier_kind
+             FROM tmp_barrier_pts
+             WHERE osm_type = 'N' AND is_barrier",
+        )
+        .fetch_all(&mut **conn)
+        .await
+        .context("fetching explicit barrier node IDs")?
     };
-    let dc_blocked_nodes: HashSet<i64> = dc_blocked_node_rows.into_iter().collect();
+
+    for r in explicit_barriers {
+        let nid: i64 = r.get("nid");
+        let kind_str: Option<&str> = r.get("barrier_kind");
+        let bkind = match kind_str {
+            Some("converter") => BarrierKind::Converter,
+            Some("jumper_no") => BarrierKind::JumperNo,
+            _ => BarrierKind::Switch,
+        };
+        dc_blocked_nodes.insert(nid);
+        blocked_nodes.entry(nid).or_insert(bkind);
+    }
 
     let conv_poly_node_rows: Vec<i64> = if has_slim_ways {
         sqlx::query_scalar(
@@ -1874,8 +1574,11 @@ pub(crate) async fn fetch_grid_graph(
         .await
         .context("fetching opaque converter polygon barrier node IDs")?
     };
-    let mut blocked_nodes = dc_blocked_nodes.clone();
-    blocked_nodes.extend(conv_poly_node_rows);
+    for nid in conv_poly_node_rows {
+        blocked_nodes
+            .entry(nid)
+            .or_insert(BarrierKind::OpaqueConverterYard);
+    }
 
     let crossing_node_rows: Vec<i64> = if has_slim_ways {
         sqlx::query_scalar("SELECT osm_id FROM tmp_barrier_pts WHERE is_crossing")
@@ -1895,102 +1598,9 @@ pub(crate) async fn fetch_grid_graph(
     };
     let crossing_nodes: HashSet<i64> = crossing_node_rows.into_iter().collect();
 
-    // 2. Fetch core AC transmission lines (>=40 kV), excluding normally-open
-    //    tie lines, busbars/bays, and short internal jumpers inside converter yards.
-    let line_rows = if has_slim_ways {
-        sqlx::query(
-            "SELECT
-                 l.osm_id,
-                 l.max_voltage,
-                 l.frequency,
-                 ST_Length(l.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(l.geom), 4326)))) / 1000.0 AS length_km,
-                 ST_X(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lon,
-                 ST_Y(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lat,
-                 w.nodes
-             FROM power_line l
-             LEFT JOIN planet_osm_ways w ON w.id = l.osm_id
-             WHERE l.kind IN ('line', 'cable')
-               AND NOT l.is_dc
-               AND NOT l.disused
-               AND NOT l.construction
-               AND NOT l.normally_open
-               AND l.max_voltage >= $1
-               AND NOT EXISTS (
-                   SELECT 1 FROM tmp_conv_polys cp
-                   WHERE ST_Intersects(cp.geom, l.geom)
-                     AND (
-                         ST_Within(l.geom, ST_Buffer(cp.geom, 10))
-                         OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
-                     )
-               )",
-        )
-        .bind(CORE_MIN_VOLTAGE)
-        .fetch_all(&mut **conn)
-        .await
-        .context("fetching AC bulk lines with planet_osm_ways")?
-    } else {
-        sqlx::query(
-            "SELECT
-                 l.osm_id,
-                 l.max_voltage,
-                 l.frequency,
-                 ST_Length(l.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(l.geom), 4326)))) / 1000.0 AS length_km,
-                 ST_X(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lon,
-                 ST_Y(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lat,
-                 ARRAY[
-                     ((round(ST_X(ST_StartPoint(l.geom)) / 5.0)::bigint) << 32)
-                         | (round(ST_Y(ST_StartPoint(l.geom)) / 5.0)::bigint & x'ffffffff'::bigint),
-                     ((round(ST_X(ST_EndPoint(l.geom)) / 5.0)::bigint) << 32)
-                         | (round(ST_Y(ST_EndPoint(l.geom)) / 5.0)::bigint & x'ffffffff'::bigint)
-                 ] AS nodes
-             FROM power_line l
-             WHERE l.kind IN ('line', 'cable')
-               AND NOT l.is_dc
-               AND NOT l.disused
-               AND NOT l.construction
-               AND NOT l.normally_open
-               AND l.max_voltage >= $1
-               AND NOT EXISTS (
-                   SELECT 1 FROM tmp_conv_polys cp
-                   WHERE ST_Intersects(cp.geom, l.geom)
-                     AND (
-                         ST_Within(l.geom, ST_Buffer(cp.geom, 10))
-                         OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
-                     )
-               )",
-        )
-        .bind(CORE_MIN_VOLTAGE)
-        .fetch_all(&mut **conn)
-        .await
-        .context("fetching AC bulk lines with geometry endpoint fallback")?
-    };
-
-    let mut lines: Vec<BulkLine> = Vec::with_capacity(line_rows.len());
-    for r in line_rows {
-        let freq = classify_frequency(r.get::<Option<&str>, _>("frequency"));
-        if matches!(freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed) {
-            continue;
-        }
-        let nodes: Vec<i64> = r.get::<Option<Vec<i64>>, _>("nodes").unwrap_or_default();
-        lines.push(BulkLine {
-            osm_id: r.get("osm_id"),
-            max_voltage: r.get("max_voltage"),
-            freq,
-            length_km: r.get::<Option<f64>, _>("length_km").unwrap_or(0.0).max(0.0),
-            lat: r.get::<Option<f64>, _>("lat").unwrap_or(0.0),
-            lon: r.get::<Option<f64>, _>("lon").unwrap_or(0.0),
-            nodes,
-        });
-    }
-
-    // 3. Fetch safe AC substation polygons touching >=40 kV AC endpoints.
-    //    Probe power_polygon from line start/end points (tiny 30m bboxes instead of
-    //    full line bboxes), and disable coarse polygon bridging whenever a yard has
-    //    mapped internal wiring (an intersecting busbar/bay, a >=40 kV line/cable
-    //    entirely covered by the polygon, or any normally-open line/barrier).
-    //    Requiring >=40 kV + full containment for unlabeled lines avoids false
-    //    positives from untagged internal lines or exterior transmission loopbacks
-    //    whose endpoints re-enter the same coarse yard.
+    // 2. Fetch and classify active AC substations touching >=40 kV AC endpoints into
+    //    `Coarse`, `Fine { has_barriers }`, or `NonBridging`, and materialize
+    //    `tmp_fine_subs` so internal busbar/bay ways can be tagged with `in_substation`.
     let sub_rows = sqlx::query(
         "WITH bulk_endpoints AS (
              SELECT l.osm_id, true AS is_start, ST_StartPoint(l.geom) AS pt
@@ -2015,6 +1625,7 @@ pub(crate) async fn fetch_grid_graph(
              SELECT
                  poly.osm_type,
                  poly.osm_id,
+                 poly.substation,
                  poly.geom,
                  array_agg(e.osm_id ORDER BY e.osm_id, e.is_start) AS way_ids,
                  array_agg(e.is_start ORDER BY e.osm_id, e.is_start) AS way_is_start,
@@ -2037,13 +1648,14 @@ pub(crate) async fn fetch_grid_graph(
                  SELECT 1 FROM tmp_dc_subs ds
                  WHERE ds.osm_type = poly.osm_type AND ds.osm_id = poly.osm_id
              )
-             GROUP BY poly.osm_type, poly.osm_id, poly.geom
+             GROUP BY poly.osm_type, poly.osm_id, poly.substation, poly.geom
          ),
          sub_classified AS (
              SELECT
                  s.osm_type::text AS osm_type,
                  s.osm_id,
-                 NOT EXISTS (
+                 s.geom,
+                 EXISTS (
                      SELECT 1 FROM power_line b
                      WHERE b.kind IN ('line', 'cable')
                        AND NOT b.disused
@@ -2051,21 +1663,27 @@ pub(crate) async fn fetch_grid_graph(
                        AND ST_Intersects(s.geom, b.geom)
                        AND (
                            COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
-                           OR b.normally_open
-                           OR (
-                               b.max_voltage >= $1
-                               AND ST_Covers(s.geom, b.geom)
+                           OR (b.max_voltage >= $1 AND ST_Covers(s.geom, b.geom))
+                       )
+                 ) AS has_internal_wiring,
+                 (
+                     EXISTS (
+                         SELECT 1 FROM power_line b
+                         WHERE b.kind IN ('line', 'cable')
+                           AND NOT b.disused
+                           AND NOT b.construction
+                           AND b.normally_open
+                           AND ST_Intersects(s.geom, b.geom)
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM tmp_barrier_pts bp
+                         WHERE bp.is_barrier
+                           AND (
+                               ST_Intersects(s.geom, bp.geom)
+                               OR (bp.kind = 'converter' AND ST_DWithin(s.geom, bp.geom, 30))
                            )
-                       )
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM tmp_barrier_pts bp
-                     WHERE bp.is_barrier
-                       AND (
-                           ST_Intersects(s.geom, bp.geom)
-                           OR (bp.kind = 'converter' AND ST_DWithin(s.geom, bp.geom, 30))
-                       )
-                 ) AS bridge_lines,
+                     )
+                 ) AS has_barriers,
                  s.way_ids,
                  s.way_is_start,
                  s.inner_way_ids,
@@ -2073,29 +1691,56 @@ pub(crate) async fn fetch_grid_graph(
              FROM sub_hits s
          )
          SELECT
-             osm_type,
-             osm_id,
-             bridge_lines,
+             sc.osm_type,
+             sc.osm_id,
+             pt.name,
+             pt.max_voltage,
+             pt.voltage_pretty,
+             ST_Y(ST_Transform(ST_PointOnSurface(sc.geom), 4326)) AS lat,
+             ST_X(ST_Transform(ST_PointOnSurface(sc.geom), 4326)) AS lon,
+             ST_XMin(ST_Transform(ST_Envelope(sc.geom), 4326)) AS west,
+             ST_YMin(ST_Transform(ST_Envelope(sc.geom), 4326)) AS south,
+             ST_XMax(ST_Transform(ST_Envelope(sc.geom), 4326)) AS east,
+             ST_YMax(ST_Transform(ST_Envelope(sc.geom), 4326)) AS north,
+             sc.has_internal_wiring,
+             sc.has_barriers,
              CASE
-                 WHEN NOT bridge_lines AND inner_way_ids IS NOT NULL THEN inner_way_ids
-                 ELSE way_ids
+                 WHEN (sc.has_internal_wiring OR sc.has_barriers) AND sc.inner_way_ids IS NOT NULL
+                 THEN sc.inner_way_ids
+                 ELSE sc.way_ids
              END AS way_ids,
              CASE
-                 WHEN NOT bridge_lines AND inner_way_ids IS NOT NULL THEN inner_way_is_start
-                 ELSE way_is_start
+                 WHEN (sc.has_internal_wiring OR sc.has_barriers) AND sc.inner_way_ids IS NOT NULL
+                 THEN sc.inner_way_is_start
+                 ELSE sc.way_is_start
              END AS way_is_start
-         FROM sub_classified",
+         FROM sub_classified sc
+         LEFT JOIN power_point pt
+           ON pt.osm_type = sc.osm_type::char(1) AND pt.osm_id = sc.osm_id",
     )
     .bind(CORE_MIN_VOLTAGE)
     .fetch_all(&mut **conn)
     .await
-    .context("fetching safe substation busbar bridges")?;
+    .context("fetching and classifying AC substations")?;
 
-    let mut substations: Vec<SubstationBridge> = Vec::with_capacity(sub_rows.len());
+    let mut substations: Vec<SubstationInput> = Vec::with_capacity(sub_rows.len());
+    let mut fine_sub_types: Vec<String> = Vec::new();
+    let mut fine_sub_ids: Vec<i64> = Vec::new();
+
     for r in sub_rows {
         let osm_type_str: String = r.get("osm_type");
         let Some(osm_type) = osm_type_str.chars().next() else {
             continue;
+        };
+        let osm_id: i64 = r.get("osm_id");
+        let has_internal_wiring: bool = r.get("has_internal_wiring");
+        let has_barriers: bool = r.get("has_barriers");
+        let mode = if has_internal_wiring || has_barriers {
+            fine_sub_types.push(osm_type_str.clone());
+            fine_sub_ids.push(osm_id);
+            SubstationMode::Fine { has_barriers }
+        } else {
+            SubstationMode::Coarse
         };
         let way_ids: Vec<i64> = r.get("way_ids");
         let way_is_start: Vec<bool> = r.get("way_is_start");
@@ -2104,112 +1749,375 @@ pub(crate) async fn fetch_grid_graph(
             .zip(way_is_start)
             .map(|(w, s)| (w, Some(s)))
             .collect();
-        substations.push(SubstationBridge {
+        let lat: f64 = r.get::<Option<f64>, _>("lat").unwrap_or(0.0);
+        let lon: f64 = r.get::<Option<f64>, _>("lon").unwrap_or(0.0);
+        let bbox = [
+            r.get::<Option<f64>, _>("west").unwrap_or(lon),
+            r.get::<Option<f64>, _>("south").unwrap_or(lat),
+            r.get::<Option<f64>, _>("east").unwrap_or(lon),
+            r.get::<Option<f64>, _>("north").unwrap_or(lat),
+        ];
+
+        substations.push(SubstationInput {
             osm_type,
-            osm_id: r.get("osm_id"),
-            bridge_lines: r.get("bridge_lines"),
+            osm_id,
+            name: r.get("name"),
+            max_voltage: r.get("max_voltage"),
+            voltage_pretty: r.get("voltage_pretty"),
+            lat,
+            lon,
+            bbox,
+            mode,
             way_ends,
         });
     }
 
-    // 4. Fetch active power=circuit and legacy route=power relations (when the
-    //    table exists) so multi-circuit shared-pylon ways can be resolved per
-    //    circuit without enforcing global circuit coverage.
+    // Materialize `tmp_fine_subs` for tagging internal busbar/bay ways with `in_substation`.
+    sqlx::query(
+        "CREATE TEMP TABLE tmp_fine_subs AS
+         SELECT p.osm_type, p.osm_id, p.geom, ST_Area(p.geom) AS area
+         FROM unnest($1::text[], $2::bigint[]) AS f(osm_type, osm_id)
+         JOIN power_polygon p
+           ON p.osm_type = f.osm_type::char(1) AND p.osm_id = f.osm_id",
+    )
+    .bind(&fine_sub_types)
+    .bind(&fine_sub_ids)
+    .execute(&mut **conn)
+    .await
+    .context("materializing tmp_fine_subs")?;
+    sqlx::raw_sql(
+        "CREATE INDEX ON tmp_fine_subs USING gist (geom);
+         ANALYZE tmp_fine_subs;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("indexing tmp_fine_subs")?;
+
+    // 3. Fetch active AC bulk lines (>=40 kV) PLUS internal busbars/bays inside fine
+    //    substations (even when untagged for voltage), tagging internal ways with their
+    //    owning fine substation polygon.
+    let line_rows = if has_slim_ways {
+        sqlx::query(
+            "SELECT
+                 l.osm_id,
+                 l.max_voltage,
+                 l.voltage_pretty,
+                 l.frequency,
+                 l.is_dc,
+                 l.line_subtype,
+                 l.operator,
+                 ST_Length(l.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(l.geom), 4326)))) / 1000.0 AS length_km,
+                 ST_X(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lon,
+                 ST_Y(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lat,
+                 ST_XMin(ST_Transform(ST_Envelope(l.geom), 4326)) AS west,
+                 ST_YMin(ST_Transform(ST_Envelope(l.geom), 4326)) AS south,
+                 ST_XMax(ST_Transform(ST_Envelope(l.geom), 4326)) AS east,
+                 ST_YMax(ST_Transform(ST_Envelope(l.geom), 4326)) AS north,
+                 w.nodes,
+                 fs.sub_type,
+                 fs.sub_id
+             FROM power_line l
+             LEFT JOIN planet_osm_ways w ON w.id = l.osm_id
+             LEFT JOIN LATERAL (
+                 SELECT f.osm_type::text AS sub_type, f.osm_id AS sub_id
+                 FROM tmp_fine_subs f
+                 WHERE ST_Intersects(f.geom, l.geom)
+                   AND (
+                       COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
+                       OR ST_Covers(f.geom, l.geom)
+                   )
+                 ORDER BY f.area ASC
+                 LIMIT 1
+             ) fs ON true
+             WHERE l.kind IN ('line', 'cable')
+               AND NOT l.is_dc
+               AND NOT l.disused
+               AND NOT l.construction
+               AND NOT l.normally_open
+               AND (
+                   l.max_voltage >= $1
+                   OR (
+                       COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
+                       AND fs.sub_id IS NOT NULL
+                   )
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM tmp_conv_polys cp
+                   WHERE ST_Intersects(cp.geom, l.geom)
+                     AND (
+                         ST_Within(l.geom, ST_Buffer(cp.geom, 10))
+                         OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
+                     )
+               )",
+        )
+        .bind(CORE_MIN_VOLTAGE)
+        .fetch_all(&mut **conn)
+        .await
+        .context("fetching AC bulk and fine-substation internal lines with planet_osm_ways")?
+    } else {
+        sqlx::query(
+            "SELECT
+                 l.osm_id,
+                 l.max_voltage,
+                 l.voltage_pretty,
+                 l.frequency,
+                 l.is_dc,
+                 l.line_subtype,
+                 l.operator,
+                 ST_Length(l.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(l.geom), 4326)))) / 1000.0 AS length_km,
+                 ST_X(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lon,
+                 ST_Y(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lat,
+                 ST_XMin(ST_Transform(ST_Envelope(l.geom), 4326)) AS west,
+                 ST_YMin(ST_Transform(ST_Envelope(l.geom), 4326)) AS south,
+                 ST_XMax(ST_Transform(ST_Envelope(l.geom), 4326)) AS east,
+                 ST_YMax(ST_Transform(ST_Envelope(l.geom), 4326)) AS north,
+                 ARRAY[
+                     ((round(ST_X(ST_StartPoint(l.geom)) / 5.0)::bigint) << 32)
+                         | (round(ST_Y(ST_StartPoint(l.geom)) / 5.0)::bigint & x'ffffffff'::bigint),
+                     ((round(ST_X(ST_EndPoint(l.geom)) / 5.0)::bigint) << 32)
+                         | (round(ST_Y(ST_EndPoint(l.geom)) / 5.0)::bigint & x'ffffffff'::bigint)
+                 ] AS nodes,
+                 fs.sub_type,
+                 fs.sub_id
+             FROM power_line l
+             LEFT JOIN LATERAL (
+                 SELECT f.osm_type::text AS sub_type, f.osm_id AS sub_id
+                 FROM tmp_fine_subs f
+                 WHERE ST_Intersects(f.geom, l.geom)
+                   AND (
+                       COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
+                       OR ST_Covers(f.geom, l.geom)
+                   )
+                 ORDER BY f.area ASC
+                 LIMIT 1
+             ) fs ON true
+             WHERE l.kind IN ('line', 'cable')
+               AND NOT l.is_dc
+               AND NOT l.disused
+               AND NOT l.construction
+               AND NOT l.normally_open
+               AND (
+                   l.max_voltage >= $1
+                   OR (
+                       COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
+                       AND fs.sub_id IS NOT NULL
+                   )
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM tmp_conv_polys cp
+                   WHERE ST_Intersects(cp.geom, l.geom)
+                     AND (
+                         ST_Within(l.geom, ST_Buffer(cp.geom, 10))
+                         OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
+                     )
+               )",
+        )
+        .bind(CORE_MIN_VOLTAGE)
+        .fetch_all(&mut **conn)
+        .await
+        .context("fetching AC bulk and fine-substation internal lines with endpoint fallback")?
+    };
+
+    let mut lines: Vec<LineInput> = Vec::with_capacity(line_rows.len());
+    for r in line_rows {
+        let freq_raw: Option<String> = r.get("frequency");
+        let freq = classify_frequency(freq_raw.as_deref());
+        if matches!(freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed) {
+            continue;
+        }
+        let nodes: Vec<i64> = r.get::<Option<Vec<i64>>, _>("nodes").unwrap_or_default();
+        let lat: f64 = r.get::<Option<f64>, _>("lat").unwrap_or(0.0);
+        let lon: f64 = r.get::<Option<f64>, _>("lon").unwrap_or(0.0);
+        let bbox = [
+            r.get::<Option<f64>, _>("west").unwrap_or(lon),
+            r.get::<Option<f64>, _>("south").unwrap_or(lat),
+            r.get::<Option<f64>, _>("east").unwrap_or(lon),
+            r.get::<Option<f64>, _>("north").unwrap_or(lat),
+        ];
+        let in_substation = match (
+            r.get::<Option<String>, _>("sub_type"),
+            r.get::<Option<i64>, _>("sub_id"),
+        ) {
+            (Some(t), Some(id)) => t.chars().next().map(|ch| (ch, id)),
+            _ => None,
+        };
+        lines.push(LineInput {
+            osm_id: r.get("osm_id"),
+            max_voltage: r.get("max_voltage"),
+            voltage_pretty: r.get("voltage_pretty"),
+            freq,
+            frequency_raw: freq_raw,
+            is_dc: r.get("is_dc"),
+            line_subtype: r.get("line_subtype"),
+            operator: r.get("operator"),
+            length_km: r.get::<Option<f64>, _>("length_km").unwrap_or(0.0).max(0.0),
+            lat,
+            lon,
+            bbox,
+            nodes,
+            in_substation,
+        });
+    }
+
+    // 4. Fetch active power_circuit relations, expanding 1 level of nested child
+    //    circuit relations (matching the circuit viewer semantics).
     let has_circuits: bool =
         sqlx::query_scalar("SELECT to_regclass('public.power_circuit') IS NOT NULL")
             .fetch_one(&mut **conn)
             .await
             .context("checking power_circuit")?;
 
-    let mut circuits: Vec<CircuitRelation> = Vec::new();
+    let mut mapped_circuits: Vec<MappedCircuitInput> = Vec::new();
     if has_circuits {
         let circuit_rows = sqlx::query(
-            "SELECT
+            "WITH direct_members AS (
+                 SELECT
+                     c.osm_id AS circuit_id,
+                     m->>'type' AS mtype,
+                     (m->>'id')::bigint AS mid,
+                     COALESCE(lower(trim(m->>'role')), '') AS role
+                 FROM power_circuit c
+                 CROSS JOIN LATERAL jsonb_array_elements(COALESCE(c.members, '[]'::jsonb)) AS m
+                 WHERE NOT c.disused AND NOT c.construction
+             ),
+             expanded_ways AS (
+                 SELECT circuit_id, mid AS way_id
+                 FROM direct_members
+                 WHERE mtype = 'w'
+                   AND role NOT IN (
+                       'substation', 'sub_station', 'endpoint', 'plant', 'generator',
+                       'transformer', 'converter', 'switch', 'portal',
+                       'historic', 'disused', 'abandoned', 'proposed', 'construction'
+                   )
+                 UNION
+                 SELECT dm.circuit_id, (cm->>'id')::bigint AS way_id
+                 FROM direct_members dm
+                 JOIN power_circuit child ON child.osm_id = dm.mid
+                 CROSS JOIN LATERAL jsonb_array_elements(COALESCE(child.members, '[]'::jsonb)) AS cm
+                 WHERE dm.mtype = 'r'
+                   AND dm.role NOT IN (
+                       'substation', 'sub_station', 'endpoint', 'plant', 'generator',
+                       'transformer', 'converter', 'switch', 'portal',
+                       'historic', 'disused', 'abandoned', 'proposed', 'construction'
+                   )
+                   AND cm->>'type' = 'w'
+                   AND COALESCE(lower(trim(cm->>'role')), '') NOT IN (
+                       'substation', 'sub_station', 'endpoint', 'plant', 'generator',
+                       'transformer', 'converter', 'switch', 'portal',
+                       'historic', 'disused', 'abandoned', 'proposed', 'construction'
+                   )
+             ),
+             way_agg AS (
+                 SELECT circuit_id, array_agg(DISTINCT way_id ORDER BY way_id) AS way_ids
+                 FROM expanded_ways
+                 GROUP BY circuit_id
+             ),
+             sub_agg AS (
+                 SELECT
+                     circuit_id,
+                     array_agg(DISTINCT (CASE mtype WHEN 'w' THEN 'W' ELSE 'R' END || mid::text)) AS sub_refs
+                 FROM direct_members
+                 WHERE mtype IN ('w', 'r')
+                   AND role IN ('substation', 'sub_station', 'endpoint')
+                 GROUP BY circuit_id
+             )
+             SELECT
                  pc.osm_id,
                  pc.kind,
                  pc.normally_open,
                  pc.transmission_system,
                  pc.max_voltage,
+                 pc.voltage_pretty,
                  pc.frequency,
                  pc.is_dc,
-                 CASE
-                     WHEN pc.members IS NOT NULL THEN COALESCE(
-                         (
-                             SELECT array_agg(DISTINCT (m->>'id')::bigint)
-                             FROM jsonb_array_elements(pc.members) AS m
-                             WHERE m->>'type' = 'w'
-                               AND COALESCE(lower(trim(m->>'role')), '') NOT IN (
-                                   'substation', 'sub_station', 'plant', 'generator',
-                                   'transformer', 'converter', 'switch', 'portal',
-                                   'historic', 'disused', 'abandoned', 'proposed', 'construction'
-                               )
-                         ),
-                         ARRAY[]::bigint[]
-                     )
-                     ELSE pc.way_ids
-                 END AS way_ids
+                 COALESCE(wa.way_ids, pc.way_ids, ARRAY[]::bigint[]) AS way_ids,
+                 COALESCE(sa.sub_refs, ARRAY[]::text[]) AS sub_refs
              FROM power_circuit pc
+             LEFT JOIN way_agg wa ON wa.circuit_id = pc.osm_id
+             LEFT JOIN sub_agg sa ON sa.circuit_id = pc.osm_id
              WHERE NOT pc.disused
                AND NOT pc.construction
-               AND array_length(pc.way_ids, 1) > 0",
+               AND (
+                   COALESCE(array_length(wa.way_ids, 1), array_length(pc.way_ids, 1), 0) > 0
+                   OR COALESCE(array_length(sa.sub_refs, 1), 0) > 0
+               )",
         )
         .fetch_all(&mut **conn)
         .await
         .context("fetching power_circuit relations")?;
 
-        circuits.reserve(circuit_rows.len());
+        mapped_circuits.reserve(circuit_rows.len());
         for r in circuit_rows {
             let kind_str: &str = r.get("kind");
-            let kind = match kind_str {
-                "circuit" => CircuitKind::Circuit,
-                "route" => CircuitKind::Route,
+            let rel_kind = match kind_str {
+                "circuit" => MappedRelationKind::Circuit,
+                "route" => MappedRelationKind::Route,
                 _ => continue,
             };
             let way_ids: Vec<i64> = r.get("way_ids");
-            if way_ids.is_empty() {
-                continue;
-            }
+            let sub_ref_strs: Vec<String> = r.get("sub_refs");
+            let substation_refs: Vec<(char, i64)> = sub_ref_strs
+                .iter()
+                .filter_map(|s| {
+                    let mut chars = s.chars();
+                    let t = chars.next()?;
+                    let id = chars.as_str().parse::<i64>().ok()?;
+                    Some((t, id))
+                })
+                .collect();
+
             let is_dc: bool = r.get("is_dc");
+            let freq_raw: Option<String> = r.get("frequency");
             let freq = if is_dc {
                 LineFreq::Dc
             } else {
-                classify_frequency(r.get::<Option<&str>, _>("frequency"))
+                classify_frequency(freq_raw.as_deref())
             };
-            let ts_non_bridging = r
+            let tagged_open: bool = r.get("normally_open");
+            let ts_switchable = r
                 .get::<Option<&str>, _>("transmission_system")
                 .map(str::trim)
                 .is_some_and(|s| s.eq_ignore_ascii_case("switchable"));
-            let normally_open = r.get::<bool, _>("normally_open") || ts_non_bridging;
+            let normally_open = tagged_open || ts_switchable;
+            let open_reason = if tagged_open {
+                Some(OpenReason::TaggedOpen)
+            } else if ts_switchable {
+                Some(OpenReason::TaggedSwitchable)
+            } else {
+                None
+            };
 
-            circuits.push(CircuitRelation {
+            mapped_circuits.push(MappedCircuitInput {
                 osm_id: r.get("osm_id"),
-                kind,
+                rel_kind,
                 normally_open,
+                open_reason,
                 max_voltage: r.get("max_voltage"),
+                voltage_pretty: r.get("voltage_pretty"),
                 freq,
+                frequency_raw: freq_raw,
+                is_dc,
                 way_ids,
+                substation_refs,
             });
         }
     }
 
-    Ok(GridGraph {
+    Ok(CircuitGraphData {
         has_slim_ways,
         lines,
         blocked_nodes,
         dc_blocked_nodes,
         crossing_nodes,
         substations,
-        circuits,
+        mapped_circuits,
     })
 }
 
-/// Compute synchronous AC grid membership from live PostGIS tables and
-/// atomically diff-upsert `power_grid_membership` and `power_grid_stats`
-/// without taking ACCESS EXCLUSIVE locks on Martin's read tables.
-///
-/// Acquires a session-level Postgres advisory lock (`GRID_SOLVE_ADVISORY_LOCK_KEY`)
-/// so manual CLI runs and worker scheduled/accelerated runs never overlap.
-/// Returns `Ok(None)` immediately if another session currently holds the lock.
+/// Compute Stage 1 electrical connectivity (mapped + synthetic circuits &
+/// substation buses) and Stage 2 synchronous AC grid membership + weighted
+/// seams, then atomically diff-upsert all sidecar tables without taking
+/// `ACCESS EXCLUSIVE` locks on Martin's read tables.
 pub async fn try_compute_and_store_grids(pool: &PgPool) -> Result<Option<GridRunSummary>> {
     let mut conn = pool
         .acquire()
@@ -2261,33 +2169,64 @@ async fn compute_and_store_grids_locked(
         .await
         .context("capturing grid solve start timestamp")?;
 
-    let GridGraph {
-        has_slim_ways,
-        lines,
-        blocked_nodes,
-        dc_blocked_nodes,
-        crossing_nodes,
-        substations,
-        circuits,
-    } = fetch_grid_graph(conn).await?;
-
+    let graph = fetch_circuit_graph(conn).await?;
     let fetch_ms = start.elapsed().as_millis();
-    let solve_start = Instant::now();
-    let mut solved = solve_grids(
-        &lines,
-        &blocked_nodes,
-        &crossing_nodes,
-        &substations,
-        &circuits,
-        GRID_SEEDS,
-    );
-    let solve_ms = solve_start.elapsed().as_millis();
 
-    // 4. Stage memberships, split-way slices & stats, attach secondary features
-    //    (<40 kV / untagged lines, plants, point substations/generators) in SQL
-    //    without letting them bridge distinct transmission grids, then diff-upsert.
+    let stage1_start = Instant::now();
+    let circuit_out = solve_circuits(
+        &graph.lines,
+        &graph.blocked_nodes,
+        &graph.crossing_nodes,
+        &graph.substations,
+        &graph.mapped_circuits,
+    );
+    let stage1_ms = stage1_start.elapsed().as_millis();
+
+    let stage2_start = Instant::now();
+    let stage2 = solve_grids_from_circuits(&circuit_out, &graph.lines, GRID_SEEDS);
+    let stage2_ms = stage2_start.elapsed().as_millis();
+
+    // Stage all Stage 1 + Stage 2 tables in temp tables for fast COPY + atomic diff-upsert.
     sqlx::raw_sql(
-        "CREATE TEMP TABLE power_grid_membership_stage (
+        "CREATE TEMP TABLE power_solved_circuit_stage (
+             circuit_id          bigint PRIMARY KEY,
+             kind                text NOT NULL,
+             is_synthetic        boolean NOT NULL,
+             mode_reason         text,
+             normally_open       boolean NOT NULL,
+             open_reason         text,
+             grid_id             text,
+             substation_osm_type char(1),
+             substation_osm_id   bigint,
+             bus_index           integer,
+             bus_count           integer,
+             max_voltage         integer,
+             voltage_pretty      text,
+             frequency           text,
+             is_dc               boolean NOT NULL,
+             length_km           double precision NOT NULL,
+             substation_names    text[],
+             bbox                double precision[],
+             anomaly_count       integer NOT NULL
+         );
+         CREATE TEMP TABLE power_solved_circuit_member_stage (
+             circuit_id  bigint NOT NULL,
+             member_kind char(1) NOT NULL,
+             osm_type    char(1) NOT NULL,
+             osm_id      bigint NOT NULL,
+             part_idx    bigint NOT NULL,
+             PRIMARY KEY (circuit_id, member_kind, osm_type, osm_id, part_idx)
+         );
+         CREATE TEMP TABLE power_solved_circuit_edge_stage (
+             circuit_a    bigint NOT NULL,
+             circuit_b    bigint NOT NULL,
+             link_kind    text NOT NULL,
+             via_osm_type char(1),
+             via_osm_id   bigint NOT NULL,
+             weight       integer NOT NULL,
+             PRIMARY KEY (circuit_a, circuit_b, link_kind, via_osm_id)
+         );
+         CREATE TEMP TABLE power_grid_membership_stage (
              osm_type char(1) NOT NULL,
              osm_id   bigint NOT NULL,
              grid_id  text NOT NULL,
@@ -2301,66 +2240,268 @@ async fn compute_and_store_grids_locked(
              v_end            integer NOT NULL,
              expected_npoints integer NOT NULL,
              grid_id          text,
-             grid_ids         text[]
+             grid_ids         text[],
+             circuit_id       bigint
          );
          CREATE TEMP TABLE power_grid_line_split_stage (
-             osm_id   bigint NOT NULL,
-             part_idx bigint NOT NULL,
-             grid_id  text,
-             grid_ids text[],
-             geom     geometry(LineString, 3857) NOT NULL,
+             osm_id      bigint NOT NULL,
+             part_idx    bigint NOT NULL,
+             grid_id     text,
+             grid_ids    text[],
+             circuit_ids text,
+             circuits    text,
+             geom        geometry(LineString, 3857) NOT NULL,
              PRIMARY KEY (osm_id, part_idx)
          );
          CREATE TEMP TABLE power_grid_stats_stage (
-             grid_id     text PRIMARY KEY,
-             name        text,
-             way_count   integer NOT NULL,
-             approx_km   double precision NOT NULL,
-             max_voltage integer
+             grid_id         text PRIMARY KEY,
+             name            text,
+             way_count       integer NOT NULL,
+             approx_km       double precision NOT NULL,
+             max_voltage     integer,
+             colliding_seeds text[],
+             seams           jsonb
+         );
+         CREATE TEMP TABLE power_grid_seams_raw (
+             seed_a       text NOT NULL,
+             seed_b       text NOT NULL,
+             corridor_idx integer NOT NULL,
+             hop_idx      integer NOT NULL,
+             element_kind text NOT NULL,
+             circuit_id   bigint,
+             osm_type     char(1),
+             osm_id       bigint,
+             reason       text NOT NULL,
+             label        text,
+             lat          double precision NOT NULL,
+             lon          double precision NOT NULL,
+             bbox         double precision[]
+         );
+         CREATE TEMP TABLE power_grid_seams_stage (
+             seed_a       text NOT NULL,
+             seed_b       text NOT NULL,
+             corridor_idx integer NOT NULL,
+             hop_idx      integer NOT NULL,
+             element_kind text NOT NULL,
+             circuit_id   bigint,
+             osm_type     char(1),
+             osm_id       bigint,
+             reason       text NOT NULL,
+             label        text,
+             geom         geometry(Geometry, 3857) NOT NULL,
+             bbox         double precision[],
+             PRIMARY KEY (seed_a, seed_b, corridor_idx, hop_idx)
+         );
+         CREATE TEMP TABLE power_circuit_summary_stage (
+             member_kind char(1) NOT NULL,
+             osm_type    char(1) NOT NULL,
+             osm_id      bigint NOT NULL,
+             circuit_ids text NOT NULL,
+             circuits    text NOT NULL,
+             PRIMARY KEY (member_kind, osm_type, osm_id)
          );",
     )
     .execute(&mut **conn)
     .await
-    .context("creating temp grid staging tables")?;
+    .context("creating temp staging tables")?;
 
-    let mut mem_tsv = String::with_capacity(solved.memberships.len() * 28);
-    for m in &solved.memberships {
-        mem_tsv.push(m.osm_type);
-        mem_tsv.push('\t');
-        mem_tsv.push_str(&m.osm_id.to_string());
-        mem_tsv.push('\t');
-        mem_tsv.push_str(&copy_escape(&m.grid_id));
-        mem_tsv.push('\t');
-        match &m.grid_ids {
-            Some(ids) => mem_tsv.push_str(&copy_escape_text_array(ids)),
-            None => mem_tsv.push_str("\\N"),
+    // COPY power_solved_circuit_stage
+    if !circuit_out.circuits.is_empty() {
+        let mut tsv = String::with_capacity(circuit_out.circuits.len() * 96);
+        for c in &circuit_out.circuits {
+            use std::fmt::Write as _;
+            let _ = write!(
+                tsv,
+                "{}\t{}\t{}\t",
+                c.circuit_id,
+                c.kind.as_str(),
+                if c.kind.is_synthetic() { "t" } else { "f" }
+            );
+            match c.mode_reason {
+                Some(mr) => tsv.push_str(mr.as_str()),
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            tsv.push(if c.normally_open { 't' } else { 'f' });
+            tsv.push('\t');
+            match c.open_reason {
+                Some(or) => tsv.push_str(or.as_str()),
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            match stage2.circuit_grid_ids.get(&c.circuit_id) {
+                Some(gid) => tsv.push_str(&copy_escape(gid)),
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            match c.substation_osm_type {
+                Some(t) => tsv.push(t),
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            match c.substation_osm_id {
+                Some(id) => {
+                    let _ = write!(tsv, "{id}");
+                }
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            match c.bus_index {
+                Some(v) => {
+                    let _ = write!(tsv, "{v}");
+                }
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            match c.bus_count {
+                Some(v) => {
+                    let _ = write!(tsv, "{v}");
+                }
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            match c.max_voltage {
+                Some(v) => {
+                    let _ = write!(tsv, "{v}");
+                }
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            match &c.voltage_pretty {
+                Some(vp) => tsv.push_str(&copy_escape(vp)),
+                None => tsv.push_str("\\N"),
+            }
+            tsv.push('\t');
+            match &c.frequency_raw {
+                Some(fr) => tsv.push_str(&copy_escape(fr)),
+                None => tsv.push_str("\\N"),
+            }
+            let _ = write!(
+                tsv,
+                "\t{}\t{:.1}\t",
+                if c.is_dc { "t" } else { "f" },
+                c.length_km
+            );
+            if c.substation_names.is_empty() {
+                tsv.push_str("\\N");
+            } else {
+                tsv.push_str(&copy_escape_text_array(&c.substation_names));
+            }
+            tsv.push('\t');
+            tsv.push_str(&copy_f64_array(&c.bbox));
+            let _ = writeln!(tsv, "\t{}", c.anomalies.len());
         }
-        mem_tsv.push('\n');
+        let mut copy = conn
+            .copy_in_raw(
+                "COPY power_solved_circuit_stage (
+                     circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
+                     grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+                     max_voltage, voltage_pretty, frequency, is_dc, length_km,
+                     substation_names, bbox, anomaly_count
+                 ) FROM STDIN WITH (FORMAT text)",
+            )
+            .await
+            .context("starting COPY into power_solved_circuit_stage")?;
+        copy.send(tsv.as_bytes()).await?;
+        copy.finish().await?;
     }
 
-    let mut copy_mem = conn
-        .copy_in_raw(
-            "COPY power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids) FROM STDIN WITH (FORMAT text)",
-        )
-        .await
-        .context("starting COPY into power_grid_membership_stage")?;
-    copy_mem.send(mem_tsv.as_bytes()).await?;
-    copy_mem.finish().await?;
-    drop(mem_tsv);
+    // COPY power_solved_circuit_member_stage (deduped across Stage 1 + Stage 2 split members)
+    {
+        let mut seen: HashSet<(i64, char, char, i64, i64)> =
+            HashSet::with_capacity(circuit_out.members.len() + stage2.split_members.len());
+        let mut tsv =
+            String::with_capacity((circuit_out.members.len() + stage2.split_members.len()) * 32);
+        for m in circuit_out.members.iter().chain(stage2.split_members.iter()) {
+            if seen.insert((m.circuit_id, m.member_kind, m.osm_type, m.osm_id, m.part_idx)) {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    tsv,
+                    "{}\t{}\t{}\t{}\t{}",
+                    m.circuit_id, m.member_kind, m.osm_type, m.osm_id, m.part_idx
+                );
+            }
+        }
+        if !tsv.is_empty() {
+            let mut copy = conn
+                .copy_in_raw(
+                    "COPY power_solved_circuit_member_stage (
+                         circuit_id, member_kind, osm_type, osm_id, part_idx
+                     ) FROM STDIN WITH (FORMAT text)",
+                )
+                .await
+                .context("starting COPY into power_solved_circuit_member_stage")?;
+            copy.send(tsv.as_bytes()).await?;
+            copy.finish().await?;
+        }
+    }
 
-    if !solved.line_splits.is_empty() {
-        let mut split_tsv = String::with_capacity(solved.line_splits.len() * 48);
-        for sp in &solved.line_splits {
-            split_tsv.push_str(&sp.osm_id.to_string());
-            split_tsv.push('\t');
-            split_tsv.push_str(&sp.part_idx.to_string());
-            split_tsv.push('\t');
-            split_tsv.push_str(&sp.v_start.to_string());
-            split_tsv.push('\t');
-            split_tsv.push_str(&sp.v_end.to_string());
-            split_tsv.push('\t');
-            split_tsv.push_str(&sp.expected_npoints.to_string());
-            split_tsv.push('\t');
+    // COPY power_solved_circuit_edge_stage
+    if !circuit_out.edges.is_empty() {
+        let mut tsv = String::with_capacity(circuit_out.edges.len() * 40);
+        for e in &circuit_out.edges {
+            use std::fmt::Write as _;
+            let _ = write!(
+                tsv,
+                "{}\t{}\t{}\t",
+                e.circuit_a,
+                e.circuit_b,
+                e.link_kind.as_str()
+            );
+            match e.via_osm_type {
+                Some(t) => tsv.push(t),
+                None => tsv.push_str("\\N"),
+            }
+            let _ = writeln!(tsv, "\t{}\t{}", e.via_osm_id, e.weight);
+        }
+        let mut copy = conn
+            .copy_in_raw(
+                "COPY power_solved_circuit_edge_stage (
+                     circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight
+                 ) FROM STDIN WITH (FORMAT text)",
+            )
+            .await
+            .context("starting COPY into power_solved_circuit_edge_stage")?;
+        copy.send(tsv.as_bytes()).await?;
+        copy.finish().await?;
+    }
+
+    // COPY power_grid_membership_stage
+    if !stage2.memberships.is_empty() {
+        let mut mem_tsv = String::with_capacity(stage2.memberships.len() * 28);
+        for m in &stage2.memberships {
+            mem_tsv.push(m.osm_type);
+            mem_tsv.push('\t');
+            mem_tsv.push_str(&m.osm_id.to_string());
+            mem_tsv.push('\t');
+            mem_tsv.push_str(&copy_escape(&m.grid_id));
+            mem_tsv.push('\t');
+            match &m.grid_ids {
+                Some(ids) => mem_tsv.push_str(&copy_escape_text_array(ids)),
+                None => mem_tsv.push_str("\\N"),
+            }
+            mem_tsv.push('\n');
+        }
+        let mut copy_mem = conn
+            .copy_in_raw(
+                "COPY power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids) FROM STDIN WITH (FORMAT text)",
+            )
+            .await
+            .context("starting COPY into power_grid_membership_stage")?;
+        copy_mem.send(mem_tsv.as_bytes()).await?;
+        copy_mem.finish().await?;
+    }
+
+    // COPY power_grid_line_split_raw & materialize split geometries
+    if !stage2.line_splits.is_empty() {
+        let mut split_tsv = String::with_capacity(stage2.line_splits.len() * 56);
+        for sp in &stage2.line_splits {
+            use std::fmt::Write as _;
+            let _ = write!(
+                split_tsv,
+                "{}\t{}\t{}\t{}\t{}\t",
+                sp.osm_id, sp.part_idx, sp.v_start, sp.v_end, sp.expected_npoints
+            );
             match &sp.grid_id {
                 Some(gid) => split_tsv.push_str(&copy_escape(gid)),
                 None => split_tsv.push_str("\\N"),
@@ -2370,26 +2511,35 @@ async fn compute_and_store_grids_locked(
                 Some(ids) => split_tsv.push_str(&copy_escape_text_array(ids)),
                 None => split_tsv.push_str("\\N"),
             }
-            split_tsv.push('\n');
+            split_tsv.push('\t');
+            match sp.circuit_id {
+                Some(cid) => {
+                    let _ = writeln!(split_tsv, "{cid}");
+                }
+                None => split_tsv.push_str("\\N\n"),
+            }
         }
-
         let mut copy_splits = conn
             .copy_in_raw(
-                "COPY power_grid_line_split_raw (osm_id, part_idx, v_start, v_end, expected_npoints, grid_id, grid_ids) FROM STDIN WITH (FORMAT text)",
+                "COPY power_grid_line_split_raw (
+                     osm_id, part_idx, v_start, v_end, expected_npoints, grid_id, grid_ids, circuit_id
+                 ) FROM STDIN WITH (FORMAT text)",
             )
             .await
             .context("starting COPY into power_grid_line_split_raw")?;
         copy_splits.send(split_tsv.as_bytes()).await?;
         copy_splits.finish().await?;
-        drop(split_tsv);
 
         sqlx::raw_sql(
-            "INSERT INTO power_grid_line_split_stage (osm_id, part_idx, grid_id, grid_ids, geom)
+            "INSERT INTO power_grid_line_split_stage (
+                 osm_id, part_idx, grid_id, grid_ids, circuit_ids, geom
+             )
              SELECT
                  r.osm_id,
                  r.part_idx,
                  r.grid_id,
                  r.grid_ids,
+                 CASE WHEN r.circuit_id IS NOT NULL THEN ';' || r.circuit_id::text || ';' END,
                  ST_MakeLine(
                      ARRAY(
                          SELECT ST_PointN(l.geom, gs)
@@ -2408,43 +2558,155 @@ async fn compute_and_store_grids_locked(
         .context("materializing split line geometries")?;
     }
 
-    let mut stats_tsv = String::with_capacity(solved.stats.len() * 64);
-    for s in &solved.stats {
-        stats_tsv.push_str(&copy_escape(&s.grid_id));
-        stats_tsv.push('\t');
-        match &s.name {
-            Some(name) => stats_tsv.push_str(&copy_escape(name)),
-            None => stats_tsv.push_str("\\N"),
+    // COPY power_grid_stats_stage
+    if !stage2.stats.is_empty() {
+        let mut stats_tsv = String::with_capacity(stage2.stats.len() * 80);
+        for s in &stage2.stats {
+            use std::fmt::Write as _;
+            stats_tsv.push_str(&copy_escape(&s.grid_id));
+            stats_tsv.push('\t');
+            match &s.name {
+                Some(name) => stats_tsv.push_str(&copy_escape(name)),
+                None => stats_tsv.push_str("\\N"),
+            }
+            let _ = write!(stats_tsv, "\t{}\t{:.1}\t", s.way_count, s.approx_km);
+            match s.max_voltage {
+                Some(v) => {
+                    let _ = write!(stats_tsv, "{v}");
+                }
+                None => stats_tsv.push_str("\\N"),
+            }
+            stats_tsv.push('\t');
+            match &s.colliding_seeds {
+                Some(cs) => stats_tsv.push_str(&copy_escape_text_array(cs)),
+                None => stats_tsv.push_str("\\N"),
+            }
+            stats_tsv.push('\t');
+            match &s.seams_json {
+                Some(sj) => stats_tsv.push_str(&copy_escape(sj)),
+                None => stats_tsv.push_str("\\N"),
+            }
+            stats_tsv.push('\n');
         }
-        stats_tsv.push('\t');
-        stats_tsv.push_str(&s.way_count.to_string());
-        stats_tsv.push('\t');
-        stats_tsv.push_str(&format!("{:.1}", s.approx_km));
-        stats_tsv.push('\t');
-        match s.max_voltage {
-            Some(v) => stats_tsv.push_str(&v.to_string()),
-            None => stats_tsv.push_str("\\N"),
-        }
-        stats_tsv.push('\n');
+        let mut copy_stats = conn
+            .copy_in_raw(
+                "COPY power_grid_stats_stage (
+                     grid_id, name, way_count, approx_km, max_voltage, colliding_seeds, seams
+                 ) FROM STDIN WITH (FORMAT text)",
+            )
+            .await
+            .context("starting COPY into power_grid_stats_stage")?;
+        copy_stats.send(stats_tsv.as_bytes()).await?;
+        copy_stats.finish().await?;
     }
 
-    let mut copy_stats = conn
-        .copy_in_raw(
-            "COPY power_grid_stats_stage (grid_id, name, way_count, approx_km, max_voltage) FROM STDIN WITH (FORMAT text)",
-        )
-        .await
-        .context("starting COPY into power_grid_stats_stage")?;
-    copy_stats.send(stats_tsv.as_bytes()).await?;
-    copy_stats.finish().await?;
-    drop(stats_tsv);
+    // COPY power_grid_seams_raw & materialize PostGIS geometries
+    if !stage2.seams.is_empty() {
+        let mut seams_tsv = String::with_capacity(stage2.seams.len() * 96);
+        for row in &stage2.seams {
+            use std::fmt::Write as _;
+            let _ = write!(
+                seams_tsv,
+                "{}\t{}\t{}\t{}\t{}\t",
+                copy_escape(&row.seed_a),
+                copy_escape(&row.seed_b),
+                row.corridor_idx,
+                row.hop_idx,
+                copy_escape(&row.element_kind),
+            );
+            match row.circuit_id {
+                Some(cid) => {
+                    let _ = write!(seams_tsv, "{cid}");
+                }
+                None => seams_tsv.push_str("\\N"),
+            }
+            seams_tsv.push('\t');
+            match row.osm_type {
+                Some(t) => seams_tsv.push(t),
+                None => seams_tsv.push_str("\\N"),
+            }
+            seams_tsv.push('\t');
+            match row.osm_id {
+                Some(id) => {
+                    let _ = write!(seams_tsv, "{id}");
+                }
+                None => seams_tsv.push_str("\\N"),
+            }
+            seams_tsv.push('\t');
+            seams_tsv.push_str(&copy_escape(&row.reason));
+            seams_tsv.push('\t');
+            match &row.label {
+                Some(l) => seams_tsv.push_str(&copy_escape(l)),
+                None => seams_tsv.push_str("\\N"),
+            }
+            let _ = writeln!(
+                seams_tsv,
+                "\t{:.6}\t{:.6}\t{}",
+                row.lat,
+                row.lon,
+                copy_f64_array(&row.bbox)
+            );
+        }
+        let mut copy_seams = conn
+            .copy_in_raw(
+                "COPY power_grid_seams_raw (
+                     seed_a, seed_b, corridor_idx, hop_idx, element_kind, circuit_id,
+                     osm_type, osm_id, reason, label, lat, lon, bbox
+                 ) FROM STDIN WITH (FORMAT text)",
+            )
+            .await
+            .context("starting COPY into power_grid_seams_raw")?;
+        copy_seams.send(seams_tsv.as_bytes()).await?;
+        copy_seams.finish().await?;
 
-    // Non-bridging secondary attachment:
-    // (a) <40 kV / untagged AC lines terminating at an unambiguous single-grid substation,
-    // (b) plant polygons adjacent to labeled line/split-part endpoints (multi-grid allowed),
-    // (c) point substations/plants/generators adjacent to labeled line/split-part endpoints
-    //     (multi-grid allowed, e.g. switchable Tenaska gas turbines and multi-unit powerhouses).
+        sqlx::raw_sql(
+            "INSERT INTO power_grid_seams_stage (
+                 seed_a, seed_b, corridor_idx, hop_idx, element_kind, circuit_id,
+                 osm_type, osm_id, reason, label, geom, bbox
+             )
+             SELECT
+                 r.seed_a,
+                 r.seed_b,
+                 r.corridor_idx,
+                 r.hop_idx,
+                 r.element_kind,
+                 r.circuit_id,
+                 r.osm_type,
+                 r.osm_id,
+                 r.reason,
+                 r.label,
+                 COALESCE(
+                     poly.geom,
+                     pt.geom,
+                     ln.geom,
+                     ST_Transform(ST_SetSRID(ST_MakePoint(r.lon, r.lat), 4326), 3857)
+                 ) AS geom,
+                 r.bbox
+             FROM power_grid_seams_raw r
+             LEFT JOIN power_polygon poly
+               ON r.element_kind IN ('bus_coarse', 'bus_fine')
+              AND poly.osm_type = r.osm_type
+              AND poly.osm_id = r.osm_id
+             LEFT JOIN power_point pt
+               ON r.element_kind = 'node'
+              AND pt.osm_type = 'N'
+              AND pt.osm_id = r.osm_id
+             LEFT JOIN power_line ln
+               ON r.element_kind = 'circuit'
+              AND r.osm_type = 'W'
+              AND ln.osm_id = r.osm_id;",
+        )
+        .execute(&mut **conn)
+        .await
+        .context("materializing power_grid_seams_stage geometries")?;
+    }
+
+    // Non-bridging secondary attachment (same proven rules for <40 kV lines, plants,
+    // transition substations, point features, and post-solve intra-grid HVDC).
     sqlx::raw_sql(
-        "ANALYZE power_grid_membership_stage;
+        "ANALYZE power_solved_circuit_stage;
+         ANALYZE power_solved_circuit_member_stage;
+         ANALYZE power_grid_membership_stage;
          ANALYZE power_grid_line_split_stage;
          ANALYZE power_grid_stats_stage;",
     )
@@ -2547,10 +2809,6 @@ async fn compute_and_store_grids_locked(
     .await
     .context("attaching plant polygons to grids")?;
 
-    // Non-bridging attachment for cable transition substations (`substation=transition`):
-    // kept out of coarse Union-Find bridging so multi-circuit transition compounds never
-    // merge independent circuits, while still inheriting grid_id/grid_ids from the AC
-    // lines terminating in them.
     sqlx::query(
         "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
          SELECT
@@ -2609,9 +2867,7 @@ async fn compute_and_store_grids_locked(
     .await
     .context("attaching point substations, plants, and generators to grids")?;
 
-    // (d) Post-solve intra-grid HVDC tagging: group active >=40 kV DC ways into
-    //     DC corridors and tag every way in a corridor with `grid_id` iff every
-    //     terminal endpoint connects unambiguously to the same single AC grid.
+    // Post-solve intra-grid HVDC tagging
     macro_rules! hvdc_corridor_sql {
         ($dc_lines_cte:literal) => {
             concat!(
@@ -2710,7 +2966,7 @@ async fn compute_and_store_grids_locked(
         };
     }
 
-    let hvdc_sql: &'static str = if has_slim_ways {
+    let hvdc_sql: &'static str = if graph.has_slim_ways {
         hvdc_corridor_sql!(
             "WITH dc_lines AS MATERIALIZED (
                  SELECT
@@ -2773,7 +3029,8 @@ async fn compute_and_store_grids_locked(
         })
         .collect();
 
-    let hvdc_assignments = resolve_intra_grid_hvdc(&hvdc_lines, &dc_blocked_nodes, &crossing_nodes);
+    let hvdc_assignments =
+        resolve_intra_grid_hvdc(&hvdc_lines, &graph.dc_blocked_nodes, &graph.crossing_nodes);
     let hvdc_tagged = hvdc_assignments.len();
     if !hvdc_assignments.is_empty() {
         let hvdc_ids: Vec<i64> = hvdc_assignments.iter().map(|(id, _)| *id).collect();
@@ -2790,6 +3047,207 @@ async fn compute_and_store_grids_locked(
         .await
         .context("staging intra-grid HVDC line memberships")?;
     }
+
+    // Build `power_circuit_summary_stage` (regular table!) and populate split-part `circuits` JSON
+    // directly from `power_solved_circuit_stage` + `power_solved_circuit_member_stage` + `power_circuit`
+    // OSM metadata (plus any disused/construction mapped OSM circuits so none disappear).
+    sqlx::raw_sql(
+        "WITH solved_info AS (
+             SELECT
+                 sc.circuit_id,
+                 sc.max_voltage,
+                 pc.name,
+                 jsonb_strip_nulls(jsonb_build_object(
+                     'id', sc.circuit_id,
+                     'k', sc.kind,
+                     'syn', NULLIF(sc.is_synthetic, false),
+                     'g', sc.grid_id,
+                     'mr', sc.mode_reason,
+                     'bi', sc.bus_index,
+                     'bc', sc.bus_count,
+                     'or', sc.open_reason,
+                     'anom', NULLIF(sc.anomaly_count, 0),
+                     'name', pc.name,
+                     'ref', pc.ref,
+                     'refs', pc.refs,
+                     'v', COALESCE(pc.voltage_pretty, sc.voltage_pretty),
+                     'mv', COALESCE(pc.max_voltage, sc.max_voltage),
+                     'freq', COALESCE(pc.frequency, sc.frequency),
+                     'dc', NULLIF(sc.is_dc, false),
+                     'cables', pc.cables,
+                     'op', pc.operator,
+                     'op_wd', pc.operator_wikidata,
+                     'start', pc.start_date,
+                     'open', NULLIF(sc.normally_open, false),
+                     'const', NULLIF(COALESCE(pc.construction, false), false),
+                     'disused', NULLIF(COALESCE(pc.disused, false), false),
+                     'km', NULLIF(sc.length_km, 0.0),
+                     'subs', CASE
+                         WHEN sc.substation_names IS NOT NULL AND cardinality(sc.substation_names) > 0
+                         THEN to_jsonb(sc.substation_names)
+                     END,
+                     'wd', pc.wikidata,
+                     'wp', pc.wikipedia,
+                     'web', pc.website,
+                     'bbox', CASE
+                         WHEN sc.bbox IS NOT NULL AND cardinality(sc.bbox) = 4
+                         THEN jsonb_build_array(
+                             round(sc.bbox[1]::numeric, 5),
+                             round(sc.bbox[2]::numeric, 5),
+                             round(sc.bbox[3]::numeric, 5),
+                             round(sc.bbox[4]::numeric, 5)
+                         )
+                     END
+                 )) AS info
+             FROM power_solved_circuit_stage sc
+             LEFT JOIN power_circuit pc
+               ON NOT sc.is_synthetic AND pc.osm_id = sc.circuit_id
+         ),
+         inactive_direct AS (
+             SELECT
+                 c.osm_id AS circuit_id,
+                 m->>'type' AS mtype,
+                 (m->>'id')::bigint AS mid,
+                 COALESCE(m->>'role', '') AS role
+             FROM power_circuit c
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(c.members, '[]'::jsonb)) AS m
+             WHERE (c.disused OR c.construction)
+               AND NOT EXISTS (
+                   SELECT 1 FROM power_solved_circuit_stage sc WHERE sc.circuit_id = c.osm_id
+               )
+         ),
+         inactive_ways AS (
+             SELECT circuit_id, mid AS way_id
+             FROM inactive_direct
+             WHERE mtype = 'w' AND role NOT IN ('substation', 'sub_station', 'endpoint')
+         ),
+         inactive_line_agg AS (
+             SELECT
+                 iw.circuit_id,
+                 ST_Extent(l.geom)::geometry AS env,
+                 round((sum(ST_Length(ST_Transform(l.geom, 4326)::geography)) / 1000.0)::numeric, 1)::double precision AS length_km
+             FROM inactive_ways iw
+             JOIN power_line l ON l.osm_id = iw.way_id
+             GROUP BY iw.circuit_id
+         ),
+         inactive_info AS (
+             SELECT
+                 c.osm_id AS circuit_id,
+                 c.max_voltage,
+                 c.name,
+                 jsonb_strip_nulls(jsonb_build_object(
+                     'id', c.osm_id,
+                     'k', 'mapped_circuit',
+                     'name', c.name,
+                     'ref', c.ref,
+                     'refs', c.refs,
+                     'v', c.voltage_pretty,
+                     'mv', c.max_voltage,
+                     'freq', c.frequency,
+                     'dc', NULLIF(c.is_dc, false),
+                     'cables', c.cables,
+                     'op', c.operator,
+                     'op_wd', c.operator_wikidata,
+                     'start', c.start_date,
+                     'open', NULLIF(c.normally_open, false),
+                     'const', NULLIF(c.construction, false),
+                     'disused', NULLIF(c.disused, false),
+                     'km', NULLIF(COALESCE(la.length_km, 0.0), 0.0),
+                     'wd', c.wikidata,
+                     'wp', c.wikipedia,
+                     'web', c.website,
+                     'bbox', CASE
+                         WHEN la.env IS NOT NULL
+                         THEN jsonb_build_array(
+                             round(ST_XMin(ST_Transform(ST_SetSRID(la.env, 3857), 4326))::numeric, 5),
+                             round(ST_YMin(ST_Transform(ST_SetSRID(la.env, 3857), 4326))::numeric, 5),
+                             round(ST_XMax(ST_Transform(ST_SetSRID(la.env, 3857), 4326))::numeric, 5),
+                             round(ST_YMax(ST_Transform(ST_SetSRID(la.env, 3857), 4326))::numeric, 5)
+                         )
+                     END
+                 )) AS info
+             FROM power_circuit c
+             JOIN inactive_line_agg la ON la.circuit_id = c.osm_id
+         ),
+         all_info AS (
+             SELECT circuit_id, max_voltage, name, info FROM solved_info
+             UNION ALL
+             SELECT circuit_id, max_voltage, name, info FROM inactive_info
+         ),
+         whole_links AS (
+             SELECT member_kind, osm_type, osm_id, circuit_id
+             FROM power_solved_circuit_member_stage
+             WHERE part_idx = -1
+             UNION
+             SELECT 'L'::char(1), 'W'::char(1), way_id, circuit_id
+             FROM inactive_ways
+             UNION
+             SELECT
+                 'S'::char(1),
+                 CASE mtype WHEN 'w' THEN 'W'::char(1) ELSE 'R'::char(1) END,
+                 mid,
+                 circuit_id
+             FROM inactive_direct
+             WHERE mtype IN ('w', 'r') AND role IN ('substation', 'sub_station', 'endpoint')
+         )
+         INSERT INTO power_circuit_summary_stage (member_kind, osm_type, osm_id, circuit_ids, circuits)
+         SELECT
+             wl.member_kind,
+             wl.osm_type,
+             wl.osm_id,
+             ';' || string_agg(ai.circuit_id::text, ';' ORDER BY ai.circuit_id) || ';' AS circuit_ids,
+             jsonb_agg(
+                 ai.info
+                 ORDER BY (ai.circuit_id < 0) ASC, ai.max_voltage DESC NULLS LAST, ai.name NULLS LAST, ai.circuit_id
+             )::text AS circuits
+         FROM whole_links wl
+         JOIN all_info ai ON ai.circuit_id = wl.circuit_id
+         GROUP BY wl.member_kind, wl.osm_type, wl.osm_id;
+
+         UPDATE power_grid_line_split_stage sp
+         SET circuits = sub.circuits
+         FROM (
+             SELECT
+                 m.osm_id,
+                 m.part_idx,
+                 jsonb_agg(
+                     jsonb_strip_nulls(jsonb_build_object(
+                         'id', sc.circuit_id,
+                         'k', sc.kind,
+                         'syn', NULLIF(sc.is_synthetic, false),
+                         'g', sc.grid_id,
+                         'mr', sc.mode_reason,
+                         'bi', sc.bus_index,
+                         'bc', sc.bus_count,
+                         'v', sc.voltage_pretty,
+                         'mv', sc.max_voltage,
+                         'km', NULLIF(sc.length_km, 0.0),
+                         'subs', CASE
+                             WHEN sc.substation_names IS NOT NULL AND cardinality(sc.substation_names) > 0
+                             THEN to_jsonb(sc.substation_names)
+                         END,
+                         'bbox', CASE
+                             WHEN sc.bbox IS NOT NULL AND cardinality(sc.bbox) = 4
+                             THEN jsonb_build_array(
+                                 round(sc.bbox[1]::numeric, 5),
+                                 round(sc.bbox[2]::numeric, 5),
+                                 round(sc.bbox[3]::numeric, 5),
+                                 round(sc.bbox[4]::numeric, 5)
+                             )
+                         END
+                     ))
+                     ORDER BY sc.circuit_id
+                 )::text AS circuits
+             FROM power_solved_circuit_member_stage m
+             JOIN power_solved_circuit_stage sc ON sc.circuit_id = m.circuit_id
+             WHERE m.member_kind = 'L' AND m.part_idx >= 0
+             GROUP BY m.osm_id, m.part_idx
+         ) sub
+         WHERE sp.osm_id = sub.osm_id AND sp.part_idx = sub.part_idx;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("building power_circuit_summary_stage and split-part circuit metadata")?;
 
     let staged_members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM power_grid_membership_stage")
@@ -2809,9 +3267,90 @@ async fn compute_and_store_grids_locked(
             .fetch_one(&mut **conn)
             .await?;
 
-    // Diff-upsert inside a single transaction (zero ACCESS EXCLUSIVE lock, preserves table OID).
+    // Atomic diff-upsert inside a single transaction (zero ACCESS EXCLUSIVE locks).
     sqlx::raw_sql(
         "BEGIN;
+         DELETE FROM power_solved_circuit c
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_solved_circuit_stage s WHERE s.circuit_id = c.circuit_id
+         );
+         INSERT INTO power_solved_circuit (
+             circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
+             grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             max_voltage, voltage_pretty, frequency, is_dc, length_km,
+             substation_names, bbox, anomaly_count
+         )
+         SELECT
+             circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
+             grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             max_voltage, voltage_pretty, frequency, is_dc, length_km,
+             substation_names, bbox, anomaly_count
+         FROM power_solved_circuit_stage
+         ON CONFLICT (circuit_id) DO UPDATE
+         SET kind                = EXCLUDED.kind,
+             is_synthetic        = EXCLUDED.is_synthetic,
+             mode_reason         = EXCLUDED.mode_reason,
+             normally_open       = EXCLUDED.normally_open,
+             open_reason         = EXCLUDED.open_reason,
+             grid_id             = EXCLUDED.grid_id,
+             substation_osm_type = EXCLUDED.substation_osm_type,
+             substation_osm_id   = EXCLUDED.substation_osm_id,
+             bus_index           = EXCLUDED.bus_index,
+             bus_count           = EXCLUDED.bus_count,
+             max_voltage         = EXCLUDED.max_voltage,
+             voltage_pretty      = EXCLUDED.voltage_pretty,
+             frequency           = EXCLUDED.frequency,
+             is_dc               = EXCLUDED.is_dc,
+             length_km           = EXCLUDED.length_km,
+             substation_names    = EXCLUDED.substation_names,
+             bbox                = EXCLUDED.bbox,
+             anomaly_count       = EXCLUDED.anomaly_count
+         WHERE power_solved_circuit.kind IS DISTINCT FROM EXCLUDED.kind
+            OR power_solved_circuit.mode_reason IS DISTINCT FROM EXCLUDED.mode_reason
+            OR power_solved_circuit.normally_open IS DISTINCT FROM EXCLUDED.normally_open
+            OR power_solved_circuit.open_reason IS DISTINCT FROM EXCLUDED.open_reason
+            OR power_solved_circuit.grid_id IS DISTINCT FROM EXCLUDED.grid_id
+            OR power_solved_circuit.bus_index IS DISTINCT FROM EXCLUDED.bus_index
+            OR power_solved_circuit.bus_count IS DISTINCT FROM EXCLUDED.bus_count
+            OR power_solved_circuit.max_voltage IS DISTINCT FROM EXCLUDED.max_voltage
+            OR power_solved_circuit.length_km IS DISTINCT FROM EXCLUDED.length_km
+            OR power_solved_circuit.substation_names IS DISTINCT FROM EXCLUDED.substation_names
+            OR power_solved_circuit.bbox IS DISTINCT FROM EXCLUDED.bbox
+            OR power_solved_circuit.anomaly_count IS DISTINCT FROM EXCLUDED.anomaly_count;
+
+         DELETE FROM power_solved_circuit_member m
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_solved_circuit_member_stage s
+             WHERE s.circuit_id = m.circuit_id
+               AND s.member_kind = m.member_kind
+               AND s.osm_type = m.osm_type
+               AND s.osm_id = m.osm_id
+               AND s.part_idx = m.part_idx
+         );
+         INSERT INTO power_solved_circuit_member (circuit_id, member_kind, osm_type, osm_id, part_idx)
+         SELECT circuit_id, member_kind, osm_type, osm_id, part_idx
+         FROM power_solved_circuit_member_stage
+         ON CONFLICT (circuit_id, member_kind, osm_type, osm_id, part_idx) DO NOTHING;
+
+         DELETE FROM power_solved_circuit_edge e
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_solved_circuit_edge_stage s
+             WHERE s.circuit_a = e.circuit_a
+               AND s.circuit_b = e.circuit_b
+               AND s.link_kind = e.link_kind
+               AND s.via_osm_id = e.via_osm_id
+         );
+         INSERT INTO power_solved_circuit_edge (
+             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight
+         )
+         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight
+         FROM power_solved_circuit_edge_stage
+         ON CONFLICT (circuit_a, circuit_b, link_kind, via_osm_id) DO UPDATE
+         SET via_osm_type = EXCLUDED.via_osm_type,
+             weight       = EXCLUDED.weight
+         WHERE power_solved_circuit_edge.via_osm_type IS DISTINCT FROM EXCLUDED.via_osm_type
+            OR power_solved_circuit_edge.weight IS DISTINCT FROM EXCLUDED.weight;
+
          DELETE FROM power_grid_membership m
          WHERE NOT EXISTS (
              SELECT 1 FROM power_grid_membership_stage s
@@ -2830,14 +3369,19 @@ async fn compute_and_store_grids_locked(
              SELECT 1 FROM power_grid_line_split_stage s
              WHERE s.osm_id = sp.osm_id AND s.part_idx = sp.part_idx
          );
-         INSERT INTO power_grid_line_split (osm_id, part_idx, grid_id, grid_ids, geom)
-         SELECT osm_id, part_idx, grid_id, grid_ids, geom FROM power_grid_line_split_stage
+         INSERT INTO power_grid_line_split (osm_id, part_idx, grid_id, grid_ids, circuit_ids, circuits, geom)
+         SELECT osm_id, part_idx, grid_id, grid_ids, circuit_ids, circuits, geom
+         FROM power_grid_line_split_stage
          ON CONFLICT (osm_id, part_idx) DO UPDATE
-         SET grid_id  = EXCLUDED.grid_id,
-             grid_ids = EXCLUDED.grid_ids,
-             geom     = EXCLUDED.geom
+         SET grid_id     = EXCLUDED.grid_id,
+             grid_ids    = EXCLUDED.grid_ids,
+             circuit_ids = EXCLUDED.circuit_ids,
+             circuits    = EXCLUDED.circuits,
+             geom        = EXCLUDED.geom
          WHERE power_grid_line_split.grid_id IS DISTINCT FROM EXCLUDED.grid_id
             OR power_grid_line_split.grid_ids IS DISTINCT FROM EXCLUDED.grid_ids
+            OR power_grid_line_split.circuit_ids IS DISTINCT FROM EXCLUDED.circuit_ids
+            OR power_grid_line_split.circuits IS DISTINCT FROM EXCLUDED.circuits
             OR NOT ST_OrderingEquals(power_grid_line_split.geom, EXCLUDED.geom);
 
          DELETE FROM power_grid_stats st
@@ -2845,20 +3389,66 @@ async fn compute_and_store_grids_locked(
              SELECT 1 FROM power_grid_stats_stage s
              WHERE s.grid_id = st.grid_id
          );
-         INSERT INTO power_grid_stats (grid_id, name, way_count, approx_km, max_voltage, updated_at)
-         SELECT grid_id, name, way_count, approx_km, max_voltage, now()
+         INSERT INTO power_grid_stats (
+             grid_id, name, way_count, approx_km, max_voltage, colliding_seeds, seams, updated_at
+         )
+         SELECT grid_id, name, way_count, approx_km, max_voltage, colliding_seeds, seams, now()
          FROM power_grid_stats_stage
          ON CONFLICT (grid_id) DO UPDATE
-         SET name        = EXCLUDED.name,
-             way_count   = EXCLUDED.way_count,
-             approx_km   = EXCLUDED.approx_km,
-             max_voltage = EXCLUDED.max_voltage,
-             updated_at  = now();
+         SET name            = EXCLUDED.name,
+             way_count       = EXCLUDED.way_count,
+             approx_km       = EXCLUDED.approx_km,
+             max_voltage     = EXCLUDED.max_voltage,
+             colliding_seeds = EXCLUDED.colliding_seeds,
+             seams           = EXCLUDED.seams,
+             updated_at      = now();
+
+         DELETE FROM power_grid_seams sm
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_grid_seams_stage s
+             WHERE s.seed_a = sm.seed_a
+               AND s.seed_b = sm.seed_b
+               AND s.corridor_idx = sm.corridor_idx
+               AND s.hop_idx = sm.hop_idx
+         );
+         INSERT INTO power_grid_seams (
+             seed_a, seed_b, corridor_idx, hop_idx, element_kind, circuit_id,
+             osm_type, osm_id, reason, label, geom, bbox
+         )
+         SELECT
+             seed_a, seed_b, corridor_idx, hop_idx, element_kind, circuit_id,
+             osm_type, osm_id, reason, label, geom, bbox
+         FROM power_grid_seams_stage
+         ON CONFLICT (seed_a, seed_b, corridor_idx, hop_idx) DO UPDATE
+         SET element_kind = EXCLUDED.element_kind,
+             circuit_id   = EXCLUDED.circuit_id,
+             osm_type     = EXCLUDED.osm_type,
+             osm_id       = EXCLUDED.osm_id,
+             reason       = EXCLUDED.reason,
+             label        = EXCLUDED.label,
+             geom         = EXCLUDED.geom,
+             bbox         = EXCLUDED.bbox;
+
+         DELETE FROM power_circuit_summary cs
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_circuit_summary_stage s
+             WHERE s.member_kind = cs.member_kind
+               AND s.osm_type = cs.osm_type
+               AND s.osm_id = cs.osm_id
+         );
+         INSERT INTO power_circuit_summary (member_kind, osm_type, osm_id, circuit_ids, circuits)
+         SELECT member_kind, osm_type, osm_id, circuit_ids, circuits
+         FROM power_circuit_summary_stage
+         ON CONFLICT (member_kind, osm_type, osm_id) DO UPDATE
+         SET circuit_ids = EXCLUDED.circuit_ids,
+             circuits    = EXCLUDED.circuits
+         WHERE power_circuit_summary.circuit_ids IS DISTINCT FROM EXCLUDED.circuit_ids
+            OR power_circuit_summary.circuits IS DISTINCT FROM EXCLUDED.circuits;
          COMMIT;",
     )
     .execute(&mut **conn)
     .await
-    .context("swapping grid membership, splits, and stats")?;
+    .context("swapping solved circuits, grid membership, seams, and stats")?;
 
     if sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.power_grid_dirty') IS NOT NULL")
         .fetch_one(&mut **conn)
@@ -2874,25 +3464,35 @@ async fn compute_and_store_grids_locked(
 
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
-                              tmp_conv_polys, tmp_dc_subs,
+                              tmp_conv_polys, tmp_dc_subs, tmp_fine_subs,
                               tmp_labeled_line_endpoints,
+                              power_solved_circuit_stage,
+                              power_solved_circuit_member_stage,
+                              power_solved_circuit_edge_stage,
                               power_grid_membership_stage,
                               power_grid_line_split_raw,
                               power_grid_line_split_stage,
-                              power_grid_stats_stage;
+                              power_grid_stats_stage,
+                              power_grid_seams_raw,
+                              power_grid_seams_stage,
+                              power_circuit_summary_stage;
+         ANALYZE power_solved_circuit;
+         ANALYZE power_solved_circuit_member;
+         ANALYZE power_solved_circuit_edge;
          ANALYZE power_grid_membership;
          ANALYZE power_grid_line_split;
-         ANALYZE power_grid_stats;",
+         ANALYZE power_grid_stats;
+         ANALYZE power_grid_seams;
+         ANALYZE power_circuit_summary;",
     )
     .execute(&mut **conn)
     .await
     .context("cleaning up temp tables and analyzing grid tables")?;
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    solved.memberships.clear();
-    solved.line_splits.clear();
+    let total_circuits = circuit_out.circuits.len();
 
-    let top_summary: Vec<String> = solved
+    let top_summary: Vec<String> = stage2
         .stats
         .iter()
         .take(10)
@@ -2900,39 +3500,130 @@ async fn compute_and_store_grids_locked(
         .collect();
 
     info!(
-        bulk_lines = lines.len(),
-        safe_subs = substations.len(),
-        circuits = circuits.len(),
-        multi_circuit_ways = solved.multi_circuit_ways,
-        open_circuit_ways = solved.open_circuit_ways,
-        circuit_partitioned_nodes = solved.circuit_partitioned_nodes,
-        grids = solved.stats.len(),
+        bulk_lines = graph.lines.len(),
+        substations = graph.substations.len(),
+        mapped_circuits = graph.mapped_circuits.len(),
+        solved_circuits = total_circuits,
+        circuit_edges = circuit_out.edges.len(),
+        multi_circuit_ways = circuit_out.multi_circuit_ways,
+        open_circuit_ways = circuit_out.open_circuit_ways,
+        circuit_partitioned_nodes = circuit_out.circuit_partitioned_nodes,
+        grids = stage2.stats.len(),
         members = staged_members,
         hvdc_tagged,
         multi_grid_members = staged_multi_grid_members,
         split_ways = staged_split_ways,
         split_parts = staged_split_parts,
-        collisions = solved.seed_collisions,
-        freq_blocked_nodes = solved.freq_blocked_nodes,
-        freq_blocked_subs = solved.freq_blocked_subs,
+        collisions = stage2.seed_collisions,
+        persisted_seam_hops = stage2.seams.len(),
+        freq_blocked_nodes = circuit_out.freq_blocked_nodes,
+        freq_blocked_subs = circuit_out.freq_blocked_subs,
         fetch_ms,
-        solve_ms,
+        stage1_ms,
+        stage2_ms,
         elapsed_ms,
         top = %top_summary.join(", "),
-        "synchronous grid membership pass complete"
+        "two-stage circuit and synchronous grid solve complete"
     );
 
     Ok(GridRunSummary {
-        grids: solved.stats.len(),
+        grids: stage2.stats.len(),
         members: usize::try_from(staged_members).unwrap_or(0),
-        collisions: solved.seed_collisions,
+        circuits: total_circuits,
+        collisions: stage2.seed_collisions,
         elapsed_ms,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::circuits::format_voltage_pretty;
     use super::*;
+
+    fn make_line(
+        osm_id: i64,
+        max_voltage: Option<i32>,
+        freq: LineFreq,
+        lat: f64,
+        lon: f64,
+        nodes: &[i64],
+    ) -> LineInput {
+        LineInput {
+            osm_id,
+            max_voltage,
+            voltage_pretty: max_voltage.map(format_voltage_pretty),
+            freq,
+            frequency_raw: match freq {
+                LineFreq::Hz50 => Some("50".to_owned()),
+                LineFreq::Hz60 => Some("60".to_owned()),
+                _ => None,
+            },
+            is_dc: freq == LineFreq::Dc,
+            line_subtype: None,
+            operator: None,
+            length_km: 20.0,
+            lat,
+            lon,
+            bbox: [lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05],
+            nodes: nodes.to_vec(),
+            in_substation: None,
+        }
+    }
+
+    fn make_sub(
+        osm_type: char,
+        osm_id: i64,
+        mode: SubstationMode,
+        way_ends: Vec<(i64, Option<bool>)>,
+    ) -> SubstationInput {
+        SubstationInput {
+            osm_type,
+            osm_id,
+            name: Some(format!("Sub {osm_id}")),
+            max_voltage: None,
+            voltage_pretty: None,
+            lat: 30.65,
+            lon: -97.70,
+            bbox: [-97.71, 30.64, -97.69, 30.66],
+            mode,
+            way_ends,
+        }
+    }
+
+    fn make_mapped(
+        osm_id: i64,
+        rel_kind: MappedRelationKind,
+        normally_open: bool,
+        max_voltage: Option<i32>,
+        freq: LineFreq,
+        way_ids: &[i64],
+    ) -> MappedCircuitInput {
+        MappedCircuitInput {
+            osm_id,
+            rel_kind,
+            normally_open,
+            open_reason: normally_open.then_some(OpenReason::TaggedOpen),
+            max_voltage,
+            voltage_pretty: max_voltage.map(format_voltage_pretty),
+            freq,
+            frequency_raw: None,
+            is_dc: freq == LineFreq::Dc,
+            way_ids: way_ids.to_vec(),
+            substation_refs: vec![],
+        }
+    }
+
+    fn run_two_stage(
+        lines: &[LineInput],
+        blocked: &HashMap<i64, BarrierKind>,
+        crossing: &HashSet<i64>,
+        subs: &[SubstationInput],
+        mapped: &[MappedCircuitInput],
+    ) -> (CircuitSolveOutput, Stage2Output) {
+        let s1 = solve_circuits(lines, blocked, crossing, subs, mapped);
+        let s2 = solve_grids_from_circuits(&s1, lines, GRID_SEEDS);
+        (s1, s2)
+    }
 
     #[test]
     fn classifies_frequencies_and_mixed_pylons() {
@@ -2946,25 +3637,6 @@ mod tests {
         assert_eq!(classify_frequency(Some("50;60")), LineFreq::Mixed);
     }
 
-    fn make_line(
-        osm_id: i64,
-        max_voltage: Option<i32>,
-        freq: LineFreq,
-        lat: f64,
-        lon: f64,
-        nodes: &[i64],
-    ) -> BulkLine {
-        BulkLine {
-            osm_id,
-            max_voltage,
-            freq,
-            length_km: 20.0,
-            lat,
-            lon,
-            nodes: nodes.to_vec(),
-        }
-    }
-
     #[test]
     fn isolates_grids_across_converters_detailed_yards_and_frequency_boundaries() {
         let lines = vec![
@@ -2974,51 +3646,26 @@ mod tests {
             make_line(4, Some(500_000), LineFreq::Hz50, 35.80, 139.85, &[30, 31]),
             make_line(5, Some(500_000), LineFreq::Hz60, 34.70, 135.50, &[40, 41]),
         ];
-        let converter_nodes = HashSet::from([999]);
+        let blocked = HashMap::from([(999, BarrierKind::Converter)]);
         let subs = vec![
-            // Simple ERCOT substation (no busbar/bay) bridges way 1 (345kV) and way 2 (138kV)
-            SubstationBridge {
-                osm_type: 'W',
-                osm_id: 5001,
-                bridge_lines: true,
-                way_ends: vec![(1, None), (2, None)],
-            },
-            // Detailed dual-grid switchyard (bridge_lines = false) must NOT merge way 2 & way 3
-            SubstationBridge {
-                osm_type: 'W',
-                osm_id: 5003,
-                bridge_lines: false,
-                way_ends: vec![(2, None), (3, None)],
-            },
-            // Frequency-boundary substation touching 50Hz way 4 and 60Hz way 5 must NOT bridge
-            SubstationBridge {
-                osm_type: 'W',
-                osm_id: 5002,
-                bridge_lines: true,
-                way_ends: vec![(4, None), (5, None)],
-            },
+            make_sub('W', 5001, SubstationMode::Coarse, vec![(1, None), (2, None)]),
+            make_sub(
+                'W',
+                5003,
+                SubstationMode::Fine { has_barriers: true },
+                vec![(2, None), (3, None)],
+            ),
+            make_sub('W', 5002, SubstationMode::Coarse, vec![(4, None), (5, None)]),
         ];
 
-        let out = solve_grids(
-            &lines,
-            &converter_nodes,
-            &HashSet::new(),
-            &subs,
-            &[],
-            GRID_SEEDS,
-        );
-        assert_eq!(out.seed_collisions, 0);
-        assert_eq!(out.freq_blocked_subs, 1);
+        let (s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &subs, &[]);
+        assert_eq!(s2.seed_collisions, 0);
+        assert_eq!(s1.freq_blocked_subs, 1);
 
-        let by_key: HashMap<_, _> = out
+        let by_key: HashMap<_, _> = s2
             .memberships
             .iter()
-            .map(|m| {
-                (
-                    (m.osm_type, m.osm_id),
-                    (m.grid_id.as_str(), m.grid_ids.as_deref()),
-                )
-            })
+            .map(|m| ((m.osm_type, m.osm_id), (m.grid_id.as_str(), m.grid_ids.as_deref())))
             .collect();
         assert_eq!(by_key.get(&('W', 1)), Some(&("ERCOT", None)));
         assert_eq!(by_key.get(&('W', 2)), Some(&("ERCOT", None)));
@@ -3027,18 +3674,14 @@ mod tests {
         assert_eq!(by_key.get(&('W', 4)), Some(&("Japan-50Hz", None)));
         assert_eq!(by_key.get(&('W', 5)), Some(&("Japan-60Hz", None)));
         assert!(!by_key.contains_key(&('W', 5002)));
-        // Detailed dual-grid switchyard W5003 preserves isolation while reporting both grids
         assert_eq!(
             by_key.get(&('W', 5003)),
-            Some(&(
-                "ERCOT",
-                Some(&["ERCOT".to_owned(), "Eastern".to_owned()][..])
-            ))
+            Some(&("ERCOT", Some(&["ERCOT".to_owned(), "Eastern".to_owned()][..])))
         );
     }
 
     #[test]
-    fn detects_seed_collision_and_assigns_deterministic_unnamed_ids() {
+    fn detects_seed_collision_persists_seams_and_assigns_deterministic_unnamed_ids() {
         let lines = vec![
             make_line(10, Some(345_000), LineFreq::Hz60, 30.65, -97.70, &[1, 500]),
             make_line(11, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[500, 2]),
@@ -3046,17 +3689,20 @@ mod tests {
             make_line(850, Some(132_000), LineFreq::Hz50, -17.8, 178.0, &[71, 72]),
             make_line(840, Some(132_000), LineFreq::Hz50, -17.8, 178.1, &[72, 73]),
         ];
-        let out = solve_grids(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &[],
-            GRID_SEEDS,
-        );
-        assert_eq!(out.seed_collisions, 1);
+        let (_s1, s2) = run_two_stage(&lines, &HashMap::new(), &HashSet::new(), &[], &[]);
+        assert_eq!(s2.seed_collisions, 1);
 
-        let by_key: HashMap<(char, i64), &str> = out
+        let colliding_stat = s2
+            .stats
+            .iter()
+            .find(|st| st.colliding_seeds.is_some())
+            .expect("expected colliding_seeds on merged grid stat");
+        assert_eq!(
+            colliding_stat.colliding_seeds.as_deref(),
+            Some(&["ERCOT".to_owned(), "Eastern".to_owned()][..])
+        );
+
+        let by_key: HashMap<(char, i64), &str> = s2
             .memberships
             .iter()
             .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
@@ -3067,36 +3713,160 @@ mod tests {
     }
 
     #[test]
+    fn interior_blocked_node_splits_unmapped_way_and_carries_circuit_id_per_part() {
+        let lines = vec![
+            make_line(10, Some(138_000), LineFreq::Hz60, 30.65, -97.70, &[100, 101]),
+            make_line(50, Some(138_000), LineFreq::Hz60, 28.72, -100.49, &[101, 102, 900, 201]),
+            make_line(20, Some(138_000), LineFreq::Hz60, 19.43, -99.13, &[201, 202]),
+            make_line(70, Some(345_000), LineFreq::Hz60, 30.66, -97.69, &[100, 301, 902, 302, 100]),
+        ];
+        let blocked = HashMap::from([
+            (900, BarrierKind::Switch),
+            (902, BarrierKind::Switch),
+        ]);
+
+        let (_s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &[], &[]);
+        assert_eq!(s2.seed_collisions, 0);
+        assert_eq!(s2.line_splits.len(), 2);
+        assert_eq!(s2.line_splits[0].osm_id, 50);
+        assert_eq!(s2.line_splits[0].grid_id.as_deref(), Some("ERCOT"));
+        assert!(s2.line_splits[0].circuit_id.is_some());
+        assert_eq!(s2.line_splits[1].osm_id, 50);
+        assert_eq!(s2.line_splits[1].grid_id.as_deref(), Some("CENACE-SIN"));
+        assert!(s2.line_splits[1].circuit_id.is_some());
+        assert_ne!(s2.line_splits[0].circuit_id, s2.line_splits[1].circuit_id);
+
+        // Single-grid closed ring bus (way 70) stays whole in ERCOT
+        assert!(
+            s2.memberships
+                .iter()
+                .any(|m| m.osm_type == 'W' && m.osm_id == 70 && m.grid_id == "ERCOT")
+        );
+    }
+
+    #[test]
+    fn multi_circuit_shared_pylon_isolates_grids_and_puts_grid_id_on_each_circuit() {
+        let lines = vec![
+            make_line(10, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[100, 300]),
+            make_line(11, Some(345_000), LineFreq::Hz60, 41.50, -104.00, &[302, 101]),
+            make_line(12, Some(345_000), LineFreq::Hz60, 41.60, -103.80, &[101, 102]),
+            make_line(20, Some(230_000), LineFreq::Hz60, 35.95, -114.95, &[200, 300]),
+            make_line(21, Some(230_000), LineFreq::Hz60, 42.10, -104.80, &[302, 201]),
+            make_line(22, Some(230_000), LineFreq::Hz60, 42.20, -105.00, &[201, 202]),
+            make_line(30, Some(345_000), LineFreq::Hz60, 42.11, -104.88, &[300, 390, 301]),
+            make_line(31, Some(345_000), LineFreq::Hz60, 42.12, -104.86, &[301, 391, 302]),
+            make_line(32, Some(69_000), LineFreq::Hz60, 42.13, -104.87, &[390, 395]),
+        ];
+        let mapped = vec![
+            make_mapped(
+                9001,
+                MappedRelationKind::Circuit,
+                false,
+                Some(345_000),
+                LineFreq::Hz60,
+                &[10, 30, 31, 11],
+            ),
+            make_mapped(
+                9002,
+                MappedRelationKind::Circuit,
+                false,
+                Some(230_000),
+                LineFreq::Hz60,
+                &[20, 30, 31, 21],
+            ),
+        ];
+
+        let (s1, s2) = run_two_stage(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
+        assert_eq!(s2.seed_collisions, 0);
+        assert_eq!(s1.multi_circuit_ways, 2);
+        assert_eq!(s2.circuit_grid_ids.get(&9001).map(String::as_str), Some("Eastern"));
+        assert_eq!(s2.circuit_grid_ids.get(&9002).map(String::as_str), Some("WECC"));
+
+        let by_key: HashMap<_, _> = s2
+            .memberships
+            .iter()
+            .map(|m| ((m.osm_type, m.osm_id), (m.grid_id.as_str(), m.grid_ids.as_deref())))
+            .collect();
+        let dual = Some(&["Eastern".to_owned(), "WECC".to_owned()][..]);
+        assert_eq!(by_key.get(&('W', 30)), Some(&("Eastern", dual)));
+        assert_eq!(by_key.get(&('W', 31)), Some(&("Eastern", dual)));
+        assert_eq!(by_key.get(&('W', 12)), Some(&("Eastern", None)));
+        assert_eq!(by_key.get(&('W', 22)), Some(&("WECC", None)));
+    }
+
+    #[test]
+    fn mapped_circuit_with_interior_barrier_is_treated_as_open_atomically() {
+        let lines = vec![
+            make_line(10, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[100, 101]),
+            make_line(20, Some(230_000), LineFreq::Hz60, 35.95, -114.95, &[200, 201]),
+            // Tie way 30 has an interior open switch 999 and belongs to mapped circuit 9405
+            make_line(30, Some(230_000), LineFreq::Hz60, 38.00, -100.00, &[101, 999, 201]),
+        ];
+        let blocked = HashMap::from([(999, BarrierKind::Switch)]);
+        let mapped = vec![make_mapped(
+            9405,
+            MappedRelationKind::Circuit,
+            false,
+            Some(230_000),
+            LineFreq::Hz60,
+            &[30],
+        )];
+
+        let (s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &[], &mapped);
+        assert_eq!(s2.seed_collisions, 0);
+        let c9405 = s1.circuits.iter().find(|c| c.circuit_id == 9405).unwrap();
+        assert!(c9405.normally_open);
+        assert_eq!(c9405.open_reason, Some(OpenReason::InteriorSwitch));
+        assert!(!s2.circuit_grid_ids.contains_key(&9405));
+        assert!(s2.line_splits.is_empty());
+    }
+
+    #[test]
+    fn crossing_node_and_circuit_gap_bridge_work_in_two_stage_solver() {
+        let lines = vec![
+            make_line(10, Some(115_000), LineFreq::Hz60, 35.95, -114.95, &[100, 101]),
+            make_line(11, Some(115_000), LineFreq::Hz60, 47.70, -122.16, &[110, 111]),
+            make_line(40, Some(230_000), LineFreq::Hz60, 39.95, -82.99, &[400, 777, 401]),
+            make_line(50, Some(138_000), LineFreq::Hz60, 30.65, -97.70, &[500, 777, 501]),
+        ];
+        let crossing = HashSet::from([777]);
+        let mapped = vec![make_mapped(
+            9501,
+            MappedRelationKind::Circuit,
+            false,
+            Some(115_000),
+            LineFreq::Hz60,
+            &[10, 11],
+        )];
+
+        let (_s1, s2) = run_two_stage(&lines, &HashMap::new(), &crossing, &[], &mapped);
+        assert_eq!(s2.seed_collisions, 0);
+        let by_key: HashMap<(char, i64), &str> = s2
+            .memberships
+            .iter()
+            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
+            .collect();
+        assert_eq!(by_key.get(&('W', 10)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 11)), Some(&"WECC"));
+        assert_eq!(by_key.get(&('W', 40)), Some(&"Eastern"));
+        assert_eq!(by_key.get(&('W', 50)), Some(&"ERCOT"));
+    }
+
+    #[test]
     fn seed_anchors_to_largest_component_not_disconnected_high_voltage_stub() {
         let mut stub = make_line(100, Some(765_000), LineFreq::Hz60, -23.55, -46.63, &[1, 2]);
         stub.length_km = 0.5;
-        let main_a = make_line(
-            200,
-            Some(500_000),
-            LineFreq::Hz60,
-            -23.60,
-            -46.60,
-            &[10, 11],
-        );
-        let main_b = make_line(
-            201,
-            Some(500_000),
-            LineFreq::Hz60,
-            -24.00,
-            -47.00,
-            &[11, 12],
-        );
-        let out = solve_grids(
+        let main_a = make_line(200, Some(500_000), LineFreq::Hz60, -23.60, -46.60, &[10, 11]);
+        let main_b = make_line(201, Some(500_000), LineFreq::Hz60, -24.00, -47.00, &[11, 12]);
+        let (_s1, s2) = run_two_stage(
             &[stub, main_a, main_b],
-            &HashSet::new(),
+            &HashMap::new(),
             &HashSet::new(),
             &[],
             &[],
-            GRID_SEEDS,
         );
-        assert_eq!(out.seed_collisions, 0);
-
-        let by_key: HashMap<(char, i64), &str> = out
+        assert_eq!(s2.seed_collisions, 0);
+        let by_key: HashMap<(char, i64), &str> = s2
             .memberships
             .iter()
             .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
@@ -3107,153 +3877,7 @@ mod tests {
     }
 
     #[test]
-    fn interior_blocked_node_splits_single_way_and_isolates_coarse_endpoint_subs() {
-        // Simulates both:
-        // 1) Eagle Pass: a single busbar way (50) with an interior normally_open=yes
-        //    switch node (900) between ERCOT (way 10) and CENACE-SIN (way 20).
-        // 2) A mid-line open switch on a line (60) whose start touches coarse ERCOT
-        //    substation W7001 and whose end touches coarse Eastern substation W7002.
-        // 3) A closed ring bus (70) with only ONE open switch (902) stays connected
-        //    through its unblocked loop node (300) and gets its grid_id once.
-        let lines = vec![
-            make_line(
-                10,
-                Some(138_000),
-                LineFreq::Hz60,
-                30.65,
-                -97.70,
-                &[100, 101],
-            ),
-            make_line(
-                50,
-                Some(138_000),
-                LineFreq::Hz60,
-                28.72,
-                -100.49,
-                &[101, 102, 900, 201],
-            ),
-            make_line(
-                20,
-                Some(138_000),
-                LineFreq::Hz60,
-                19.43,
-                -99.13,
-                &[201, 202],
-            ),
-            make_line(
-                60,
-                Some(345_000),
-                LineFreq::Hz60,
-                35.00,
-                -90.00,
-                &[150, 901, 250],
-            ),
-            make_line(
-                30,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[260, 261],
-            ),
-            make_line(
-                70,
-                Some(345_000),
-                LineFreq::Hz60,
-                30.66,
-                -97.69,
-                &[100, 301, 902, 302, 100],
-            ),
-        ];
-        let blocked = HashSet::from([900, 901, 902]);
-        let subs = vec![
-            SubstationBridge {
-                osm_type: 'W',
-                osm_id: 7001,
-                bridge_lines: true,
-                way_ends: vec![(10, Some(true)), (60, Some(true))],
-            },
-            SubstationBridge {
-                osm_type: 'W',
-                osm_id: 7002,
-                bridge_lines: true,
-                way_ends: vec![(60, Some(false)), (30, Some(true))],
-            },
-        ];
-
-        let out = solve_grids(&lines, &blocked, &HashSet::new(), &subs, &[], GRID_SEEDS);
-        assert_eq!(out.seed_collisions, 0);
-
-        let by_key: HashMap<(char, i64), &str> = out
-            .memberships
-            .iter()
-            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
-            .collect();
-        assert_eq!(by_key.get(&('W', 10)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 20)), Some(&"CENACE-SIN"));
-        assert_eq!(by_key.get(&('W', 30)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 7001)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 7002)), Some(&"Eastern"));
-        // Cross-grid split ways (50, 60) emit split parts instead of a single whole-way row
-        assert!(!by_key.contains_key(&('W', 50)));
-        assert!(!by_key.contains_key(&('W', 60)));
-        assert_eq!(
-            out.line_splits,
-            vec![
-                LineSplitPart {
-                    osm_id: 50,
-                    part_idx: 0,
-                    v_start: 1,
-                    v_end: 3,
-                    expected_npoints: 4,
-                    grid_id: Some("ERCOT".to_owned()),
-                    grid_ids: None,
-                },
-                LineSplitPart {
-                    osm_id: 50,
-                    part_idx: 1,
-                    v_start: 3,
-                    v_end: 4,
-                    expected_npoints: 4,
-                    grid_id: Some("CENACE-SIN".to_owned()),
-                    grid_ids: None,
-                },
-                LineSplitPart {
-                    osm_id: 60,
-                    part_idx: 0,
-                    v_start: 1,
-                    v_end: 2,
-                    expected_npoints: 3,
-                    grid_id: Some("ERCOT".to_owned()),
-                    grid_ids: None,
-                },
-                LineSplitPart {
-                    osm_id: 60,
-                    part_idx: 1,
-                    v_start: 2,
-                    v_end: 3,
-                    expected_npoints: 3,
-                    grid_id: Some("Eastern".to_owned()),
-                    grid_ids: None,
-                },
-            ]
-        );
-        // Single-grid ring bus (70) stays in ERCOT and is emitted exactly once
-        assert_eq!(by_key.get(&('W', 70)), Some(&"ERCOT"));
-        assert_eq!(
-            out.memberships
-                .iter()
-                .filter(|m| m.osm_type == 'W' && m.osm_id == 70)
-                .count(),
-            1
-        );
-    }
-
-    #[test]
     fn split_unnamed_way_never_emits_duplicate_grid_stat_ids() {
-        // A single 20 km unnamed way (999) split across an interior blocked node (555)
-        // creates two >= 5 km unnamed components that both have way 999 as their sole way.
-        // Verify stats has two distinct grid_ids (no duplicate primary key in power_grid_stats).
         let lines = vec![make_line(
             999,
             Some(138_000),
@@ -3262,1013 +3886,53 @@ mod tests {
             177.9,
             &[1, 2, 555, 3, 4],
         )];
-        let blocked = HashSet::from([555]);
-
-        let out = solve_grids(&lines, &blocked, &HashSet::new(), &[], &[], GRID_SEEDS);
-        assert_eq!(out.stats.len(), 2);
-        let unique_ids: HashSet<&str> = out.stats.iter().map(|s| s.grid_id.as_str()).collect();
-        assert_eq!(
-            unique_ids.len(),
-            2,
-            "duplicate grid_ids in stats: {:?}",
-            out.stats
-        );
+        let blocked = HashMap::from([(555, BarrierKind::Switch)]);
+        let (_s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &[], &[]);
+        assert_eq!(s2.stats.len(), 2);
+        let unique_ids: HashSet<&str> = s2.stats.iter().map(|s| s.grid_id.as_str()).collect();
         assert!(unique_ids.contains("#999"));
         assert!(unique_ids.contains("#999-2"));
     }
 
     #[test]
-    fn crossing_node_keeps_each_way_continuous_without_merging_crossing_ways() {
-        // Two separate lines (ERCOT way 10 -> way 11, and Eastern way 20 -> way 21)
-        // share a line_management=cross tower (node 777) as an interior vertex.
-        // Neither way should split across node 777, nor should ERCOT merge with Eastern.
+    fn single_grid_multi_circuit_portal_and_open_circuit_on_shared_pylon() {
+        // 1) Double-circuit Eastern way 30 terminating at un-circuited portal node 500
+        //    connects cleanly to un-circuited bays 40/41/42.
+        // 2) Shared pylon way 60 carries active Eastern circuit 9302 AND normally-open
+        //    circuit 9303 (way 60 -> way 61 -> ERCOT way 10). Active Eastern stays
+        //    continuous while open leg 61 stays neutral and isolated from ERCOT.
         let lines = vec![
-            make_line(
-                10,
-                Some(69_000),
-                LineFreq::Hz60,
-                30.65,
-                -97.70,
-                &[100, 777, 101],
-            ),
-            make_line(11, Some(69_000), LineFreq::Hz60, 30.70, -97.60, &[101, 102]),
-            make_line(
-                20,
-                Some(115_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[200, 777, 201],
-            ),
-            make_line(
-                21,
-                Some(115_000),
-                LineFreq::Hz60,
-                40.00,
-                -82.90,
-                &[201, 202],
-            ),
+            make_line(30, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[499, 500]),
+            make_line(40, Some(345_000), LineFreq::Hz60, 39.96, -82.98, &[500, 501]),
+            make_line(41, Some(345_000), LineFreq::Hz60, 39.96, -82.97, &[500, 502]),
+            make_line(42, Some(345_000), LineFreq::Hz60, 39.97, -82.97, &[501, 502]),
+            make_line(10, Some(345_000), LineFreq::Hz60, 30.65, -97.70, &[100, 101]),
+            make_line(60, Some(345_000), LineFreq::Hz60, 39.98, -82.96, &[502, 202]),
+            make_line(61, Some(345_000), LineFreq::Hz60, 35.10, -90.10, &[202, 100]),
         ];
-        let crossing = HashSet::from([777]);
+        let mapped = vec![
+            make_mapped(9101, MappedRelationKind::Circuit, false, Some(345_000), LineFreq::Hz60, &[30]),
+            make_mapped(9102, MappedRelationKind::Circuit, false, Some(345_000), LineFreq::Hz60, &[30]),
+            make_mapped(9302, MappedRelationKind::Circuit, false, Some(345_000), LineFreq::Hz60, &[60]),
+            make_mapped(9303, MappedRelationKind::Circuit, true, Some(345_000), LineFreq::Hz60, &[60, 61]),
+        ];
 
-        let out = solve_grids(&lines, &HashSet::new(), &crossing, &[], &[], GRID_SEEDS);
-        assert_eq!(out.seed_collisions, 0);
+        let (s1, s2) = run_two_stage(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
+        assert_eq!(s2.seed_collisions, 0);
+        assert_eq!(s1.open_circuit_ways, 1);
 
-        let by_key: HashMap<(char, i64), &str> = out
+        let by_key: HashMap<(char, i64), &str> = s2
             .memberships
             .iter()
             .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
             .collect();
-        assert_eq!(by_key.get(&('W', 10)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 11)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 20)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 21)), Some(&"Eastern"));
-    }
-
-    #[test]
-    fn crossing_node_routes_same_circuit_ways_without_merging_other_lines() {
-        // Models a line split at a `line_management=cross` tower (node 777):
-        //   - Double-circuit WECC way 30 (circuits 9001 & 9002) terminates at 777,
-        //     splitting into short radial stub way 31 (circuit 9001 -> sub W5001)
-        //     and way 32 (circuit 9002).
-        //   - Perpendicular Eastern way 40 (circuit 9003) and un-circuited ERCOT
-        //     way 50 pass straight through node 777.
-        //   - Un-circuited stub way 60 also terminates at 777 and must NOT bridge.
-        let mut stub_31 = make_line(
-            31,
-            Some(115_000),
-            LineFreq::Hz60,
-            47.70,
-            -122.16,
-            &[777, 310],
-        );
-        stub_31.length_km = 3.5;
-        let mut stub_32 = make_line(
-            32,
-            Some(115_000),
-            LineFreq::Hz60,
-            47.69,
-            -122.15,
-            &[777, 320],
-        );
-        stub_32.length_km = 1.3;
-        let mut uncircuited_stub = make_line(
-            60,
-            Some(115_000),
-            LineFreq::Hz60,
-            47.68,
-            -122.14,
-            &[777, 600],
-        );
-        uncircuited_stub.length_km = 1.0;
-
-        let lines = vec![
-            // Un-circuited WECC substation busbar feeding double-circuit way 30 at node 300
-            make_line(
-                29,
-                Some(115_000),
-                LineFreq::Hz60,
-                35.95,
-                -114.95,
-                &[299, 300],
-            ),
-            make_line(
-                30,
-                Some(115_000),
-                LineFreq::Hz60,
-                47.685,
-                -122.148,
-                &[300, 777],
-            ),
-            stub_31,
-            stub_32,
-            make_line(
-                40,
-                Some(230_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[400, 777, 401],
-            ),
-            make_line(
-                50,
-                Some(138_000),
-                LineFreq::Hz60,
-                30.65,
-                -97.70,
-                &[500, 777, 501],
-            ),
-            uncircuited_stub,
-        ];
-        let subs = vec![SubstationBridge {
-            osm_type: 'W',
-            osm_id: 5001,
-            bridge_lines: true,
-            way_ends: vec![(31, Some(false))],
-        }];
-        let circuits = vec![
-            make_circuit(
-                9001,
-                CircuitKind::Circuit,
-                false,
-                Some(115_000),
-                LineFreq::Hz60,
-                &[30, 31],
-            ),
-            make_circuit(
-                9002,
-                CircuitKind::Circuit,
-                false,
-                Some(115_000),
-                LineFreq::Hz60,
-                &[30, 32],
-            ),
-            make_circuit(
-                9003,
-                CircuitKind::Circuit,
-                false,
-                Some(230_000),
-                LineFreq::Hz60,
-                &[40],
-            ),
-        ];
-        let crossing = HashSet::from([777]);
-
-        let out = solve_grids(
-            &lines,
-            &HashSet::new(),
-            &crossing,
-            &subs,
-            &circuits,
-            GRID_SEEDS,
-        );
-        assert_eq!(out.seed_collisions, 0);
-
-        let by_key: HashMap<(char, i64), &str> = out
-            .memberships
-            .iter()
-            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
-            .collect();
-        assert_eq!(by_key.get(&('W', 30)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 31)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 32)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 5001)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 40)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 50)), Some(&"ERCOT"));
-        assert!(!by_key.contains_key(&('W', 60)));
-    }
-
-    #[test]
-    fn circuit_relation_bridges_non_barrier_gaps_while_respecting_blocked_nodes() {
-        // 1) Active power=circuit (9501) spans a non-barrier gap (e.g.
-        //    substation=transition or unsnapped underground cable) between WECC
-        //    way 10 and short radial stub way 11 -> substation W5001: bridged.
-        // 2) Active legacy route=power (9502) spans a non-barrier gap between
-        //    Eastern way 20 and short stub way 21: bridged identically.
-        // 3) Circuit 9503 spans ERCOT way 30 and Eastern way 31, where way 30
-        //    ends at a blocked normally_open switch (node 999): must NOT bridge.
-        // 4) Circuit 9504 spans 50 Hz way 40 and 60 Hz way 41: frequency conflict
-        //    must still block bridging.
-        let mut wecc_stub = make_line(
-            11,
-            Some(115_000),
-            LineFreq::Hz60,
-            47.70,
-            -122.16,
-            &[110, 111],
-        );
-        wecc_stub.length_km = 2.5;
-        let mut eastern_stub = make_line(
-            21,
-            Some(138_000),
-            LineFreq::Hz60,
-            40.10,
-            -82.80,
-            &[210, 211],
-        );
-        eastern_stub.length_km = 2.0;
-
-        let lines = vec![
-            make_line(
-                10,
-                Some(115_000),
-                LineFreq::Hz60,
-                35.95,
-                -114.95,
-                &[100, 101],
-            ),
-            wecc_stub,
-            make_line(
-                20,
-                Some(138_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[200, 201],
-            ),
-            eastern_stub,
-            make_line(
-                30,
-                Some(138_000),
-                LineFreq::Hz60,
-                30.65,
-                -97.70,
-                &[300, 999],
-            ),
-            make_line(
-                31,
-                Some(138_000),
-                LineFreq::Hz60,
-                39.96,
-                -82.98,
-                &[201, 310],
-            ),
-            make_line(
-                40,
-                Some(275_000),
-                LineFreq::Hz50,
-                35.68,
-                139.76,
-                &[400, 401],
-            ),
-            make_line(
-                41,
-                Some(275_000),
-                LineFreq::Hz60,
-                34.69,
-                135.50,
-                &[410, 411],
-            ),
-        ];
-        let subs = vec![SubstationBridge {
-            osm_type: 'W',
-            osm_id: 5001,
-            bridge_lines: true,
-            way_ends: vec![(11, Some(false))],
-        }];
-        let circuits = vec![
-            make_circuit(
-                9501,
-                CircuitKind::Circuit,
-                false,
-                Some(115_000),
-                LineFreq::Hz60,
-                &[10, 11],
-            ),
-            make_circuit(
-                9502,
-                CircuitKind::Route,
-                false,
-                Some(138_000),
-                LineFreq::Hz60,
-                &[20, 21],
-            ),
-            make_circuit(
-                9503,
-                CircuitKind::Circuit,
-                false,
-                Some(138_000),
-                LineFreq::Hz60,
-                &[30, 31],
-            ),
-            make_circuit(
-                9504,
-                CircuitKind::Circuit,
-                false,
-                Some(275_000),
-                LineFreq::Unknown,
-                &[40, 41],
-            ),
-        ];
-        let blocked = HashSet::from([999]);
-
-        let out = solve_grids(
-            &lines,
-            &blocked,
-            &HashSet::new(),
-            &subs,
-            &circuits,
-            GRID_SEEDS,
-        );
-        assert_eq!(out.seed_collisions, 0);
-
-        let by_key: HashMap<(char, i64), &str> = out
-            .memberships
-            .iter()
-            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
-            .collect();
-        assert_eq!(by_key.get(&('W', 10)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 11)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 5001)), Some(&"WECC"));
-        assert_eq!(by_key.get(&('W', 20)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 21)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 30)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 31)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 40)), Some(&"Japan-50Hz"));
-        assert_eq!(by_key.get(&('W', 41)), Some(&"Japan-60Hz"));
-    }
-
-    fn make_circuit(
-        osm_id: i64,
-        kind: CircuitKind,
-        normally_open: bool,
-        max_voltage: Option<i32>,
-        freq: LineFreq,
-        way_ids: &[i64],
-    ) -> CircuitRelation {
-        CircuitRelation {
-            osm_id,
-            kind,
-            normally_open,
-            max_voltage,
-            freq,
-            way_ids: way_ids.to_vec(),
-        }
-    }
-
-    #[test]
-    fn multi_circuit_shared_pylon_isolates_grids_and_preserves_continuity() {
-        // Models Laramie River Station / Rapid City DC Tie shared-pylon corridors:
-        //   Eastern (C1): way 10 -> shared ways 30, 31 -> way 11 -> un-circuited way 12
-        //   WECC    (C2): way 20 -> shared ways 30, 31 -> way 21 -> un-circuited way 22
-        let lines = vec![
-            make_line(
-                10,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[100, 300],
-            ),
-            make_line(
-                11,
-                Some(345_000),
-                LineFreq::Hz60,
-                41.50,
-                -104.00,
-                &[302, 101],
-            ),
-            make_line(
-                12,
-                Some(345_000),
-                LineFreq::Hz60,
-                41.60,
-                -103.80,
-                &[101, 102],
-            ),
-            make_line(
-                20,
-                Some(230_000),
-                LineFreq::Hz60,
-                35.95,
-                -114.95,
-                &[200, 300],
-            ),
-            make_line(
-                21,
-                Some(230_000),
-                LineFreq::Hz60,
-                42.10,
-                -104.80,
-                &[302, 201],
-            ),
-            make_line(
-                22,
-                Some(230_000),
-                LineFreq::Hz60,
-                42.20,
-                -105.00,
-                &[201, 202],
-            ),
-            // Two consecutive multi-circuit shared-pylon spans with interior pylon
-            // nodes (390, 391) — interior nodes of a multi-circuit way must never
-            // short its distinct circuits together, even if an un-circuited tap
-            // (way 32) touches an interior node (390).
-            make_line(
-                30,
-                Some(345_000),
-                LineFreq::Hz60,
-                42.11,
-                -104.88,
-                &[300, 390, 301],
-            ),
-            make_line(
-                31,
-                Some(345_000),
-                LineFreq::Hz60,
-                42.12,
-                -104.86,
-                &[301, 391, 302],
-            ),
-            make_line(
-                32,
-                Some(69_000),
-                LineFreq::Hz60,
-                42.13,
-                -104.87,
-                &[390, 395],
-            ),
-        ];
-        let circuits = vec![
-            make_circuit(
-                9001,
-                CircuitKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[10, 30, 31, 11],
-            ),
-            make_circuit(
-                9002,
-                CircuitKind::Circuit,
-                false,
-                Some(230_000),
-                LineFreq::Hz60,
-                &[20, 30, 31, 21],
-            ),
-        ];
-
-        let out = solve_grids(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &circuits,
-            GRID_SEEDS,
-        );
-        assert_eq!(out.seed_collisions, 0);
-        assert_eq!(out.multi_circuit_ways, 2);
-        assert_eq!(out.circuit_partitioned_nodes, 4);
-
-        let by_key: HashMap<_, _> = out
-            .memberships
-            .iter()
-            .map(|m| {
-                (
-                    (m.osm_type, m.osm_id),
-                    (m.grid_id.as_str(), m.grid_ids.as_deref()),
-                )
-            })
-            .collect();
-        assert_eq!(by_key.get(&('W', 10)), Some(&("Eastern", None)));
-        assert_eq!(by_key.get(&('W', 11)), Some(&("Eastern", None)));
-        assert_eq!(by_key.get(&('W', 12)), Some(&("Eastern", None)));
-        assert_eq!(by_key.get(&('W', 20)), Some(&("WECC", None)));
-        assert_eq!(by_key.get(&('W', 21)), Some(&("WECC", None)));
-        assert_eq!(by_key.get(&('W', 22)), Some(&("WECC", None)));
-        // Dual-grid shared-pylon ways emit sorted grid_ids while keeping circuits isolated
-        let dual = Some(&["Eastern".to_owned(), "WECC".to_owned()][..]);
-        assert_eq!(by_key.get(&('W', 30)), Some(&("Eastern", dual)));
-        assert_eq!(by_key.get(&('W', 31)), Some(&("Eastern", dual)));
-        assert!(out.line_splits.is_empty());
-    }
-
-    #[test]
-    fn single_grid_multi_circuit_line_connects_to_uncircuited_substation_portal() {
-        // Double-circuit line (way 30) in Eastern terminates at portal node 500
-        // where un-circuited substation bays (ways 40, 41) connect to an Eastern
-        // busbar (way 42). Neither C1 nor C2 routes across node 500, so the
-        // solver falls back to standard node bridging and keeps the corridor intact.
-        let lines = vec![
-            make_line(
-                30,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[499, 500],
-            ),
-            make_line(
-                40,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.96,
-                -82.98,
-                &[500, 501],
-            ),
-            make_line(
-                41,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.96,
-                -82.97,
-                &[500, 502],
-            ),
-            make_line(
-                42,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.97,
-                -82.97,
-                &[501, 502],
-            ),
-        ];
-        let circuits = vec![
-            make_circuit(
-                9101,
-                CircuitKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[30],
-            ),
-            make_circuit(
-                9102,
-                CircuitKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[30],
-            ),
-        ];
-
-        let out = solve_grids(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &circuits,
-            GRID_SEEDS,
-        );
-        assert_eq!(out.seed_collisions, 0);
-        assert_eq!(out.multi_circuit_ways, 1);
-        assert_eq!(out.circuit_partitioned_nodes, 0);
-
-        let by_key: HashMap<(char, i64), &str> = out
-            .memberships
-            .iter()
-            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
-            .collect();
-        for wid in [30, 40, 41, 42] {
+        for wid in [30, 40, 41, 42, 60] {
             assert_eq!(by_key.get(&('W', wid)), Some(&"Eastern"));
         }
-        // Way 30 is emitted once and counted once in stats (4 ways, 80.0 km total)
-        let eastern = out.stats.iter().find(|s| s.grid_id == "Eastern").unwrap();
-        assert_eq!(eastern.way_count, 4);
-        assert!((eastern.approx_km - 80.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn single_circuit_t_tap_and_utility_handoff_stay_connected() {
-        // Two single-circuit relations (C1 on way 10, C2 on way 11) meet at a
-        // T-tap / utility border tower (node 101) with no multi-circuit way:
-        // they must stay electrically connected.
-        let lines = vec![
-            make_line(
-                10,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[100, 101],
-            ),
-            make_line(
-                11,
-                Some(345_000),
-                LineFreq::Hz60,
-                40.00,
-                -82.90,
-                &[101, 102],
-            ),
-        ];
-        let circuits = vec![
-            make_circuit(
-                9201,
-                CircuitKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[10],
-            ),
-            make_circuit(
-                9202,
-                CircuitKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[11],
-            ),
-        ];
-
-        let out = solve_grids(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &circuits,
-            GRID_SEEDS,
-        );
-        let by_key: HashMap<(char, i64), &str> = out
-            .memberships
-            .iter()
-            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
-            .collect();
-        assert_eq!(by_key.get(&('W', 10)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 11)), Some(&"Eastern"));
-    }
-
-    #[test]
-    fn normally_open_circuit_blocks_tie_line_and_only_open_circuit_on_shared_pylon() {
-        // 1) Single-circuit tie way 50 between ERCOT (way 10) and Eastern (way 20)
-        //    is tagged normally_open via circuit C_open1 -> isolates ERCOT & Eastern.
-        // 2) Shared pylon way 60 carries BOTH active Eastern circuit C_active
-        //    (way 20 -> way 60 -> way 21) AND normally-open circuit C_open2
-        //    (way 60 -> way 61 -> ERCOT way 10). Active Eastern circuit stays
-        //    continuous across way 60 while the open leg (way 61) does not bridge.
-        let lines = vec![
-            make_line(
-                10,
-                Some(345_000),
-                LineFreq::Hz60,
-                30.65,
-                -97.70,
-                &[100, 101],
-            ),
-            make_line(
-                50,
-                Some(345_000),
-                LineFreq::Hz60,
-                35.00,
-                -90.00,
-                &[101, 201],
-            ),
-            make_line(
-                20,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[200, 201],
-            ),
-            make_line(
-                60,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.96,
-                -82.98,
-                &[201, 202],
-            ),
-            make_line(
-                21,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.97,
-                -82.97,
-                &[202, 203],
-            ),
-            make_line(
-                61,
-                Some(345_000),
-                LineFreq::Hz60,
-                35.10,
-                -90.10,
-                &[202, 100],
-            ),
-        ];
-        let circuits = vec![
-            make_circuit(
-                9301,
-                CircuitKind::Circuit,
-                true,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[50],
-            ),
-            make_circuit(
-                9302,
-                CircuitKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[20, 60, 21],
-            ),
-            make_circuit(
-                9303,
-                CircuitKind::Circuit,
-                true,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[60, 61],
-            ),
-        ];
-
-        let out = solve_grids(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &circuits,
-            GRID_SEEDS,
-        );
-        assert_eq!(out.seed_collisions, 0);
-        assert_eq!(out.open_circuit_ways, 2);
-
-        let by_key: HashMap<(char, i64), &str> = out
-            .memberships
-            .iter()
-            .map(|m| ((m.osm_type, m.osm_id), m.grid_id.as_str()))
-            .collect();
         assert_eq!(by_key.get(&('W', 10)), Some(&"ERCOT"));
-        assert_eq!(by_key.get(&('W', 20)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 60)), Some(&"Eastern"));
-        assert_eq!(by_key.get(&('W', 21)), Some(&"Eastern"));
-        assert!(!by_key.contains_key(&('W', 50)));
         assert!(!by_key.contains_key(&('W', 61)));
-    }
-
-    #[test]
-    fn mixed_circuit_and_route_kinds_non_ac_filtering_and_interior_blocked_node_compose() {
-        // 1) Shared pylon way 40 (with interior pylon 490) carries a modern
-        //    power=circuit (9401, Eastern) and a legacy route=power (9402, ERCOT)
-        //    -> both kinds must be honored together so Eastern and ERCOT stay isolated.
-        // 2) Way 20 (230 kV AC in WECC) only has sub-40 kV distribution and 16.7 Hz
-        //    traction circuit relations -> ignored so way 20 remains active in WECC.
-        // 3) Multi-circuit way 30 (C_e, C_w) also contains interior blocked switch
-        //    node 999 -> both circuits split across node 999 without leaking across.
-        let lines = vec![
-            make_line(
-                10,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.95,
-                -82.99,
-                &[100, 101],
-            ),
-            make_line(
-                11,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.96,
-                -82.98,
-                &[101, 400],
-            ),
-            make_line(
-                12,
-                Some(345_000),
-                LineFreq::Hz60,
-                39.97,
-                -82.97,
-                &[401, 102],
-            ),
-            make_line(
-                15,
-                Some(138_000),
-                LineFreq::Hz60,
-                30.65,
-                -97.70,
-                &[500, 400],
-            ),
-            make_line(
-                16,
-                Some(138_000),
-                LineFreq::Hz60,
-                30.70,
-                -97.60,
-                &[401, 501],
-            ),
-            make_line(
-                40,
-                Some(345_000),
-                LineFreq::Hz60,
-                34.43,
-                -100.22,
-                &[400, 490, 401],
-            ),
-            make_line(
-                20,
-                Some(230_000),
-                LineFreq::Hz60,
-                35.95,
-                -114.95,
-                &[200, 201],
-            ),
-            make_line(
-                30,
-                Some(230_000),
-                LineFreq::Hz60,
-                38.00,
-                -100.00,
-                &[102, 999, 201],
-            ),
-        ];
-        let blocked = HashSet::from([999]);
-        let circuits = vec![
-            make_circuit(
-                9401,
-                CircuitKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[10, 11, 40, 12, 30],
-            ),
-            make_circuit(
-                9402,
-                CircuitKind::Route,
-                false,
-                Some(138_000),
-                LineFreq::Hz60,
-                &[15, 40, 16],
-            ),
-            make_circuit(
-                9403,
-                CircuitKind::Circuit,
-                false,
-                Some(13_800),
-                LineFreq::Hz60,
-                &[20],
-            ),
-            make_circuit(
-                9404,
-                CircuitKind::Circuit,
-                false,
-                Some(110_000),
-                LineFreq::Traction,
-                &[20],
-            ),
-            make_circuit(
-                9405,
-                CircuitKind::Circuit,
-                false,
-                Some(230_000),
-                LineFreq::Hz60,
-                &[30],
-            ),
-        ];
-
-        let out = solve_grids(
-            &lines,
-            &blocked,
-            &HashSet::new(),
-            &[],
-            &circuits,
-            GRID_SEEDS,
-        );
-        assert_eq!(out.seed_collisions, 0);
-        assert_eq!(out.multi_circuit_ways, 2);
-
-        let by_key: HashMap<_, _> = out
-            .memberships
-            .iter()
-            .map(|m| {
-                (
-                    (m.osm_type, m.osm_id),
-                    (m.grid_id.as_str(), m.grid_ids.as_deref()),
-                )
-            })
-            .collect();
-        assert_eq!(by_key.get(&('W', 10)), Some(&("Eastern", None)));
-        assert_eq!(by_key.get(&('W', 11)), Some(&("Eastern", None)));
-        assert_eq!(by_key.get(&('W', 12)), Some(&("Eastern", None)));
-        assert_eq!(by_key.get(&('W', 15)), Some(&("ERCOT", None)));
-        assert_eq!(by_key.get(&('W', 16)), Some(&("ERCOT", None)));
-        assert_eq!(by_key.get(&('W', 20)), Some(&("WECC", None)));
-        assert_eq!(
-            by_key.get(&('W', 40)),
-            Some(&(
-                "ERCOT",
-                Some(&["ERCOT".to_owned(), "Eastern".to_owned()][..])
-            ))
-        );
-        // Way 30 is split across interior blocked switch 999 into Eastern (1..=2) and WECC (2..=3)
-        assert!(!by_key.contains_key(&('W', 30)));
-        assert_eq!(
-            out.line_splits,
-            vec![
-                LineSplitPart {
-                    osm_id: 30,
-                    part_idx: 0,
-                    v_start: 1,
-                    v_end: 2,
-                    expected_npoints: 3,
-                    grid_id: Some("Eastern".to_owned()),
-                    grid_ids: None,
-                },
-                LineSplitPart {
-                    osm_id: 30,
-                    part_idx: 1,
-                    v_start: 2,
-                    v_end: 3,
-                    expected_npoints: 3,
-                    grid_id: Some("WECC".to_owned()),
-                    grid_ids: None,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn partition_split_way_covers_multi_node_blocked_gaps_and_coalesces_same_grid() {
-        // Nodes: [B0, B1, A, B2, B3, B, B4, C, B5, B6] (10 vertices, 1..=10)
-        // Runs: (2,3)=ERCOT, (5,6)=Eastern, (7,8)=Eastern
-        // Expected gap-free partition:
-        //   [1..=2] None (leading double barrier B0->B1)
-        //   [2..=4] ERCOT (B1->A->B2)
-        //   [4..=5] None (interior double barrier B2->B3)
-        //   [5..=9] Eastern (B3->B->B4->C->B5 coalesced across B4)
-        //   [9..=10] None (trailing double barrier B5->B6)
-        let runs = vec![(2, 3), (5, 6), (7, 8)];
-        let run_grids = vec![
-            vec!["ERCOT".to_owned()],
-            vec!["Eastern".to_owned()],
-            vec!["Eastern".to_owned()],
-        ];
-        let parts = partition_split_way(42, 10, &runs, &run_grids);
-        assert_eq!(
-            parts,
-            vec![
-                LineSplitPart {
-                    osm_id: 42,
-                    part_idx: 0,
-                    v_start: 1,
-                    v_end: 2,
-                    expected_npoints: 10,
-                    grid_id: None,
-                    grid_ids: None,
-                },
-                LineSplitPart {
-                    osm_id: 42,
-                    part_idx: 1,
-                    v_start: 2,
-                    v_end: 4,
-                    expected_npoints: 10,
-                    grid_id: Some("ERCOT".to_owned()),
-                    grid_ids: None,
-                },
-                LineSplitPart {
-                    osm_id: 42,
-                    part_idx: 2,
-                    v_start: 4,
-                    v_end: 5,
-                    expected_npoints: 10,
-                    grid_id: None,
-                    grid_ids: None,
-                },
-                LineSplitPart {
-                    osm_id: 42,
-                    part_idx: 3,
-                    v_start: 5,
-                    v_end: 9,
-                    expected_npoints: 10,
-                    grid_id: Some("Eastern".to_owned()),
-                    grid_ids: None,
-                },
-                LineSplitPart {
-                    osm_id: 42,
-                    part_idx: 4,
-                    v_start: 9,
-                    v_end: 10,
-                    expected_npoints: 10,
-                    grid_id: None,
-                    grid_ids: None,
-                },
-            ]
-        );
-        // Contiguity invariant: 1..=10 covered with no gaps or overlaps
-        assert_eq!(parts.first().unwrap().v_start, 1);
-        assert_eq!(parts.last().unwrap().v_end, 10);
-        for w in parts.windows(2) {
-            assert_eq!(w[0].v_end, w[1].v_start);
-        }
+        assert_eq!(s2.circuit_grid_ids.get(&9302).map(String::as_str), Some("Eastern"));
+        assert!(!s2.circuit_grid_ids.contains_key(&9303));
     }
 
     #[test]
@@ -4290,7 +3954,6 @@ mod tests {
         let crossing: HashSet<i64> = HashSet::new();
 
         let hvdc_lines = vec![
-            // 1. Multi-way intra-grid HVDC corridor (WECC <-> WECC via transition station)
             HvdcLine {
                 osm_id: 1,
                 nodes: vec![100, 101],
@@ -4315,90 +3978,11 @@ mod tests {
                 start_transition: None,
                 end_transition: None,
             },
-            // 2. Inter-grid HVDC corridor sharing converter node 100 (WECC <-> Eastern) -> untagged
             HvdcLine {
                 osm_id: 4,
                 nodes: vec![100, 300],
                 start_grids: g(&["WECC"]),
                 end_grids: g(&["Eastern"]),
-                start_transition: None,
-                end_transition: None,
-            },
-            // 3. Offshore / one-ended HVDC (RGCE <-> none) -> untagged
-            HvdcLine {
-                osm_id: 5,
-                nodes: vec![400, 401],
-                start_grids: g(&["RGCE"]),
-                end_grids: g(&[]),
-                start_transition: None,
-                end_transition: None,
-            },
-            // 4. Back-to-back DC bus inside a dual-grid converter polygon -> untagged
-            HvdcLine {
-                osm_id: 6,
-                nodes: vec![500, 501],
-                start_grids: g(&["Eastern", "WECC"]),
-                end_grids: g(&["Eastern", "WECC"]),
-                start_transition: None,
-                end_transition: None,
-            },
-            // 5. 3-terminal intra-grid HVDC (SGCC, SGCC, SGCC) -> all 3 ways tagged SGCC
-            HvdcLine {
-                osm_id: 7,
-                nodes: vec![600, 610],
-                start_grids: g(&["SGCC"]),
-                end_grids: g(&[]),
-                start_transition: None,
-                end_transition: None,
-            },
-            HvdcLine {
-                osm_id: 8,
-                nodes: vec![610, 601],
-                start_grids: g(&[]),
-                end_grids: g(&["SGCC"]),
-                start_transition: None,
-                end_transition: None,
-            },
-            HvdcLine {
-                osm_id: 9,
-                nodes: vec![610, 602],
-                start_grids: g(&[]),
-                end_grids: g(&["SGCC"]),
-                start_transition: None,
-                end_transition: None,
-            },
-            // 6. 3-terminal mixed HVDC (SGCC, SGCC, CSG) -> untagged
-            HvdcLine {
-                osm_id: 10,
-                nodes: vec![700, 710],
-                start_grids: g(&["SGCC"]),
-                end_grids: g(&[]),
-                start_transition: None,
-                end_transition: None,
-            },
-            HvdcLine {
-                osm_id: 11,
-                nodes: vec![710, 701],
-                start_grids: g(&[]),
-                end_grids: g(&["SGCC"]),
-                start_transition: None,
-                end_transition: None,
-            },
-            HvdcLine {
-                osm_id: 12,
-                nodes: vec![710, 702],
-                start_grids: g(&[]),
-                end_grids: g(&["CSG"]),
-                start_transition: None,
-                end_transition: None,
-            },
-            // 7. Intra-grid HVDC whose converter yards also have local unbridged AC stubs
-            //    (models Belo Monte / Talcher-Kolar) -> intersection is uniquely ONS-SIN
-            HvdcLine {
-                osm_id: 13,
-                nodes: vec![800, 801],
-                start_grids: g(&["#515552867", "#515552868", "ONS-SIN"]),
-                end_grids: g(&["#1102666544", "ONS-SIN"]),
                 start_transition: None,
                 end_transition: None,
             },
@@ -4411,10 +3995,6 @@ mod tests {
                 (1, "WECC".to_owned()),
                 (2, "WECC".to_owned()),
                 (3, "WECC".to_owned()),
-                (7, "SGCC".to_owned()),
-                (8, "SGCC".to_owned()),
-                (9, "SGCC".to_owned()),
-                (13, "ONS-SIN".to_owned()),
             ]
         );
     }

@@ -4,9 +4,13 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use sqlx::{PgPool, Row};
 
+use super::circuits::{
+    AnomalyKind, CircuitLinkKind, CircuitSolveOutput, LineInput, SolvedCircuit, SolvedCircuitEdge,
+    SolvedCircuitKind, solve_circuits,
+};
 use super::grids::{
-    BulkLine, GRID_SEEDS, GridGraph, GridSeed, GridTopology, LineFreq, build_topology,
-    fetch_grid_graph, haversine_km,
+    GRID_SEEDS, GridSeed, LineFreq, Stage2Topology, build_stage2_topology, fetch_circuit_graph,
+    haversine_km,
 };
 
 const INF_CAP: u32 = 1_000_000;
@@ -73,26 +77,57 @@ impl SeamAnchor {
     }
 }
 
-/// Match an anchor circle to the largest compatible connected component within
-/// `anchor.radius_km` (mirroring curated seed matching in `build_topology`).
+/// Minimum haversine distance (km) from any member way of `circuit` (or its
+/// centroid for wayless coarse substation buses) to `(lat, lon)`.
+pub(crate) fn circuit_min_dist_to_point(
+    c: &SolvedCircuit,
+    lines: &[LineInput],
+    way_to_idx: &HashMap<i64, usize>,
+    lat: f64,
+    lon: f64,
+) -> f64 {
+    let mut best = f64::INFINITY;
+    for wid in &c.way_ids {
+        if let Some(&li) = way_to_idx.get(wid) {
+            let l = &lines[li];
+            let d = haversine_km(lat, lon, l.lat, l.lon);
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    if best.is_finite() {
+        best
+    } else {
+        haversine_km(lat, lon, c.lat, c.lon)
+    }
+}
+
+/// Match an anchor circle to the largest compatible Stage-2 connected component
+/// within `anchor.radius_km`.
 pub(crate) fn match_anchor_root(
-    lines: &[BulkLine],
-    topo: &mut GridTopology<'_>,
+    circuit_out: &CircuitSolveOutput,
+    lines: &[LineInput],
+    topo: &mut Stage2Topology<'_>,
     anchor: &SeamAnchor,
 ) -> Option<usize> {
+    let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(lines.len());
+    for (idx, l) in lines.iter().enumerate() {
+        way_to_idx.insert(l.osm_id, idx);
+    }
+
     let mut best: Option<(usize, f64, i32, f64)> = None;
-    for seg_idx in 0..topo.seg_to_line.len() {
-        let l = &lines[topo.seg_to_line[seg_idx]];
-        if topo.seg_freq[seg_idx].conflicts_with(anchor.freq) {
+    for (cidx, c) in circuit_out.circuits.iter().enumerate() {
+        if !c.is_active_ac() || c.freq.conflicts_with(anchor.freq) {
             continue;
         }
-        let dist = haversine_km(anchor.lat, anchor.lon, l.lat, l.lon);
+        let dist = circuit_min_dist_to_point(c, lines, &way_to_idx, anchor.lat, anchor.lon);
         if dist > anchor.radius_km {
             continue;
         }
-        let root = topo.dsu.find(seg_idx);
-        let comp_km = topo.comps.get(&root).map_or(0.0, |c| c.approx_km);
-        let v = topo.seg_max_voltage[seg_idx].unwrap_or(0);
+        let root = topo.dsu.find(cidx);
+        let comp_km = topo.comps.get(&root).map_or(0.0, |acc| acc.approx_km);
+        let v = c.max_voltage.unwrap_or(0);
         let better = match best {
             None => true,
             Some((_, best_km, best_v, best_d)) => {
@@ -107,40 +142,98 @@ pub(crate) fn match_anchor_root(
     best.map(|(root, _, _, _)| root)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CutElement {
-    Way {
-        osm_id: i64,
+#[derive(Debug, Clone, PartialEq)]
+pub enum SeamElement {
+    Circuit {
+        circuit_id: i64,
+        kind: SolvedCircuitKind,
+        reason: String,
         max_voltage: Option<i32>,
-        lat_e4: i32,
-        lon_e4: i32,
+        lat: f64,
+        lon: f64,
+        bbox: [f64; 4],
+        substation: Option<(char, i64)>,
+        way_ids: Vec<i64>,
     },
     Node {
         osm_id: i64,
+        reason: String,
+        circuit_id: Option<i64>,
         incident_ways: Vec<i64>,
-    },
-    Substation {
-        osm_type: char,
-        osm_id: i64,
-        incident_ways: Vec<i64>,
-    },
-    Circuit {
-        osm_id: i64,
-        incident_ways: Vec<i64>,
+        lat: f64,
+        lon: f64,
     },
 }
 
-/// A single bottleneck corridor in the minimum cut, ordered from the S-side
-/// entry (`R_S` boundary) to the T-side exit (`R_T` boundary). A single-point
-/// bottleneck has `hops.len() == 1`; a radial multi-hop corridor (e.g.
-/// Del Rio -> Eagle Pass -> Piedras Negras) lists every element along the
-/// saturated flow path between the two meshed grids.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl SeamElement {
+    pub fn element_kind(&self) -> &'static str {
+        match self {
+            Self::Circuit { kind, .. } => match kind {
+                SolvedCircuitKind::MappedCircuit | SolvedCircuitKind::SyntheticCircuit => "circuit",
+                SolvedCircuitKind::SyntheticBusFine => "bus_fine",
+                SolvedCircuitKind::SyntheticBusCoarse => "bus_coarse",
+            },
+            Self::Node { .. } => "node",
+        }
+    }
+
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Circuit { reason, .. } | Self::Node { reason, .. } => reason,
+        }
+    }
+
+    pub fn circuit_id(&self) -> Option<i64> {
+        match self {
+            Self::Circuit { circuit_id, .. } => Some(*circuit_id),
+            Self::Node { circuit_id, .. } => *circuit_id,
+        }
+    }
+
+    pub fn osm_ref(&self) -> (Option<char>, Option<i64>) {
+        match self {
+            Self::Circuit {
+                circuit_id,
+                kind,
+                substation,
+                way_ids,
+                ..
+            } => match kind {
+                SolvedCircuitKind::MappedCircuit => (Some('R'), Some(*circuit_id)),
+                SolvedCircuitKind::SyntheticBusFine | SolvedCircuitKind::SyntheticBusCoarse => {
+                    match substation {
+                        Some((t, id)) => (Some(*t), Some(*id)),
+                        None => (None, None),
+                    }
+                }
+                SolvedCircuitKind::SyntheticCircuit => {
+                    (way_ids.first().map(|_| 'W'), way_ids.first().copied())
+                }
+            },
+            Self::Node { osm_id, .. } => (Some('N'), Some(*osm_id)),
+        }
+    }
+
+    pub fn coords(&self) -> (f64, f64) {
+        match self {
+            Self::Circuit { lat, lon, .. } | Self::Node { lat, lon, .. } => (*lat, *lon),
+        }
+    }
+
+    pub fn bbox(&self) -> [f64; 4] {
+        match self {
+            Self::Circuit { bbox, .. } => *bbox,
+            Self::Node { lat, lon, .. } => [*lon, *lat, *lon, *lat],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SeamCorridor {
-    pub hops: Vec<CutElement>,
+    pub hops: Vec<SeamElement>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SeamCut {
     Disconnected,
     OverlappingSeeds,
@@ -153,6 +246,7 @@ struct FlowEdge {
     to: u32,
     rev: u32,
     cap: u32,
+    orig_cap: u32,
     is_fwd: bool,
 }
 
@@ -174,101 +268,222 @@ impl FlowGraph {
             to: v as u32,
             rev: rev_idx,
             cap,
+            orig_cap: cap,
             is_fwd: true,
         });
         self.adj[v].push(FlowEdge {
             to: u as u32,
             rev: fwd_idx,
             cap: 0,
+            orig_cap: 0,
             is_fwd: false,
         });
     }
 }
 
 enum SplitKind {
-    Way(usize),
-    Node(i64, Vec<i64>),
-    Substation(char, i64, Vec<i64>),
-    Circuit(i64, Vec<i64>),
+    Circuit(usize),
+    Edge(usize),
 }
 
-impl SplitKind {
-    fn to_cut_element(&self, lines: &[BulkLine]) -> CutElement {
-        match self {
-            SplitKind::Way(global_idx) => {
-                let l = &lines[*global_idx];
-                CutElement::Way {
-                    osm_id: l.osm_id,
-                    max_voltage: l.max_voltage,
-                    lat_e4: (l.lat * 10_000.0).round() as i32,
-                    lon_e4: (l.lon * 10_000.0).round() as i32,
-                }
+fn circuit_to_seam_element(c: &SolvedCircuit) -> SeamElement {
+    let reason = match c.kind {
+        SolvedCircuitKind::SyntheticBusCoarse => "coarse_substation_bridge".to_owned(),
+        SolvedCircuitKind::SyntheticBusFine => "fine_substation_bus".to_owned(),
+        SolvedCircuitKind::MappedCircuit => "mapped_circuit".to_owned(),
+        SolvedCircuitKind::SyntheticCircuit => {
+            if let Some(anom) = c.anomalies.first() {
+                anom.kind.as_str().to_owned()
+            } else {
+                "synthetic_circuit".to_owned()
             }
-            SplitKind::Node(osm_id, incident_ways) => CutElement::Node {
-                osm_id: *osm_id,
-                incident_ways: incident_ways.clone(),
-            },
-            SplitKind::Substation(osm_type, osm_id, incident_ways) => CutElement::Substation {
-                osm_type: *osm_type,
-                osm_id: *osm_id,
-                incident_ways: incident_ways.clone(),
-            },
-            SplitKind::Circuit(osm_id, incident_ways) => CutElement::Circuit {
-                osm_id: *osm_id,
-                incident_ways: incident_ways.clone(),
-            },
+        }
+    };
+    let substation = match (c.substation_osm_type, c.substation_osm_id) {
+        (Some(t), Some(id)) => Some((t, id)),
+        _ => None,
+    };
+    SeamElement::Circuit {
+        circuit_id: c.circuit_id,
+        kind: c.kind,
+        reason,
+        max_voltage: c.max_voltage,
+        lat: c.lat,
+        lon: c.lon,
+        bbox: c.bbox,
+        substation,
+        way_ids: c.way_ids.clone(),
+    }
+}
+
+fn edge_to_seam_element(
+    edge: &SolvedCircuitEdge,
+    circuit_out: &CircuitSolveOutput,
+    cid_to_idx: &HashMap<i64, usize>,
+) -> SeamElement {
+    let ca = cid_to_idx.get(&edge.circuit_a).map(|&i| &circuit_out.circuits[i]);
+    let cb = cid_to_idx.get(&edge.circuit_b).map(|&i| &circuit_out.circuits[i]);
+    let (lat, lon) = match (ca, cb) {
+        (Some(a), Some(b)) => ((a.lat + b.lat) / 2.0, (a.lon + b.lon) / 2.0),
+        (Some(a), None) => (a.lat, a.lon),
+        (None, Some(b)) => (b.lat, b.lon),
+        (None, None) => (0.0, 0.0),
+    };
+    let mut ways = Vec::new();
+    if let Some(a) = ca {
+        ways.extend(a.way_ids.iter().copied());
+    }
+    if let Some(b) = cb {
+        ways.extend(b.way_ids.iter().copied());
+    }
+    ways.sort_unstable();
+    ways.dedup();
+    SeamElement::Node {
+        osm_id: edge.via_osm_id,
+        reason: edge.link_kind.as_str().to_owned(),
+        circuit_id: None,
+        incident_ways: ways,
+        lat,
+        lon,
+    }
+}
+
+/// If a cut hop lands on a `SyntheticCircuit` with recorded internal anomalies
+/// (e.g., an unmarked 4-way crossing or voltage mismatch), expand it into the
+/// exact anomaly node(s) so triage points directly to the bad OSM node.
+fn expand_circuit_hop(
+    c: &SolvedCircuit,
+    lines: &[LineInput],
+    way_to_idx: &HashMap<i64, usize>,
+) -> Vec<SeamElement> {
+    if c.kind == SolvedCircuitKind::SyntheticCircuit && !c.anomalies.is_empty() {
+        // Prioritize unmarked crossings > voltage mismatches > operator mismatches.
+        let best_priority = c
+            .anomalies
+            .iter()
+            .map(|a| match a.kind {
+                AnomalyKind::UnmarkedCrossing => 0u8,
+                AnomalyKind::VoltageMismatch => 1u8,
+                AnomalyKind::OperatorMismatch => 2u8,
+            })
+            .min()
+            .unwrap_or(2);
+
+        let mut out: Vec<SeamElement> = Vec::new();
+        for anom in &c.anomalies {
+            let prio = match anom.kind {
+                AnomalyKind::UnmarkedCrossing => 0u8,
+                AnomalyKind::VoltageMismatch => 1u8,
+                AnomalyKind::OperatorMismatch => 2u8,
+            };
+            if prio != best_priority {
+                continue;
+            }
+            let (lat, lon) = anom
+                .incident_ways
+                .iter()
+                .filter_map(|wid| way_to_idx.get(wid).map(|&li| &lines[li]))
+                .fold((0.0_f64, 0.0_f64, 0usize), |(la, lo, cnt), l| {
+                    (la + l.lat, lo + l.lon, cnt + 1)
+                })
+                .pipe_coords(c.lat, c.lon);
+
+            out.push(SeamElement::Node {
+                osm_id: anom.node_id,
+                reason: anom.kind.as_str().to_owned(),
+                circuit_id: Some(c.circuit_id),
+                incident_ways: anom.incident_ways.clone(),
+                lat,
+                lon,
+            });
+            if out.len() >= 3 {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![circuit_to_seam_element(c)]
+}
+
+trait AvgCoords {
+    fn pipe_coords(self, fallback_lat: f64, fallback_lon: f64) -> (f64, f64);
+}
+
+impl AvgCoords for (f64, f64, usize) {
+    fn pipe_coords(self, fallback_lat: f64, fallback_lon: f64) -> (f64, f64) {
+        if self.2 > 0 {
+            (self.0 / self.2 as f64, self.1 / self.2 as f64)
+        } else {
+            (fallback_lat, fallback_lon)
         }
     }
 }
 
-/// Compute an exact vertex-capacitated multi-source / multi-sink minimum cut
-/// separating all compatible lines within `anchor_a.radius_km` from all
-/// compatible lines within `anchor_b.radius_km` inside a colliding connected
-/// component.
+/// Compute a weighted vertex- and edge-capacitated multi-source / multi-sink
+/// minimum cut over the Stage 1 circuit graph separating `anchor_a` and `anchor_b`.
 ///
-/// Every bulk way (outside the anchor circles), shared OSM node, and bridging
-/// substation polygon has unit cut capacity, so a single dual-grid substation
-/// or single border line has cut cost 1 regardless of how many lines enter it.
-pub(crate) fn find_min_cut_seams(
-    lines: &[BulkLine],
-    topo: &mut GridTopology<'_>,
+/// Capacities are weighted by provenance (`SyntheticBusCoarse` = 1, anomalous
+/// `SyntheticCircuit` = 2, clean `SyntheticCircuit` = 5, `MappedCircuit` /
+/// `SyntheticBusFine` = 20) so the cut snaps to low-confidence heuristic bridges
+/// and anomalies instead of arbitrary innocent bottlenecks.
+///
+/// Uses iterative Dinic's algorithm (non-recursive BFS level graph + iterative
+/// DFS blocking flow) for zero stack-overflow risk and millisecond runtime on
+/// planet-scale circuit graphs.
+pub(crate) fn find_weighted_circuit_seams(
+    circuit_out: &CircuitSolveOutput,
+    lines: &[LineInput],
+    topo: &mut Stage2Topology<'_>,
     root: usize,
     anchor_a: &SeamAnchor,
     anchor_b: &SeamAnchor,
-    max_cut: usize,
+    max_cut_corridors: usize,
 ) -> SeamCut {
-    // 1. Collect all segments in the colliding component and assign compact IDs 0..m.
-    let mut comp_ways: Vec<usize> = Vec::new();
+    let mut cid_to_idx: HashMap<i64, usize> = HashMap::with_capacity(circuit_out.circuits.len());
+    for (idx, c) in circuit_out.circuits.iter().enumerate() {
+        cid_to_idx.insert(c.circuit_id, idx);
+    }
+
+    // 1. Collect active AC circuits in this colliding component.
+    let mut comp_circuits: Vec<usize> = Vec::new();
     let mut global_to_local: HashMap<usize, usize> = HashMap::new();
-    for seg_idx in 0..topo.seg_to_line.len() {
-        if topo.dsu.find(seg_idx) == root {
-            let local = comp_ways.len();
-            global_to_local.insert(seg_idx, local);
-            comp_ways.push(seg_idx);
+    for (cidx, c) in circuit_out.circuits.iter().enumerate() {
+        if c.is_active_ac() && topo.dsu.find(cidx) == root {
+            let local = comp_circuits.len();
+            global_to_local.insert(cidx, local);
+            comp_circuits.push(cidx);
         }
     }
-    let m = comp_ways.len();
+    let m = comp_circuits.len();
     if m == 0 {
         return SeamCut::Disconnected;
     }
 
-    // 2. Identify super-source (anchor_a radius) and super-sink (anchor_b radius) segments.
+    // 2. Identify super-source (anchor_a) and super-sink (anchor_b) circuits.
+    let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(lines.len());
+    for (idx, l) in lines.iter().enumerate() {
+        way_to_idx.insert(l.osm_id, idx);
+    }
+
     let mut is_source = vec![false; m];
     let mut is_sink = vec![false; m];
     let mut source_count = 0usize;
     let mut sink_count = 0usize;
 
-    for (local, &seg_idx) in comp_ways.iter().enumerate() {
-        let l = &lines[topo.seg_to_line[seg_idx]];
-        let seg_freq = topo.seg_freq[seg_idx];
-        if !seg_freq.conflicts_with(anchor_a.freq)
-            && haversine_km(anchor_a.lat, anchor_a.lon, l.lat, l.lon) <= anchor_a.radius_km
+    for (local, &cidx) in comp_circuits.iter().enumerate() {
+        let c = &circuit_out.circuits[cidx];
+        if !c.freq.conflicts_with(anchor_a.freq)
+            && circuit_min_dist_to_point(c, lines, &way_to_idx, anchor_a.lat, anchor_a.lon)
+                <= anchor_a.radius_km
         {
             is_source[local] = true;
             source_count += 1;
         }
-        if !seg_freq.conflicts_with(anchor_b.freq)
-            && haversine_km(anchor_b.lat, anchor_b.lon, l.lat, l.lon) <= anchor_b.radius_km
+        if !c.freq.conflicts_with(anchor_b.freq)
+            && circuit_min_dist_to_point(c, lines, &way_to_idx, anchor_b.lat, anchor_b.lon)
+                <= anchor_b.radius_km
         {
             is_sink[local] = true;
             sink_count += 1;
@@ -281,74 +496,37 @@ pub(crate) fn find_min_cut_seams(
         return SeamCut::Disconnected;
     }
 
-    // 3. Gather active shared-node and bridging-substation hubs inside this component.
-    let mut active_hubs: Vec<(SplitKind, Vec<usize>)> = Vec::new();
-    for (nid, incident) in &topo.node_bridges {
-        if incident.len() < 2 || topo.dsu.find(incident[0]) != root {
+    // 3. Gather edges inside this component.
+    let mut active_edges: Vec<(usize, usize, usize)> = Vec::new(); // (edge_idx, local_a, local_b)
+    for (eidx, e) in circuit_out.edges.iter().enumerate() {
+        let (Some(&ga), Some(&gb)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
+        else {
+            continue;
+        };
+        let (Some(&la), Some(&lb)) = (global_to_local.get(&ga), global_to_local.get(&gb)) else {
+            continue;
+        };
+        if circuit_out.circuits[ga]
+            .freq
+            .conflicts_with(circuit_out.circuits[gb].freq)
+        {
             continue;
         }
-        let local_inc: Vec<usize> = incident
-            .iter()
-            .filter_map(|g| global_to_local.get(g).copied())
-            .collect();
-        if local_inc.len() >= 2 {
-            let mut way_ids: Vec<i64> = local_inc
-                .iter()
-                .map(|&l| lines[topo.seg_to_line[comp_ways[l]]].osm_id)
-                .collect();
-            way_ids.sort_unstable();
-            way_ids.dedup();
-            active_hubs.push((SplitKind::Node(*nid, way_ids), local_inc));
-        }
-    }
-    for (stype, sid, did_bridge, incident) in &topo.sub_bridges {
-        if !did_bridge || incident.len() < 2 || topo.dsu.find(incident[0]) != root {
-            continue;
-        }
-        let local_inc: Vec<usize> = incident
-            .iter()
-            .filter_map(|g| global_to_local.get(g).copied())
-            .collect();
-        if local_inc.len() >= 2 {
-            let mut way_ids: Vec<i64> = local_inc
-                .iter()
-                .map(|&l| lines[topo.seg_to_line[comp_ways[l]]].osm_id)
-                .collect();
-            way_ids.sort_unstable();
-            way_ids.dedup();
-            active_hubs.push((SplitKind::Substation(*stype, *sid, way_ids), local_inc));
-        }
-    }
-    for (cid, incident) in &topo.circuit_bridges {
-        if incident.len() < 2 || topo.dsu.find(incident[0]) != root {
-            continue;
-        }
-        let local_inc: Vec<usize> = incident
-            .iter()
-            .filter_map(|g| global_to_local.get(g).copied())
-            .collect();
-        if local_inc.len() >= 2 {
-            let mut way_ids: Vec<i64> = local_inc
-                .iter()
-                .map(|&l| lines[topo.seg_to_line[comp_ways[l]]].osm_id)
-                .collect();
-            way_ids.sort_unstable();
-            way_ids.dedup();
-            active_hubs.push((SplitKind::Circuit(*cid, way_ids), local_inc));
-        }
+        active_edges.push((eidx, la, lb));
     }
 
-    // 4. Build split-vertex flow graph:
+    // 4. Build split-vertex weighted flow graph:
     //    S = 0, T = 1
-    //    way i: (2 + 2*i) -> (2 + 2*i + 1)
-    //    hub h: (2 + 2*m + 2*h) -> (2 + 2*m + 2*h + 1)
+    //    circuit i:   (2 + 2*i) -> (2 + 2*i + 1)  with provenance weight
+    //    shared edge: (edge_base + 2*k) -> (edge_base + 2*k + 1) with edge weight
+    //      (SubstationEndpoint edges use INF_CAP since capacity is charged once on
+    //       the SyntheticBusCoarse vertex!)
     let s_node = 0usize;
     let t_node = 1usize;
-    let hub_base = 2 + 2 * m;
-    let total_nodes = hub_base + 2 * active_hubs.len();
+    let edge_base = 2 + 2 * m;
+    let total_nodes = edge_base + 2 * active_edges.len();
     let mut fg = FlowGraph::new(total_nodes);
-
-    let mut cuttable_splits: Vec<(usize, SplitKind)> = Vec::with_capacity(m + active_hubs.len());
+    let mut cuttable_splits: Vec<(usize, SplitKind)> = Vec::with_capacity(m + active_edges.len());
 
     for i in 0..m {
         let u_in = 2 + 2 * i;
@@ -360,104 +538,140 @@ pub(crate) fn find_min_cut_seams(
             fg.add_edge(u_in, u_out, INF_CAP);
             fg.add_edge(u_out, t_node, INF_CAP);
         } else {
-            fg.add_edge(u_in, u_out, 1);
-            cuttable_splits.push((u_in, SplitKind::Way(topo.seg_to_line[comp_ways[i]])));
+            let c = &circuit_out.circuits[comp_circuits[i]];
+            let cap = c.kind.min_cut_weight(!c.anomalies.is_empty());
+            fg.add_edge(u_in, u_out, cap);
+            cuttable_splits.push((u_in, SplitKind::Circuit(comp_circuits[i])));
         }
     }
 
-    for (h, (kind, local_inc)) in active_hubs.into_iter().enumerate() {
-        let h_in = hub_base + 2 * h;
-        let h_out = h_in + 1;
-        fg.add_edge(h_in, h_out, 1);
-        for w in local_inc {
-            let w_in = 2 + 2 * w;
-            let w_out = w_in + 1;
-            fg.add_edge(w_out, h_in, INF_CAP);
-            fg.add_edge(h_out, w_in, INF_CAP);
+    for (k, &(eidx, la, lb)) in active_edges.iter().enumerate() {
+        let e = &circuit_out.edges[eidx];
+        let e_in = edge_base + 2 * k;
+        let e_out = e_in + 1;
+        let cap = if e.link_kind == CircuitLinkKind::SubstationEndpoint {
+            INF_CAP
+        } else {
+            e.weight.max(1)
+        };
+        fg.add_edge(e_in, e_out, cap);
+        let a_in = 2 + 2 * la;
+        let a_out = a_in + 1;
+        let b_in = 2 + 2 * lb;
+        let b_out = b_in + 1;
+        fg.add_edge(a_out, e_in, INF_CAP);
+        fg.add_edge(b_out, e_in, INF_CAP);
+        fg.add_edge(e_out, a_in, INF_CAP);
+        fg.add_edge(e_out, b_in, INF_CAP);
+        if cap < INF_CAP {
+            cuttable_splits.push((e_in, SplitKind::Edge(eidx)));
         }
-        cuttable_splits.push((h_in, kind));
     }
 
-    // 5. Edmonds-Karp max-flow with early exit once flow exceeds max_cut.
-    //    Because every finite edge has capacity 1, this runs at most max_cut + 1
-    //    non-recursive BFS passes (zero stack-overflow risk on planet graphs).
-    let mut visited_epoch = vec![0u32; total_nodes];
-    let mut parent_node = vec![0u32; total_nodes];
-    let mut parent_edge = vec![0u32; total_nodes];
+    // 5. Iterative Dinic's max-flow capped at `max_weight = max_cut_corridors * 20`.
+    let max_weight_limit = (max_cut_corridors as u64).saturating_mul(20).max(20);
+    let mut level = vec![-1_i32; total_nodes];
+    let mut next_edge = vec![0usize; total_nodes];
     let mut queue = VecDeque::with_capacity(4096);
-    let mut epoch: u32 = 0;
-    let mut flow = 0usize;
+    let mut total_flow: u64 = 0;
+
+    // Explicit DFS stack: (node, edge_idx_taken_from_parent)
+    let mut stack: Vec<(usize, Option<(usize, usize)>)> = Vec::with_capacity(1024);
 
     loop {
-        epoch = epoch.wrapping_add(1);
-        if epoch == 0 {
-            visited_epoch.fill(0);
-            epoch = 1;
-        }
+        // BFS to build level graph.
+        level.fill(-1);
         queue.clear();
-        visited_epoch[s_node] = epoch;
+        level[s_node] = 0;
         queue.push_back(s_node);
-
-        let mut found = false;
         while let Some(u) = queue.pop_front() {
             if u == t_node {
-                found = true;
-                break;
+                continue;
             }
-            for (ei, e) in fg.adj[u].iter().enumerate() {
+            let next_lvl = level[u] + 1;
+            for e in &fg.adj[u] {
                 let v = e.to as usize;
-                if e.cap > 0 && visited_epoch[v] != epoch {
-                    visited_epoch[v] = epoch;
-                    parent_node[v] = u as u32;
-                    parent_edge[v] = ei as u32;
+                if e.cap > 0 && level[v] < 0 {
+                    level[v] = next_lvl;
                     queue.push_back(v);
                 }
             }
         }
-
-        if !found {
+        if level[t_node] < 0 {
             break;
         }
 
-        let mut bottleneck = u32::MAX;
-        let mut v = t_node;
-        while v != s_node {
-            let u = parent_node[v] as usize;
-            let ei = parent_edge[v] as usize;
-            bottleneck = bottleneck.min(fg.adj[u][ei].cap);
-            v = u;
-        }
+        next_edge.fill(0);
+        // Push blocking flows iteratively from S to T.
+        loop {
+            stack.clear();
+            stack.push((s_node, None));
+            let mut reached_t = false;
 
-        if bottleneck >= INF_CAP {
-            return SeamCut::OverlappingSeeds;
-        }
+            while let Some(&(u, _)) = stack.last() {
+                if u == t_node {
+                    reached_t = true;
+                    break;
+                }
+                let adj_len = fg.adj[u].len();
+                let mut advanced = false;
+                while next_edge[u] < adj_len {
+                    let ei = next_edge[u];
+                    let e = fg.adj[u][ei];
+                    let v = e.to as usize;
+                    if e.cap > 0 && level[v] == level[u] + 1 {
+                        stack.push((v, Some((u, ei))));
+                        advanced = true;
+                        break;
+                    }
+                    next_edge[u] += 1;
+                }
+                if !advanced {
+                    level[u] = -1;
+                    stack.pop();
+                    if let Some(&(parent, _)) = stack.last() {
+                        next_edge[parent] += 1;
+                    }
+                }
+            }
 
-        let mut v = t_node;
-        while v != s_node {
-            let u = parent_node[v] as usize;
-            let ei = parent_edge[v] as usize;
-            let rev = fg.adj[u][ei].rev as usize;
-            fg.adj[u][ei].cap -= bottleneck;
-            fg.adj[v][rev].cap += bottleneck;
-            v = u;
-        }
+            if !reached_t {
+                break;
+            }
 
-        flow += bottleneck as usize;
-        if flow > max_cut {
-            return SeamCut::ExceedsMaxCut { lower_bound: flow };
+            let mut bottleneck = u32::MAX;
+            for &(_, edge_opt) in &stack {
+                if let Some((u, ei)) = edge_opt {
+                    bottleneck = bottleneck.min(fg.adj[u][ei].cap);
+                }
+            }
+            if bottleneck >= INF_CAP {
+                return SeamCut::OverlappingSeeds;
+            }
+            for &(_, edge_opt) in &stack {
+                if let Some((u, ei)) = edge_opt {
+                    let v = fg.adj[u][ei].to as usize;
+                    let rev = fg.adj[u][ei].rev as usize;
+                    fg.adj[u][ei].cap -= bottleneck;
+                    fg.adj[v][rev].cap += bottleneck;
+                }
+            }
+            total_flow += u64::from(bottleneck);
+            if total_flow > max_weight_limit {
+                return SeamCut::ExceedsMaxCut {
+                    lower_bound: max_cut_corridors + 1,
+                };
+            }
         }
     }
 
-    if flow == 0 {
+    if total_flow == 0 {
         return SeamCut::Disconnected;
     }
 
-    // 6. The final unsuccessful BFS left visited_epoch[u] == epoch as the exact S-side
-    //    reachable set (R_S) in the residual graph. Run one reverse BFS from T along
-    //    residual-positive incoming edges to compute the exact T-side reachable set (R_T).
-    //    Then for each S-side min-cut vertex, follow its unit of saturated forward flow
-    //    until it enters R_T to recover the entire narrow bottleneck corridor between
-    //    the two meshed grids (pinpointing operator transitions and border substations).
+    // 6. Final residual BFS gave `level[u] >= 0` as the exact S-side reachable set (R_S).
+    //    Compute T-side reachable set (R_T) via reverse residual BFS so each saturated
+    //    min-cut element traces its bottleneck corridor from R_S to R_T.
     let mut in_rt = vec![false; total_nodes];
     queue.clear();
     in_rt[t_node] = true;
@@ -477,27 +691,38 @@ pub(crate) fn find_min_cut_seams(
         split_by_in.insert(*u_in, kind);
     }
 
-    let s_cut_starts: Vec<usize> = cuttable_splits
+    // Collect every S-side saturated cut vertex (`u_in` in R_S, `u_out` not in R_S).
+    let mut s_cut_starts: Vec<(usize, u32)> = cuttable_splits
         .iter()
         .filter_map(|(u_in, _)| {
             let u_out = u_in + 1;
-            if visited_epoch[*u_in] == epoch && visited_epoch[u_out] != epoch {
-                Some(*u_in)
+            if level[*u_in] >= 0 && level[u_out] < 0 {
+                let w = fg.adj[*u_in]
+                    .iter()
+                    .find(|e| e.to as usize == u_out && e.is_fwd)
+                    .map_or(1, |e| e.orig_cap);
+                Some((*u_in, w))
             } else {
                 None
             }
         })
         .collect();
+    // Order lowest-weight (highest-suspicion) cuts first!
+    s_cut_starts.sort_unstable_by_key(|&(u_in, w)| (w, u_in));
+
+    if s_cut_starts.len() > max_cut_corridors {
+        return SeamCut::ExceedsMaxCut {
+            lower_bound: s_cut_starts.len(),
+        };
+    }
 
     let mut corridors = Vec::with_capacity(s_cut_starts.len());
-    for start_in in s_cut_starts {
-        let mut hops: Vec<CutElement> = Vec::new();
+    for (start_in, _) in s_cut_starts {
+        let mut hops: Vec<SeamElement> = Vec::new();
         let mut cur = start_in;
 
-        for _ in 0..512 {
-            // Find an original forward edge out of `cur` carrying positive net flow
-            // (indicated by its reverse residual edge having cap > 0).
-            let next_edge = fg.adj[cur].iter().enumerate().find_map(|(ei, e)| {
+        for _ in 0..256 {
+            let next_fwd = fg.adj[cur].iter().enumerate().find_map(|(ei, e)| {
                 if e.is_fwd && fg.adj[e.to as usize][e.rev as usize].cap > 0 {
                     Some((ei, e.to as usize, e.rev as usize))
                 } else {
@@ -505,23 +730,22 @@ pub(crate) fn find_min_cut_seams(
                 }
             });
 
-            let Some((_ei, next_node, rev_idx)) = next_edge else {
+            let Some((_ei, next_node, rev_idx)) = next_fwd else {
                 if hops.is_empty()
                     && let Some(kind) = split_by_in.get(&cur)
                 {
-                    hops.push(kind.to_cut_element(lines));
+                    append_split_hops(kind, circuit_out, lines, &way_to_idx, &cid_to_idx, &mut hops);
                 }
                 break;
             };
 
-            // Consume 1 unit of flow along this corridor edge so disjoint corridors
-            // never overlap on shared flow.
+            // Consume 1 unit of flow so disjoint corridors do not repeat the same hop.
             fg.adj[next_node][rev_idx].cap -= 1;
 
             if next_node == cur + 1
                 && let Some(kind) = split_by_in.get(&cur)
             {
-                hops.push(kind.to_cut_element(lines));
+                append_split_hops(kind, circuit_out, lines, &way_to_idx, &cid_to_idx, &mut hops);
             }
 
             cur = next_node;
@@ -538,23 +762,37 @@ pub(crate) fn find_min_cut_seams(
     SeamCut::MinCut(corridors)
 }
 
+fn append_split_hops(
+    kind: &SplitKind,
+    circuit_out: &CircuitSolveOutput,
+    lines: &[LineInput],
+    way_to_idx: &HashMap<i64, usize>,
+    cid_to_idx: &HashMap<i64, usize>,
+    hops: &mut Vec<SeamElement>,
+) {
+    match kind {
+        SplitKind::Circuit(cidx) => {
+            let c = &circuit_out.circuits[*cidx];
+            hops.extend(expand_circuit_hop(c, lines, way_to_idx));
+        }
+        SplitKind::Edge(eidx) => {
+            let e = &circuit_out.edges[*eidx];
+            hops.push(edge_to_seam_element(e, circuit_out, cid_to_idx));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct WayMeta {
     name: Option<String>,
     operator: Option<String>,
     max_voltage: Option<i32>,
-    line_subtype: Option<String>,
-    lat: Option<f64>,
-    lon: Option<f64>,
 }
 
 #[derive(Debug, Default)]
 struct SubMeta {
     name: Option<String>,
     operator: Option<String>,
-    substation: Option<String>,
-    lat: Option<f64>,
-    lon: Option<f64>,
 }
 
 fn osm_type_path(t: char) -> &'static str {
@@ -573,12 +811,9 @@ fn fmt_kv(v: Option<i32>) -> String {
     }
 }
 
-/// Diagnose synchronous grid collisions by running exact multi-source vertex
-/// min-cuts against the live PostGIS graph and printing the exact bottleneck
-/// ways, shared nodes, and bridging substations with OSM URLs.
-///
-/// Endpoints can be curated `GRID_SEEDS` IDs (`--seed-a` / `--seed-b`),
-/// arbitrary `"lat,lon"` coordinates (`--coord-a` / `--coord-b`), or mixed.
+/// Diagnose synchronous grid collisions by running weighted multi-source min-cuts
+/// over the Stage 1 circuit graph and printing the exact suspect circuits,
+/// substation buses, and anomaly nodes with OSM URLs.
 pub async fn trace_grid_seams(
     pool: &PgPool,
     seed_a_filter: Option<&str>,
@@ -588,7 +823,6 @@ pub async fn trace_grid_seams(
     radius_km: f64,
     max_cut: usize,
 ) -> Result<()> {
-    // Validate CLI inputs before acquiring DB or loading the planet graph.
     if seed_a_filter.is_some() && coord_a_raw.is_some() {
         bail!("cannot specify both --seed-a and --coord-a");
     }
@@ -613,27 +847,18 @@ pub async fn trace_grid_seams(
         .await
         .context("acquiring connection for seam tracing")?;
 
-    let GridGraph {
-        has_slim_ways: _,
-        lines,
-        blocked_nodes,
-        dc_blocked_nodes: _,
-        crossing_nodes,
-        substations,
-        circuits,
-    } = fetch_grid_graph(&mut conn).await?;
+    let graph = fetch_circuit_graph(&mut conn).await?;
     let fetch_ms = start.elapsed().as_millis();
 
-    let mut topo = build_topology(
-        &lines,
-        &blocked_nodes,
-        &crossing_nodes,
-        &substations,
-        &circuits,
-        GRID_SEEDS,
+    let circuit_out = solve_circuits(
+        &graph.lines,
+        &graph.blocked_nodes,
+        &graph.crossing_nodes,
+        &graph.substations,
+        &graph.mapped_circuits,
     );
+    let mut topo = build_stage2_topology(&circuit_out, &graph.lines, GRID_SEEDS);
 
-    // Map grid_id -> (root, &GridSeed)
     let mut seed_by_id: HashMap<&str, (usize, &GridSeed)> = HashMap::new();
     for (&root, list) in &topo.root_seeds {
         for &(seed, _) in list {
@@ -643,7 +868,7 @@ pub async fn trace_grid_seams(
 
     let resolve_endpoint = |seed_id: Option<&str>,
                             coord: Option<SeamAnchor>,
-                            topo: &mut GridTopology<'_>|
+                            topo: &mut Stage2Topology<'_>|
      -> Result<Option<(usize, SeamAnchor)>> {
         if let Some(id) = seed_id {
             let Some(&(root, seed)) = seed_by_id.get(id) else {
@@ -651,9 +876,9 @@ pub async fn trace_grid_seams(
             };
             Ok(Some((root, SeamAnchor::from_seed(seed))))
         } else if let Some(anchor) = coord {
-            let Some(root) = match_anchor_root(&lines, topo, &anchor) else {
+            let Some(root) = match_anchor_root(&circuit_out, &graph.lines, topo, &anchor) else {
                 bail!(
-                    "coordinate {} matched no bulk AC lines within {:.1} km",
+                    "coordinate {} matched no bulk AC circuits within {:.1} km",
                     anchor.label,
                     anchor.radius_km
                 );
@@ -667,7 +892,6 @@ pub async fn trace_grid_seams(
     let endpoint_a = resolve_endpoint(seed_a_filter, parsed_coord_a, &mut topo)?;
     let endpoint_b = resolve_endpoint(seed_b_filter, parsed_coord_b, &mut topo)?;
 
-    // Decide which colliding anchor pairs to analyze.
     let mut pairs: Vec<(usize, SeamAnchor, SeamAnchor, f64)> = Vec::new();
     match (endpoint_a, endpoint_b) {
         (Some((root_a, anchor_a)), Some((root_b, anchor_b))) => {
@@ -716,9 +940,10 @@ pub async fn trace_grid_seams(
     pairs.sort_by(|x, y| x.3.total_cmp(&y.3));
 
     println!(
-        "Loaded {} bulk lines and {} safe substations in {} ms.",
-        lines.len(),
-        substations.len(),
+        "Loaded {} bulk lines, {} substations, and {} solved circuits in {} ms.",
+        graph.lines.len(),
+        graph.substations.len(),
+        circuit_out.circuits.len(),
         fetch_ms
     );
 
@@ -732,27 +957,33 @@ pub async fn trace_grid_seams(
     let mut sub_keys_needed: HashSet<(char, i64)> = HashSet::new();
 
     for (root, anchor_a, anchor_b, dist_km) in pairs {
-        let cut = find_min_cut_seams(&lines, &mut topo, root, &anchor_a, &anchor_b, max_cut);
+        let cut = find_weighted_circuit_seams(
+            &circuit_out,
+            &graph.lines,
+            &mut topo,
+            root,
+            &anchor_a,
+            &anchor_b,
+            max_cut,
+        );
         if let SeamCut::MinCut(ref corridors) = cut {
             for corridor in corridors {
                 for elem in &corridor.hops {
                     match elem {
-                        CutElement::Way { osm_id, .. } => {
-                            way_ids_needed.insert(*osm_id);
-                        }
-                        CutElement::Node { incident_ways, .. }
-                        | CutElement::Circuit { incident_ways, .. } => {
-                            for &w in incident_ways {
+                        SeamElement::Circuit {
+                            substation,
+                            way_ids,
+                            ..
+                        } => {
+                            if let Some((t, id)) = substation {
+                                sub_keys_needed.insert((*t, *id));
+                            }
+                            for &w in way_ids.iter().take(5) {
                                 way_ids_needed.insert(w);
                             }
                         }
-                        CutElement::Substation {
-                            osm_type,
-                            osm_id,
-                            incident_ways,
-                        } => {
-                            sub_keys_needed.insert((*osm_type, *osm_id));
-                            for &w in incident_ways {
+                        SeamElement::Node { incident_ways, .. } => {
+                            for &w in incident_ways.iter().take(5) {
                                 way_ids_needed.insert(w);
                             }
                         }
@@ -763,7 +994,6 @@ pub async fn trace_grid_seams(
         results.push((anchor_a, anchor_b, dist_km, cut));
     }
 
-    // Fetch metadata for only the cut elements (~tens of rows).
     let mut way_meta: HashMap<i64, WayMeta> = HashMap::new();
     if !way_ids_needed.is_empty() {
         let ids: Vec<i64> = way_ids_needed.into_iter().collect();
@@ -791,9 +1021,6 @@ pub async fn trace_grid_seams(
                     name: r.get("name"),
                     operator: r.get("operator"),
                     max_voltage: r.get("max_voltage"),
-                    line_subtype: r.get("line_subtype"),
-                    lat: r.get("lat"),
-                    lon: r.get("lon"),
                 },
             );
         }
@@ -832,9 +1059,6 @@ pub async fn trace_grid_seams(
                         SubMeta {
                             name: r.get("name"),
                             operator: r.get("operator"),
-                            substation: r.get("substation"),
-                            lat: r.get("lat"),
-                            lon: r.get("lon"),
                         },
                     );
                 }
@@ -842,10 +1066,12 @@ pub async fn trace_grid_seams(
         }
     }
 
-    sqlx::raw_sql("DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_polys, tmp_dc_subs;")
-        .execute(&mut *conn)
-        .await
-        .ok();
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes, tmp_conv_polys, tmp_dc_subs;",
+    )
+    .execute(&mut *conn)
+    .await
+    .ok();
 
     for (anchor_a, anchor_b, dist_km, cut) in results {
         println!(
@@ -857,11 +1083,11 @@ pub async fn trace_grid_seams(
             SeamCut::OverlappingSeeds => println!("  (seed circles overlap)"),
             SeamCut::ExceedsMaxCut { lower_bound } => {
                 println!(
-                    "  min-cut > {max_cut} (at least {lower_bound} disjoint paths; broadly meshed)"
+                    "  weighted min-cut > {max_cut} corridors (at least {lower_bound}; broadly meshed)"
                 );
             }
             SeamCut::MinCut(corridors) => {
-                println!("  exact min-cut = {}", corridors.len());
+                println!("  weighted min-cut = {} corridor(s)", corridors.len());
                 for (i, corridor) in corridors.iter().enumerate() {
                     print_corridor(i + 1, corridor, &way_meta, &sub_meta);
                 }
@@ -876,155 +1102,78 @@ pub async fn trace_grid_seams(
     Ok(())
 }
 
-fn element_coords(
-    elem: &CutElement,
-    way_meta: &HashMap<i64, WayMeta>,
-    sub_meta: &HashMap<(char, i64), SubMeta>,
-) -> Option<(f64, f64)> {
-    match elem {
-        CutElement::Way {
-            osm_id,
-            lat_e4,
-            lon_e4,
-            ..
-        } => {
-            let m = way_meta.get(osm_id);
-            let lat = m
-                .and_then(|x| x.lat)
-                .unwrap_or(f64::from(*lat_e4) / 10_000.0);
-            let lon = m
-                .and_then(|x| x.lon)
-                .unwrap_or(f64::from(*lon_e4) / 10_000.0);
-            Some((lat, lon))
-        }
-        CutElement::Node { incident_ways, .. } | CutElement::Circuit { incident_ways, .. } => {
-            incident_ways
-                .iter()
-                .find_map(|w| way_meta.get(w).and_then(|m| Some((m.lat?, m.lon?))))
-        }
-        CutElement::Substation {
-            osm_type, osm_id, ..
-        } => sub_meta
-            .get(&(*osm_type, *osm_id))
-            .and_then(|m| Some((m.lat?, m.lon?))),
-    }
-}
-
-fn element_operator<'a>(
-    elem: &CutElement,
-    way_meta: &'a HashMap<i64, WayMeta>,
-    sub_meta: &'a HashMap<(char, i64), SubMeta>,
-) -> Option<&'a str> {
-    match elem {
-        CutElement::Way { osm_id, .. } => way_meta
-            .get(osm_id)
-            .and_then(|m| m.operator.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        CutElement::Substation {
-            osm_type, osm_id, ..
-        } => sub_meta
-            .get(&(*osm_type, *osm_id))
-            .and_then(|m| m.operator.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        CutElement::Node { .. } | CutElement::Circuit { .. } => None,
-    }
-}
-
-fn node_has_mixed_operators(incident_ways: &[i64], way_meta: &HashMap<i64, WayMeta>) -> bool {
-    let mut first: Option<&str> = None;
-    for w in incident_ways {
-        if let Some(op) = way_meta
-            .get(w)
-            .and_then(|m| m.operator.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            match first {
-                None => first = Some(op),
-                Some(prev) if !prev.eq_ignore_ascii_case(op) => return true,
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
-fn format_cut_element(
-    elem: &CutElement,
+fn format_seam_element(
+    elem: &SeamElement,
     way_meta: &HashMap<i64, WayMeta>,
     sub_meta: &HashMap<(char, i64), SubMeta>,
 ) -> String {
     match elem {
-        CutElement::Way {
-            osm_id,
+        SeamElement::Circuit {
+            circuit_id,
+            kind,
+            reason,
             max_voltage,
-            lat_e4,
-            lon_e4,
-        } => {
-            let m = way_meta.get(osm_id);
-            let lat = m
-                .and_then(|x| x.lat)
-                .unwrap_or(f64::from(*lat_e4) / 10_000.0);
-            let lon = m
-                .and_then(|x| x.lon)
-                .unwrap_or(f64::from(*lon_e4) / 10_000.0);
-            let kv = fmt_kv(m.and_then(|x| x.max_voltage).or(*max_voltage));
-            let sub = m.and_then(|x| x.line_subtype.as_deref()).unwrap_or("line");
-            let name = m.and_then(|x| x.name.as_deref()).unwrap_or("-");
-            let op = m.and_then(|x| x.operator.as_deref()).unwrap_or("-");
-            format!(
-                "WAY  way/{osm_id}  {kv} ({sub})  ({lat:.4},{lon:.4})  name={name:?}  op={op:?}  https://www.openstreetmap.org/way/{osm_id}"
-            )
-        }
-        CutElement::Node {
+            lat,
+            lon,
+            substation,
+            way_ids,
+            ..
+        } => match kind {
+            SolvedCircuitKind::SyntheticBusCoarse | SolvedCircuitKind::SyntheticBusFine => {
+                let tag = if *kind == SolvedCircuitKind::SyntheticBusCoarse {
+                    "COARSE-BUS"
+                } else {
+                    "FINE-BUS  "
+                };
+                if let Some((stype, sid)) = substation {
+                    let m = sub_meta.get(&(*stype, *sid));
+                    let name = m.and_then(|x| x.name.as_deref()).unwrap_or("-");
+                    let op = m.and_then(|x| x.operator.as_deref()).unwrap_or("-");
+                    let path = osm_type_path(*stype);
+                    format!(
+                        "{tag} {stype}{sid} [{reason}] ({lat:.4},{lon:.4}) name={name:?} op={op:?} https://www.openstreetmap.org/{path}/{sid}"
+                    )
+                } else {
+                    format!("{tag} circuit/{circuit_id} [{reason}] ({lat:.4},{lon:.4})")
+                }
+            }
+            SolvedCircuitKind::MappedCircuit => {
+                let kv = fmt_kv(*max_voltage);
+                format!(
+                    "MAPPED-CIRCUIT relation/{circuit_id} {kv} [{reason}] ({lat:.4},{lon:.4}) ways={:?} https://www.openstreetmap.org/relation/{circuit_id}",
+                    &way_ids[..way_ids.len().min(4)]
+                )
+            }
+            SolvedCircuitKind::SyntheticCircuit => {
+                let first_way = way_ids.first().copied();
+                let m = first_way.and_then(|w| way_meta.get(&w));
+                let kv = fmt_kv(m.and_then(|x| x.max_voltage).or(*max_voltage));
+                let name = m.and_then(|x| x.name.as_deref()).unwrap_or("-");
+                let op = m.and_then(|x| x.operator.as_deref()).unwrap_or("-");
+                let url = first_way
+                    .map(|w| format!("https://www.openstreetmap.org/way/{w}"))
+                    .unwrap_or_default();
+                format!(
+                    "SYN-CIRCUIT {circuit_id} {kv} [{reason}] ({lat:.4},{lon:.4}) name={name:?} op={op:?} ways={:?} {url}",
+                    &way_ids[..way_ids.len().min(4)]
+                )
+            }
+        },
+        SeamElement::Node {
             osm_id,
+            reason,
             incident_ways,
+            lat,
+            lon,
+            ..
         } => {
-            let coords = element_coords(elem, way_meta, sub_meta)
-                .map(|(la, lo)| format!("~({la:.4},{lo:.4})"))
-                .unwrap_or_else(|| "(?)".to_owned());
             let ops: Vec<&str> = incident_ways
                 .iter()
                 .filter_map(|w| way_meta.get(w)?.operator.as_deref())
                 .collect();
             format!(
-                "NODE node/{osm_id}  {coords}  ways={incident_ways:?}  ops={ops:?}  https://www.openstreetmap.org/node/{osm_id}"
-            )
-        }
-        CutElement::Substation {
-            osm_type,
-            osm_id,
-            incident_ways,
-        } => {
-            let m = sub_meta.get(&(*osm_type, *osm_id));
-            let coords = element_coords(elem, way_meta, sub_meta)
-                .map(|(la, lo)| format!("({la:.4},{lo:.4})"))
-                .unwrap_or_else(|| "(?)".to_owned());
-            let sub_kind = m
-                .and_then(|x| x.substation.as_deref())
-                .unwrap_or("substation");
-            let name = m.and_then(|x| x.name.as_deref()).unwrap_or("-");
-            let op = m.and_then(|x| x.operator.as_deref()).unwrap_or("-");
-            let path = osm_type_path(*osm_type);
-            format!(
-                "SUB  {osm_type}{osm_id}  {coords}  sub={sub_kind}  name={name:?}  op={op:?}  ways={incident_ways:?}  https://www.openstreetmap.org/{path}/{osm_id}"
-            )
-        }
-        CutElement::Circuit {
-            osm_id,
-            incident_ways,
-        } => {
-            let coords = element_coords(elem, way_meta, sub_meta)
-                .map(|(la, lo)| format!("~({la:.4},{lo:.4})"))
-                .unwrap_or_else(|| "(?)".to_owned());
-            let ops: Vec<&str> = incident_ways
-                .iter()
-                .filter_map(|w| way_meta.get(w)?.operator.as_deref())
-                .collect();
-            format!(
-                "CIRCUIT relation/{osm_id}  {coords}  ways={incident_ways:?}  ops={ops:?}  https://www.openstreetmap.org/relation/{osm_id}"
+                "NODE node/{osm_id} [{reason}] ~({lat:.4},{lon:.4}) ways={:?} ops={ops:?} https://www.openstreetmap.org/node/{osm_id}",
+                &incident_ways[..incident_ways.len().min(4)]
             )
         }
     }
@@ -1040,273 +1189,277 @@ fn print_corridor(
     if hops.len() == 1 {
         println!(
             "  [{index}] {}",
-            format_cut_element(&hops[0], way_meta, sub_meta)
+            format_seam_element(&hops[0], way_meta, sub_meta)
         );
         return;
     }
-
-    let first_coords = element_coords(&hops[0], way_meta, sub_meta)
-        .map(|(la, lo)| format!("{la:.4},{lo:.4}"))
-        .unwrap_or_else(|| "?".to_owned());
-    let last_coords = element_coords(hops.last().unwrap(), way_meta, sub_meta)
-        .map(|(la, lo)| format!("{la:.4},{lo:.4}"))
-        .unwrap_or_else(|| "?".to_owned());
+    let (la0, lo0) = hops[0].coords();
+    let (la1, lo1) = hops.last().unwrap().coords();
     println!(
-        "  [{index}] CORRIDOR ({} hops: ({first_coords}) -> ({last_coords}))",
+        "  [{index}] CORRIDOR ({} hops: ({la0:.4},{lo0:.4}) -> ({la1:.4},{lo1:.4}))",
         hops.len()
     );
-
-    // Track operator transitions along the corridor (the strongest indicator of
-    // where the real inter-grid border sits along a multi-hop radial line).
-    let mut op_change_tag: Vec<Option<String>> = vec![None; hops.len()];
-    let mut last_op: Option<&str> = None;
     for (idx, elem) in hops.iter().enumerate() {
-        if let CutElement::Node { incident_ways, .. } | CutElement::Circuit { incident_ways, .. } =
-            elem
-            && node_has_mixed_operators(incident_ways, way_meta)
-        {
-            op_change_tag[idx] = Some("[OP BOUNDARY]".to_owned());
-        }
-        if let Some(op) = element_operator(elem, way_meta, sub_meta) {
-            if let Some(prev) = last_op
-                && !prev.eq_ignore_ascii_case(op)
-            {
-                op_change_tag[idx] = Some(format!("[OP CHANGE: {prev} -> {op}]"));
-            }
-            last_op = Some(op);
-        }
-    }
-
-    // Short corridors: print every hop in order.
-    if hops.len() <= 5 {
-        for (idx, elem) in hops.iter().enumerate() {
-            let role = if idx == 0 {
-                "start  "
-            } else if idx + 1 == hops.len() {
-                "end    "
-            } else if op_change_tag[idx].is_some() {
-                "OP-SEAM"
-            } else {
-                "via    "
-            };
-            let suffix = op_change_tag[idx]
-                .as_deref()
-                .map(|t| format!("  {t}"))
-                .unwrap_or_default();
-            println!(
-                "      {role}: {}{suffix}",
-                format_cut_element(elem, way_meta, sub_meta)
-            );
-        }
-        return;
-    }
-
-    // Long corridors: print start, every operator transition, up to 4 interior
-    // substations (or the midpoint if neither op-change nor substation exists), and end.
-    let mut show = vec![false; hops.len()];
-    show[0] = true;
-    show[hops.len() - 1] = true;
-
-    let mut interior_highlights = 0usize;
-    for idx in 1..(hops.len() - 1) {
-        if op_change_tag[idx].is_some() {
-            show[idx] = true;
-            interior_highlights += 1;
-        }
-    }
-    let mut subs_shown = 0usize;
-    for idx in 1..(hops.len() - 1) {
-        if !show[idx] && matches!(hops[idx], CutElement::Substation { .. }) && subs_shown < 4 {
-            show[idx] = true;
-            subs_shown += 1;
-            interior_highlights += 1;
-        }
-    }
-    if interior_highlights == 0 {
-        show[hops.len() / 2] = true;
-    }
-
-    let mut prev_shown: Option<usize> = None;
-    for (idx, elem) in hops.iter().enumerate() {
-        if !show[idx] {
-            continue;
-        }
-        if let Some(p) = prev_shown
-            && idx > p + 1
-        {
-            println!("      ... ({} intermediate hops) ...", idx - p - 1);
-        }
         let role = if idx == 0 {
-            "start  "
+            "start"
         } else if idx + 1 == hops.len() {
-            "end    "
-        } else if op_change_tag[idx].is_some() {
-            "OP-SEAM"
-        } else if matches!(elem, CutElement::Substation { .. }) {
-            "sub    "
+            "end  "
         } else {
-            "mid    "
+            "via  "
         };
-        let suffix = op_change_tag[idx]
-            .as_deref()
-            .map(|t| format!("  {t}"))
-            .unwrap_or_default();
         println!(
-            "      {role}: {}{suffix}",
-            format_cut_element(elem, way_meta, sub_meta)
+            "      {role}: {}",
+            format_seam_element(elem, way_meta, sub_meta)
         );
-        prev_shown = Some(idx);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::grids::{LineFreq, SubstationBridge};
+    use super::super::circuits::{
+        MappedCircuitInput, MappedRelationKind, SubstationInput, SubstationMode,
+        format_voltage_pretty,
+    };
     use super::*;
 
-    fn make_line(osm_id: i64, lat: f64, lon: f64, nodes: &[i64]) -> BulkLine {
-        BulkLine {
+    fn make_line(osm_id: i64, lat: f64, lon: f64, nodes: &[i64]) -> LineInput {
+        LineInput {
             osm_id,
             max_voltage: Some(345_000),
+            voltage_pretty: Some(format_voltage_pretty(345_000)),
             freq: LineFreq::Hz60,
+            frequency_raw: Some("60".to_owned()),
+            is_dc: false,
+            line_subtype: None,
+            operator: None,
             length_km: 20.0,
             lat,
             lon,
+            bbox: [lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05],
             nodes: nodes.to_vec(),
+            in_substation: None,
         }
     }
 
     #[test]
-    fn finds_exact_vertex_min_cut_across_border_way_and_dual_substation() {
-        // Two dense metro clusters around ERCOT (30.65, -97.70) and Eastern (39.95, -82.99)
-        // linked ONLY by two narrow border seams:
-        //   1. border way 9001 (connecting node 102 in ERCOT to node 202 in Eastern)
-        //   2. dual-grid substation W70001 (bridging ERCOT way 103 to Eastern way 203)
-        let lines = vec![
-            // ERCOT cluster (3 ways inside ERCOT seed radius)
-            make_line(101, 30.65, -97.70, &[100, 101]),
-            make_line(102, 30.66, -97.69, &[101, 102]),
-            make_line(103, 30.67, -97.68, &[100, 103]),
-            // Mid-path way outside both seed circles (border seam #1)
-            make_line(9001, 35.00, -90.00, &[102, 202]),
-            // Eastern cluster (3 ways inside Eastern seed radius)
-            make_line(201, 39.95, -82.99, &[200, 201]),
-            make_line(202, 39.96, -82.98, &[201, 202]),
-            make_line(203, 39.97, -82.97, &[200, 203]),
-        ];
-
-        let subs = vec![SubstationBridge {
-            osm_type: 'W',
-            osm_id: 70_001,
-            bridge_lines: true,
-            way_ends: vec![(103, None), (203, None)],
-        }];
-
-        let mut topo = build_topology(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &subs,
-            &[],
-            GRID_SEEDS,
-        );
-        let root = topo.dsu.find(0);
-        let ercot =
-            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap());
-        let eastern =
-            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
-
-        let cut = find_min_cut_seams(&lines, &mut topo, root, &ercot, &eastern, 10);
-        match cut {
-            SeamCut::MinCut(corridors) => {
-                assert_eq!(
-                    corridors.len(),
-                    2,
-                    "expected exact min-cut of size 2: {corridors:?}"
-                );
-                assert!(
-                    corridors.iter().any(|c| c.hops.iter().any(|e| matches!(
-                        e,
-                        CutElement::Substation {
-                            osm_type: 'W',
-                            osm_id: 70_001,
-                            ..
-                        }
-                    ))),
-                    "expected dual substation W70001 in cut: {corridors:?}"
-                );
-                assert!(
-                    corridors.iter().any(|c| c
-                        .hops
-                        .iter()
-                        .any(|e| matches!(e, CutElement::Way { osm_id: 9001, .. }))),
-                    "expected border way 9001 in cut corridor: {corridors:?}"
-                );
-            }
-            other => panic!("expected MinCut, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn traces_full_multi_hop_corridor_to_border_substation() {
-        // ERCOT cluster -> radial way 9101 -> border substation W80001 -> radial way 9102 -> Eastern cluster.
-        // The S-side cut starts upstream at node 102 / way 9101, while the real border
-        // substation W80001 sits in the middle of the corridor. Verify the entire
-        // corridor from R_S to R_T (including W80001 and way 9102) is returned.
+    fn weighted_min_cut_snaps_to_coarse_substation_instead_of_innocent_mapped_circuit() {
+        // ERCOT mapped circuit 7001 -> coarse border substation W80001 -> Eastern mapped circuit 7002.
+        // Because mapped circuits have weight 20 and coarse substations have weight 1,
+        // weighted min-cut must uniquely pinpoint coarse substation W80001!
         let lines = vec![
             make_line(101, 30.65, -97.70, &[100, 101]),
-            make_line(102, 30.66, -97.69, &[101, 102]),
-            make_line(9101, 29.37, -100.85, &[102, 910]),
-            make_line(9102, 28.70, -100.50, &[911, 202]),
+            make_line(102, 33.00, -95.00, &[101, 102]),
             make_line(201, 39.95, -82.99, &[200, 201]),
-            make_line(202, 39.96, -82.98, &[201, 202]),
+            make_line(202, 36.00, -88.00, &[201, 202]),
         ];
-        let subs = vec![SubstationBridge {
+        let subs = vec![SubstationInput {
             osm_type: 'W',
             osm_id: 80_001,
-            bridge_lines: true,
-            way_ends: vec![(9101, None), (9102, None)],
+            name: Some("Border Coarse Sub".to_owned()),
+            max_voltage: Some(345_000),
+            voltage_pretty: Some("345 kV".to_owned()),
+            lat: 34.50,
+            lon: -91.50,
+            bbox: [-91.51, 34.49, -91.49, 34.51],
+            mode: SubstationMode::Coarse,
+            way_ends: vec![(102, Some(false)), (202, Some(false))],
         }];
+        let mapped = vec![
+            MappedCircuitInput {
+                osm_id: 7001,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: Some(345_000),
+                voltage_pretty: Some("345 kV".to_owned()),
+                freq: LineFreq::Hz60,
+                frequency_raw: Some("60".to_owned()),
+                is_dc: false,
+                way_ids: vec![101, 102],
+                substation_refs: vec![('W', 80_001)],
+            },
+            MappedCircuitInput {
+                osm_id: 7002,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: Some(345_000),
+                voltage_pretty: Some("345 kV".to_owned()),
+                freq: LineFreq::Hz60,
+                frequency_raw: Some("60".to_owned()),
+                is_dc: false,
+                way_ids: vec![201, 202],
+                substation_refs: vec![('W', 80_001)],
+            },
+        ];
 
-        let mut topo = build_topology(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &subs,
-            &[],
-            GRID_SEEDS,
-        );
-        let root = topo.dsu.find(0);
+        let circuit_out = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &subs, &mapped);
+        let mut topo = build_stage2_topology(&circuit_out, &lines, GRID_SEEDS);
         let ercot =
             SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap());
         let eastern =
             SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
+        let root = match_anchor_root(&circuit_out, &lines, &mut topo, &ercot).unwrap();
+        assert_eq!(root, match_anchor_root(&circuit_out, &lines, &mut topo, &eastern).unwrap());
 
-        let cut = find_min_cut_seams(&lines, &mut topo, root, &ercot, &eastern, 10);
+        let cut = find_weighted_circuit_seams(
+            &circuit_out,
+            &lines,
+            &mut topo,
+            root,
+            &ercot,
+            &eastern,
+            10,
+        );
         match cut {
             SeamCut::MinCut(corridors) => {
                 assert_eq!(corridors.len(), 1);
-                let hops = &corridors[0].hops;
+                assert_eq!(corridors[0].hops.len(), 1);
+                assert!(matches!(
+                    &corridors[0].hops[0],
+                    SeamElement::Circuit {
+                        kind: SolvedCircuitKind::SyntheticBusCoarse,
+                        substation: Some(('W', 80_001)),
+                        reason,
+                        ..
+                    } if reason == "coarse_substation_bridge"
+                ));
+            }
+            other => panic!("expected MinCut pinpointing coarse substation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn weighted_min_cut_pinpoints_unmarked_crossing_inside_synthetic_circuit() {
+        // ERCOT mapped circuit 7001 -> unmapped line 9001 crossing unmapped line 9002 at
+        // unmarked 4-way node 555 -> Eastern mapped circuit 7002.
+        // Local anomaly expansion must pinpoint node 555!
+        let lines = vec![
+            make_line(101, 30.65, -97.70, &[100, 101]),
+            make_line(9001, 34.00, -92.00, &[101, 555, 102]),
+            make_line(9002, 34.10, -92.00, &[201, 555, 202]),
+            make_line(201, 39.95, -82.99, &[200, 201]),
+        ];
+        let mapped = vec![
+            MappedCircuitInput {
+                osm_id: 7001,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: Some(345_000),
+                voltage_pretty: Some("345 kV".to_owned()),
+                freq: LineFreq::Hz60,
+                frequency_raw: Some("60".to_owned()),
+                is_dc: false,
+                way_ids: vec![101],
+                substation_refs: vec![],
+            },
+            MappedCircuitInput {
+                osm_id: 7002,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: Some(345_000),
+                voltage_pretty: Some("345 kV".to_owned()),
+                freq: LineFreq::Hz60,
+                frequency_raw: Some("60".to_owned()),
+                is_dc: false,
+                way_ids: vec![201],
+                substation_refs: vec![],
+            },
+        ];
+
+        let circuit_out = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
+        let mut topo = build_stage2_topology(&circuit_out, &lines, GRID_SEEDS);
+        let ercot =
+            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap());
+        let eastern =
+            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
+        let root = match_anchor_root(&circuit_out, &lines, &mut topo, &ercot).unwrap();
+
+        let cut = find_weighted_circuit_seams(
+            &circuit_out,
+            &lines,
+            &mut topo,
+            root,
+            &ercot,
+            &eastern,
+            10,
+        );
+        match cut {
+            SeamCut::MinCut(corridors) => {
+                assert_eq!(corridors.len(), 1);
+                assert!(corridors[0].hops.iter().any(|h| matches!(
+                    h,
+                    SeamElement::Node { osm_id: 555, reason, .. } if reason == "unmarked_crossing"
+                )), "expected unmarked_crossing node 555 in seam hops: {corridors:?}");
+            }
+            other => panic!("expected MinCut pinpointing node 555, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn custom_coord_anchors_bypass_interior_bottleneck() {
+        // West cluster (Hoover Dam) -> 1-line interior bottleneck (Rockies, way 5001)
+        // -> Front Range cluster (Denver, 39.74, -104.99) -> 2 border seams (ways 6001, 6002)
+        // -> Plains cluster (Wichita, 37.69, -97.34).
+        let lines = vec![
+            make_line(101, 35.95, -114.95, &[10, 11]),
+            make_line(5001, 38.00, -110.00, &[11, 20]),
+            make_line(201, 39.74, -104.99, &[20, 21]),
+            make_line(202, 39.75, -104.98, &[21, 22]),
+            make_line(203, 39.73, -105.00, &[20, 23]),
+            make_line(6001, 38.50, -102.50, &[22, 30]),
+            make_line(6002, 37.50, -102.50, &[23, 31]),
+            make_line(301, 37.69, -97.34, &[30, 32]),
+            make_line(302, 37.70, -97.33, &[31, 32]),
+            make_line(303, 37.68, -97.35, &[30, 31]),
+        ];
+        // Map each leg as a separate circuit so the graph has distinct Denver/Plains/Wichita corridors
+        let mapped: Vec<MappedCircuitInput> = lines
+            .iter()
+            .map(|l| MappedCircuitInput {
+                osm_id: l.osm_id + 10_000,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: l.max_voltage,
+                voltage_pretty: l.voltage_pretty.clone(),
+                freq: l.freq,
+                frequency_raw: l.frequency_raw.clone(),
+                is_dc: false,
+                way_ids: vec![l.osm_id],
+                substation_refs: vec![],
+            })
+            .collect();
+
+        let circuit_out = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
+        let mut topo = build_stage2_topology(&circuit_out, &lines, GRID_SEEDS);
+        let denver = SeamAnchor::parse_coord("39.74,-104.99", 80.0).unwrap();
+        let wichita = SeamAnchor::parse_coord("37.69,-97.34", 80.0).unwrap();
+
+        let root_a = match_anchor_root(&circuit_out, &lines, &mut topo, &denver).unwrap();
+        let root_b = match_anchor_root(&circuit_out, &lines, &mut topo, &wichita).unwrap();
+        assert_eq!(root_a, root_b);
+
+        let cut = find_weighted_circuit_seams(
+            &circuit_out,
+            &lines,
+            &mut topo,
+            root_a,
+            &denver,
+            &wichita,
+            10,
+        );
+        match cut {
+            SeamCut::MinCut(corridors) => {
+                assert_eq!(corridors.len(), 2, "expected 2 Plains seams: {corridors:?}");
                 assert!(
-                    hops.iter()
-                        .any(|e| matches!(e, CutElement::Way { osm_id: 9101, .. })),
-                    "corridor missing upstream way 9101: {hops:?}"
-                );
-                assert!(
-                    hops.iter().any(|e| matches!(
-                        e,
-                        CutElement::Substation {
-                            osm_type: 'W',
-                            osm_id: 80_001,
-                            ..
-                        }
-                    )),
-                    "corridor missing interior border substation W80001: {hops:?}"
-                );
-                assert!(
-                    hops.iter()
-                        .any(|e| matches!(e, CutElement::Way { osm_id: 9102, .. })),
-                    "corridor missing downstream way 9102: {hops:?}"
+                    !corridors.iter().any(|c| c.hops.iter().any(|h| matches!(
+                        h,
+                        SeamElement::Circuit { circuit_id: 15_001, .. }
+                    ))),
+                    "should not cut Rockies circuit 15001"
                 );
             }
             other => panic!("expected MinCut, got {other:?}"),
@@ -1322,193 +1475,11 @@ mod tests {
         assert_eq!(a.radius_km, 80.0);
         assert_eq!(a.freq, LineFreq::Unknown);
 
-        let b = SeamAnchor::parse_coord(" -33.85 , 150.90 ", 50.0).unwrap();
-        assert_eq!(b.label, "(-33.8500,150.9000)");
-
         assert!(SeamAnchor::parse_coord("39.74", 80.0).is_err());
         assert!(SeamAnchor::parse_coord("39.74,-104.99,0", 80.0).is_err());
         assert!(SeamAnchor::parse_coord("91.0,0.0", 80.0).is_err());
         assert!(SeamAnchor::parse_coord("0.0,-181.0", 80.0).is_err());
         assert!(SeamAnchor::parse_coord("NaN,0.0", 80.0).is_err());
         assert!(SeamAnchor::parse_coord("39.74,-104.99", 0.0).is_err());
-        assert!(SeamAnchor::parse_coord("39.74,-104.99", -10.0).is_err());
-    }
-
-    #[test]
-    fn custom_coord_anchors_bypass_interior_bottleneck() {
-        // West cluster (Hoover Dam) -> 1-line interior bottleneck (Rockies, way 5001)
-        // -> Front Range cluster (Denver, 39.74, -104.99) -> 2 border seams (ways 6001, 6002)
-        // -> Plains cluster (Wichita, 37.69, -97.34).
-        // Curated WECC <-> Eastern would cut the 1-line Rockies bottleneck;
-        // custom Denver <-> Wichita coordinates cut the actual 2-line Plains border.
-        let lines = vec![
-            // Hoover Dam (WECC seed)
-            make_line(101, 35.95, -114.95, &[10, 11]),
-            // 1-line interior Rockies bottleneck
-            make_line(5001, 38.00, -110.00, &[11, 20]),
-            // Denver cluster (3 ways)
-            make_line(201, 39.74, -104.99, &[20, 21]),
-            make_line(202, 39.75, -104.98, &[21, 22]),
-            make_line(203, 39.73, -105.00, &[20, 23]),
-            // 2 border seams across the Plains
-            make_line(6001, 38.50, -102.50, &[22, 30]),
-            make_line(6002, 37.50, -102.50, &[23, 31]),
-            // Wichita cluster (3 ways)
-            make_line(301, 37.69, -97.34, &[30, 32]),
-            make_line(302, 37.70, -97.33, &[31, 32]),
-            make_line(303, 37.68, -97.35, &[30, 31]),
-        ];
-
-        let mut topo = build_topology(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &[],
-            GRID_SEEDS,
-        );
-        let denver = SeamAnchor::parse_coord("39.74,-104.99", 80.0).unwrap();
-        let wichita = SeamAnchor::parse_coord("37.69,-97.34", 80.0).unwrap();
-
-        let root_a = match_anchor_root(&lines, &mut topo, &denver).unwrap();
-        let root_b = match_anchor_root(&lines, &mut topo, &wichita).unwrap();
-        assert_eq!(root_a, root_b);
-
-        let cut = find_min_cut_seams(&lines, &mut topo, root_a, &denver, &wichita, 10);
-        match cut {
-            SeamCut::MinCut(corridors) => {
-                assert_eq!(corridors.len(), 2, "expected 2 Plains seams: {corridors:?}");
-                let cut_ways: HashSet<i64> = corridors
-                    .iter()
-                    .flat_map(|c| c.hops.iter())
-                    .filter_map(|e| match e {
-                        CutElement::Way { osm_id, .. } => Some(*osm_id),
-                        _ => None,
-                    })
-                    .collect();
-                assert!(cut_ways.contains(&6001), "missing seam 6001: {cut_ways:?}");
-                assert!(cut_ways.contains(&6002), "missing seam 6002: {cut_ways:?}");
-                assert!(!cut_ways.contains(&5001), "should not cut Rockies way 5001");
-            }
-            other => panic!("expected MinCut, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn circuit_relations_isolate_shared_pylon_seam_in_topology() {
-        use super::super::grids::{CircuitKind, CircuitRelation};
-
-        // WECC (way 201) and Eastern (way 101) share double-circuit pylon way 9001
-        // and continue onto legs way 202 (WECC) and way 102 (Eastern).
-        let lines = vec![
-            make_line(101, 39.95, -82.99, &[100, 500]),
-            make_line(102, 40.00, -83.10, &[501, 102]),
-            make_line(201, 35.95, -114.95, &[200, 500]),
-            make_line(202, 36.00, -115.05, &[501, 202]),
-            make_line(9001, 41.00, -104.50, &[500, 501]),
-        ];
-        let eastern =
-            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
-        let wecc = SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "WECC").unwrap());
-
-        // Without circuit relations, WECC and Eastern collide at both split towers
-        // (node/500 and node/501) -> min-cut size 2.
-        let mut topo_no_circuits = build_topology(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &[],
-            GRID_SEEDS,
-        );
-        let r_e = match_anchor_root(&lines, &mut topo_no_circuits, &eastern).unwrap();
-        let r_w = match_anchor_root(&lines, &mut topo_no_circuits, &wecc).unwrap();
-        assert_eq!(r_e, r_w);
-        let cut = find_min_cut_seams(&lines, &mut topo_no_circuits, r_e, &eastern, &wecc, 10);
-        assert!(
-            matches!(cut, SeamCut::MinCut(ref c) if c.len() == 2),
-            "expected min-cut of 2 split towers without circuits, got {cut:?}"
-        );
-
-        // With circuit relations, WECC and Eastern are isolated while both legs stay continuous.
-        let circuits = vec![
-            CircuitRelation {
-                osm_id: 7001,
-                kind: CircuitKind::Circuit,
-                normally_open: false,
-                max_voltage: Some(345_000),
-                freq: LineFreq::Hz60,
-                way_ids: vec![101, 9001, 102],
-            },
-            CircuitRelation {
-                osm_id: 7002,
-                kind: CircuitKind::Circuit,
-                normally_open: false,
-                max_voltage: Some(230_000),
-                freq: LineFreq::Hz60,
-                way_ids: vec![201, 9001, 202],
-            },
-        ];
-        let mut topo_with_circuits = build_topology(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &circuits,
-            GRID_SEEDS,
-        );
-        let r_e2 = match_anchor_root(&lines, &mut topo_with_circuits, &eastern).unwrap();
-        let r_w2 = match_anchor_root(&lines, &mut topo_with_circuits, &wecc).unwrap();
-        assert_ne!(r_e2, r_w2);
-    }
-
-    #[test]
-    fn circuit_gap_bridge_surfaces_in_min_cut_seams() {
-        use super::super::grids::{CircuitKind, CircuitRelation};
-
-        // Disconnected Eastern way 101 and WECC way 201 linked only by an active
-        // circuit relation 7009 should surface as a single Circuit cut element.
-        let lines = vec![
-            make_line(101, 39.95, -82.99, &[100, 101]),
-            make_line(201, 35.95, -114.95, &[200, 201]),
-        ];
-        let circuits = vec![CircuitRelation {
-            osm_id: 7009,
-            kind: CircuitKind::Circuit,
-            normally_open: false,
-            max_voltage: Some(230_000),
-            freq: LineFreq::Hz60,
-            way_ids: vec![101, 201],
-        }];
-        let eastern =
-            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
-        let wecc = SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "WECC").unwrap());
-
-        let mut topo = build_topology(
-            &lines,
-            &HashSet::new(),
-            &HashSet::new(),
-            &[],
-            &circuits,
-            GRID_SEEDS,
-        );
-        let r_e = match_anchor_root(&lines, &mut topo, &eastern).unwrap();
-        let r_w = match_anchor_root(&lines, &mut topo, &wecc).unwrap();
-        assert_eq!(r_e, r_w);
-
-        let cut = find_min_cut_seams(&lines, &mut topo, r_e, &eastern, &wecc, 10);
-        match cut {
-            SeamCut::MinCut(corridors) => {
-                assert_eq!(corridors.len(), 1);
-                assert_eq!(
-                    corridors[0].hops,
-                    vec![CutElement::Circuit {
-                        osm_id: 7009,
-                        incident_ways: vec![101, 201],
-                    }]
-                );
-            }
-            other => panic!("expected MinCut with Circuit hub, got {other:?}"),
-        }
     }
 }

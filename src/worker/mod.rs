@@ -1,5 +1,7 @@
 pub mod backfill;
+pub mod circuits;
 mod db;
+pub mod delta;
 pub mod grid_outbox;
 pub mod grids;
 mod metrics;
@@ -183,6 +185,8 @@ pub enum CtlCommand {
     },
     /// Compute synchronous AC grid membership and refresh low-zoom tiles
     ComputeGrids,
+    /// Run a real-time Stage 1 circuit delta pass (and fast Stage 2 if topology changed)
+    SolveDelta,
     /// Drain the continuous history outbox (or reconcile live vs open history rows)
     SyncHistory {
         /// Enqueue all differences between live tables and open history rows before draining
@@ -329,6 +333,54 @@ async fn execute_worker_grid_pass(
     }
 }
 
+async fn execute_worker_delta_pass(
+    client: &sqlx::PgPool,
+    metrics: &Metrics,
+    grid_fast_scheduler: &mut grid_outbox::GridFastScheduler,
+    grid_tick: &mut tokio::time::Interval,
+) {
+    match delta::try_run_delta_circuit_pass(client).await {
+        Ok(delta::DeltaCircuitOutcome::NothingDirty | delta::DeltaCircuitOutcome::Locked) => {}
+        Ok(delta::DeltaCircuitOutcome::NeedsFullSolve { reason }) => {
+            info!(reason, "Stage 1 delta deferred to full two-stage grid pass");
+            execute_worker_grid_pass(client, metrics, grid_fast_scheduler, grid_tick, true).await;
+        }
+        Ok(delta::DeltaCircuitOutcome::Applied(summary)) => {
+            metrics
+                .circuit_delta_runs_total
+                .fetch_add(1, Ordering::Relaxed);
+            metrics
+                .circuit_delta_duration_ms
+                .store(summary.elapsed_ms, Ordering::Relaxed);
+            if let Ok(remaining) = grid_outbox::pending_high_signal_count(client).await {
+                metrics.grid_dirty_count.store(remaining, Ordering::Relaxed);
+            }
+            if summary.topology_changed {
+                match delta::try_run_fast_stage2_solve(client).await {
+                    Ok(Some(s2)) => {
+                        metrics
+                            .grid_fast_stage2_runs_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .grid_fast_stage2_duration_ms
+                            .store(s2.elapsed_ms, Ordering::Relaxed);
+                        metrics
+                            .grid_seed_collisions
+                            .store(s2.collisions as u64, Ordering::Relaxed);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(%err, "fast Stage 2 solve after circuit delta failed; full pass will reconcile");
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            warn!(%err, "Stage 1 circuit delta pass failed; will retry or reconcile on full pass");
+        }
+    }
+}
+
 async fn check_grid_outbox_and_maybe_run(
     client: &sqlx::PgPool,
     metrics: &Metrics,
@@ -416,11 +468,41 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             db::refresh_lowzoom(&client).await?;
             info!(
                 grids = summary.grids,
+                circuits = summary.circuits,
                 members = summary.members,
                 collisions = summary.collisions,
                 elapsed_ms = summary.elapsed_ms,
-                "synchronous grids computed and lowzoom refreshed"
+                "two-stage circuits and synchronous grids computed and lowzoom refreshed"
             );
+        }
+        CtlCommand::SolveDelta => {
+            let db_url = require_database_url(database_url.as_deref())?;
+            let client = db::connect_with_retry(db_url, 30).await?;
+            match delta::try_run_delta_circuit_pass(&client).await? {
+                delta::DeltaCircuitOutcome::NothingDirty => {
+                    info!("power_grid_dirty is empty; nothing to solve");
+                }
+                delta::DeltaCircuitOutcome::Locked => {
+                    info!("grid solver advisory lock held by another session; skipping");
+                }
+                delta::DeltaCircuitOutcome::NeedsFullSolve { reason } => {
+                    info!(reason, "delta pass requested full solve; running compute-grids");
+                    let summary = grids::compute_and_store_grids(&client).await?;
+                    db::refresh_lowzoom(&client).await?;
+                    info!(
+                        grids = summary.grids,
+                        circuits = summary.circuits,
+                        collisions = summary.collisions,
+                        elapsed_ms = summary.elapsed_ms,
+                        "full two-stage solve complete"
+                    );
+                }
+                delta::DeltaCircuitOutcome::Applied(summary) => {
+                    if summary.topology_changed {
+                        let _ = delta::try_run_fast_stage2_solve(&client).await?;
+                    }
+                }
+            }
         }
         CtlCommand::SyncHistory {
             reconcile,
@@ -920,11 +1002,10 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                                         warn!(%err, %target_server, "failed to switch replication server after catch-up");
                                     }
                                 }
-                                if grid_fast_enabled && replication_caught_up {
-                                    check_grid_outbox_and_maybe_run(
+                                if grid_enabled && replication_caught_up {
+                                    execute_worker_delta_pass(
                                         &client,
                                         &metrics,
-                                        grid_fast_cfg,
                                         &mut grid_fast_scheduler,
                                         &mut grid_tick,
                                     )
@@ -1026,6 +1107,14 @@ mod tests {
             grids_cli.args.command,
             Command::Ctl(CtlArgs {
                 command: CtlCommand::ComputeGrids
+            })
+        ));
+
+        let delta_cli = Cli::try_parse_from(["powermap-worker", "ctl", "solve-delta"]).unwrap();
+        assert!(matches!(
+            delta_cli.args.command,
+            Command::Ctl(CtlArgs {
+                command: CtlCommand::SolveDelta
             })
         ));
 

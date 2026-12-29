@@ -1250,7 +1250,7 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     let (x8_split, y8_split) = tile_coords(49.505, 6.015, 8);
     let mvt_z8_split = fetch_tile(&pool, 8, x8_split, y8_split).await;
     let lines_z8_split = layer_features(&mvt_z8_split, "power-line");
-    let mut split_grids_z8: Vec<&str> = lines_z8_split
+    let split_feats_z8: Vec<_> = lines_z8_split
         .iter()
         .filter(|props| {
             matches!(
@@ -1258,6 +1258,9 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
                 Some(Value::Int(2015) | Value::SInt(2015) | Value::UInt(2015))
             )
         })
+        .collect();
+    let mut split_grids_z8: Vec<&str> = split_feats_z8
+        .iter()
         .filter_map(|props| match props.get("grid_id") {
             Some(Value::String(s)) => Some(s.as_str()),
             _ => None,
@@ -1268,6 +1271,13 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         split_grids_z8,
         vec![expected_dual[0].as_str(), expected_dual[1].as_str()],
         "z8 raw MVT should emit 2 split features for way 2015 matching both grids"
+    );
+    assert!(
+        split_feats_z8.iter().all(|props| {
+            matches!(props.get("circuit_ids"), Some(Value::String(s)) if s.starts_with(';') && s.ends_with(';'))
+                && matches!(props.get("circuit_rels"), Some(Value::String(s)) if s.contains("\"k\":"))
+        }),
+        "z8 split features for way 2015 should emit per-part circuit_ids and circuit_rels"
     );
 
     let (x11_sub, y11_sub) = tile_coords(49.712, 6.312, 11);
@@ -1757,8 +1767,21 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
 async fn circuit_views_and_tiles_work_end_to_end() {
     let pool = connect().await;
 
-    // 1. power_circuit_summary exists, is populated, and refreshes concurrently
+    // 1. power_circuit_summary is a regular indexed table populated by the two-stage solver
     //    (and obsolete /circuits views/function have been removed).
+    let summary_relkind: String = sqlx::query_scalar(
+        "SELECT c.relkind::text FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relname = 'power_circuit_summary'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check power_circuit_summary relkind");
+    assert_eq!(
+        summary_relkind, "r",
+        "power_circuit_summary should be a regular table maintained by the solver"
+    );
+
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM power_circuit_summary")
         .fetch_one(&pool)
         .await
@@ -1768,10 +1791,32 @@ async fn circuit_views_and_tiles_work_end_to_end() {
         "expected >= 1 rows in power_circuit_summary, got {count}"
     );
 
-    sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_circuit_summary;")
-        .execute(&pool)
-        .await
-        .expect("concurrent refresh of power_circuit_summary should succeed");
+    // Stage 1 solved circuit tables are populated with mapped circuits, synthetic circuits,
+    // and substation buses (with grid_id populated on active solved circuits).
+    let solved_counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             count(*) FILTER (WHERE kind = 'mapped_circuit'),
+             count(*) FILTER (WHERE kind = 'synthetic_circuit'),
+             count(*) FILTER (WHERE kind IN ('synthetic_bus_fine', 'synthetic_bus_coarse'))
+         FROM power_solved_circuit",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count power_solved_circuit kinds");
+    assert!(solved_counts.0 >= 2, "expected mapped circuits: {solved_counts:?}");
+    assert!(solved_counts.1 >= 1, "expected synthetic circuits: {solved_counts:?}");
+    assert!(solved_counts.2 >= 1, "expected synthetic substation buses: {solved_counts:?}");
+
+    let rel1003_grid: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_solved_circuit WHERE circuit_id = 1003",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query grid_id for mapped circuit 1003");
+    assert!(
+        rel1003_grid.is_some(),
+        "active mapped circuit 1003 must carry a solved grid_id"
+    );
 
     let obsolete_exists: bool = sqlx::query_scalar(
         "SELECT to_regclass('public.power_circuit_geom') IS NOT NULL
@@ -1854,8 +1899,11 @@ async fn circuit_views_and_tiles_work_end_to_end() {
         other => panic!("expected circuit_rels string on way 2001, got {other:?}"),
     };
     assert!(
-        way2001_rels.contains("1003") && way2001_rels.contains("Test Grid Co"),
-        "way 2001 circuit_rels missing full circuit 1003 metadata: {way2001_rels}"
+        way2001_rels.contains("1003")
+            && way2001_rels.contains("Test Grid Co")
+            && way2001_rels.contains("\"k\": \"mapped_circuit\"")
+            && way2001_rels.contains("\"g\":"),
+        "way 2001 circuit_rels missing full circuit 1003 metadata + kind + grid_id: {way2001_rels}"
     );
 
     let sub2009 = points12
