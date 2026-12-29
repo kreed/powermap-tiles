@@ -8,10 +8,9 @@ use super::circuits::{
     AnomalyKind, CircuitLinkKind, CircuitSolveOutput, LineInput, SolvedCircuit, SolvedCircuitEdge,
     SolvedCircuitKind, solve_circuits,
 };
-use super::grids::{
-    GRID_SEEDS, GridSeed, LineFreq, Stage2Topology, build_stage2_topology, fetch_circuit_graph,
-    haversine_km,
-};
+use super::fetch::fetch_circuit_graph;
+use super::seeds::{GRID_SEEDS, GridSeed, LineFreq, haversine_km};
+use super::solve::{Stage2Topology, build_stage2_topology};
 
 const INF_CAP: u32 = 1_000_000;
 

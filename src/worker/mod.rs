@@ -1,14 +1,14 @@
 pub mod backfill;
-pub mod circuits;
 mod db;
-pub mod delta;
+pub mod grid;
 pub mod grid_outbox;
-pub mod grids;
 mod metrics;
 pub mod query;
 mod replication;
-pub mod seams;
 pub mod status;
+
+pub use grid as grids;
+pub use grid::{circuits, delta, seams};
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

@@ -1,0 +1,318 @@
+use std::collections::HashMap;
+
+use super::seeds::{CORE_MIN_VOLTAGE, LineFreq};
+
+/// Four-type atomic circuit classification produced by Stage 1:
+/// - `MappedCircuit`: explicit OSM `power=circuit` / `route=power` relation
+/// - `SyntheticCircuit`: inferred inter-substation circuit over unmapped ways
+/// - `SyntheticBusFine`: electrical bus island inside a finely mapped substation
+/// - `SyntheticBusCoarse`: implicit single bus bridging a coarsely mapped substation
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SolvedCircuitKind {
+    MappedCircuit,
+    SyntheticCircuit,
+    SyntheticBusFine,
+    SyntheticBusCoarse,
+}
+
+impl SolvedCircuitKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MappedCircuit => "mapped_circuit",
+            Self::SyntheticCircuit => "synthetic_circuit",
+            Self::SyntheticBusFine => "synthetic_bus_fine",
+            Self::SyntheticBusCoarse => "synthetic_bus_coarse",
+        }
+    }
+
+    pub fn is_synthetic(self) -> bool {
+        !matches!(self, Self::MappedCircuit)
+    }
+
+    pub fn is_substation_bus(self) -> bool {
+        matches!(self, Self::SyntheticBusFine | Self::SyntheticBusCoarse)
+    }
+
+    /// Confidence tier for weighted min-cut seam detection.
+    pub fn min_cut_weight(self, has_anomalies: bool) -> u32 {
+        match self {
+            Self::SyntheticBusCoarse => 1,
+            Self::SyntheticCircuit if has_anomalies => 2,
+            Self::SyntheticCircuit => 5,
+            Self::MappedCircuit | Self::SyntheticBusFine => 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BarrierKind {
+    Switch,
+    JumperNo,
+    Converter,
+    OpaqueConverterYard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenReason {
+    TaggedOpen,
+    TaggedSwitchable,
+    InteriorSwitch,
+    InteriorJumperNo,
+    InteriorConverter,
+    FrequencyConflict,
+}
+
+impl OpenReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TaggedOpen => "tagged_open",
+            Self::TaggedSwitchable => "tagged_switchable",
+            Self::InteriorSwitch => "interior_switch",
+            Self::InteriorJumperNo => "interior_jumper_no",
+            Self::InteriorConverter => "interior_converter",
+            Self::FrequencyConflict => "frequency_conflict",
+        }
+    }
+
+    pub fn from_barrier(kind: BarrierKind) -> Self {
+        match kind {
+            BarrierKind::Switch => Self::InteriorSwitch,
+            BarrierKind::JumperNo => Self::InteriorJumperNo,
+            BarrierKind::Converter | BarrierKind::OpaqueConverterYard => Self::InteriorConverter,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubstationModeReason {
+    InternalWiring,
+    InternalWiringWithBarriers,
+    NoInternalWiring,
+}
+
+impl SubstationModeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InternalWiring => "internal_wiring",
+            Self::InternalWiringWithBarriers => "internal_wiring_with_barriers",
+            Self::NoInternalWiring => "no_internal_wiring",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CircuitLinkKind {
+    SharedNode,
+    SubstationEndpoint,
+    UnmarkedCrossing,
+    VoltageMismatch,
+}
+
+impl CircuitLinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedNode => "shared_node",
+            Self::SubstationEndpoint => "substation_endpoint",
+            Self::UnmarkedCrossing => "unmarked_crossing",
+            Self::VoltageMismatch => "voltage_mismatch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubstationMode {
+    /// Coarse substation polygon with no mapped internal wiring or barriers.
+    Coarse,
+    /// Finely mapped substation with mapped internal wiring and/or barriers.
+    Fine { has_barriers: bool },
+    /// Non-bridging substation (`transition`, `opaque_converter`, `traction`).
+    NonBridging,
+}
+
+#[derive(Debug, Clone)]
+pub struct LineInput {
+    pub osm_id: i64,
+    pub max_voltage: Option<i32>,
+    pub voltage_pretty: Option<String>,
+    pub freq: LineFreq,
+    pub frequency_raw: Option<String>,
+    pub is_dc: bool,
+    pub line_subtype: Option<String>,
+    pub operator: Option<String>,
+    pub length_km: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub bbox: [f64; 4],
+    pub nodes: Vec<i64>,
+    /// Set when this way is an internal way (busbar/bay or covered >=40 kV way)
+    /// belonging to a finely mapped substation.
+    pub in_substation: Option<(char, i64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubstationInput {
+    pub osm_type: char,
+    pub osm_id: i64,
+    pub name: Option<String>,
+    pub max_voltage: Option<i32>,
+    pub voltage_pretty: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+    pub bbox: [f64; 4],
+    pub mode: SubstationMode,
+    /// `(way_osm_id, is_start)` for bulk AC line endpoints touching this substation
+    /// (`None` matches all runs of a way in unit tests).
+    pub way_ends: Vec<(i64, Option<bool>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappedRelationKind {
+    Circuit,
+    Route,
+}
+
+#[derive(Debug, Clone)]
+pub struct MappedCircuitInput {
+    pub osm_id: i64,
+    pub rel_kind: MappedRelationKind,
+    pub normally_open: bool,
+    pub open_reason: Option<OpenReason>,
+    pub max_voltage: Option<i32>,
+    pub voltage_pretty: Option<String>,
+    pub freq: LineFreq,
+    pub frequency_raw: Option<String>,
+    pub is_dc: bool,
+    /// Expanded member way IDs (including 1 level of nested child circuit relations,
+    /// excluding substation/plant/equipment roles).
+    pub way_ids: Vec<i64>,
+    /// Explicit substation members (`role IN ('substation', 'sub_station', 'endpoint')`).
+    pub substation_refs: Vec<(char, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnomalyKind {
+    UnmarkedCrossing,
+    VoltageMismatch,
+    OperatorMismatch,
+}
+
+impl AnomalyKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UnmarkedCrossing => "unmarked_crossing",
+            Self::VoltageMismatch => "voltage_mismatch",
+            Self::OperatorMismatch => "operator_mismatch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CircuitAnomaly {
+    pub node_id: i64,
+    pub kind: AnomalyKind,
+    pub incident_ways: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolvedCircuitMember {
+    pub circuit_id: i64,
+    /// `'L'` for a way (or split way part), `'S'` for a substation polygon.
+    pub member_kind: char,
+    pub osm_type: char,
+    pub osm_id: i64,
+    /// `-1` for a whole way or substation; `>= 0` for a split way part.
+    pub part_idx: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolvedCircuitEdge {
+    pub circuit_a: i64,
+    pub circuit_b: i64,
+    pub link_kind: CircuitLinkKind,
+    pub via_osm_type: Option<char>,
+    pub via_osm_id: i64,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SolvedCircuit {
+    pub circuit_id: i64,
+    pub kind: SolvedCircuitKind,
+    pub mode_reason: Option<SubstationModeReason>,
+    pub normally_open: bool,
+    pub open_reason: Option<OpenReason>,
+    pub substation_osm_type: Option<char>,
+    pub substation_osm_id: Option<i64>,
+    pub bus_index: Option<i32>,
+    pub bus_count: Option<i32>,
+    pub max_voltage: Option<i32>,
+    pub voltage_pretty: Option<String>,
+    pub freq: LineFreq,
+    pub frequency_raw: Option<String>,
+    pub is_dc: bool,
+    pub length_km: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub bbox: [f64; 4],
+    pub substation_names: Vec<String>,
+    /// Canonical anchor way OSM ID (for unnamed `#<osm_id>` grid labels).
+    pub anchor_osm_id: i64,
+    pub anchor_is_split: bool,
+    /// Distinct way OSM IDs owned by this circuit (used for grid stats & projection).
+    pub way_ids: Vec<i64>,
+    /// Way-run indices (`(line_idx, run_idx)`) belonging to this circuit (populated for
+    /// synthetic circuits & fine substation buses to enable local anomaly pinpointing).
+    pub way_runs: Vec<(usize, usize)>,
+    pub anomalies: Vec<CircuitAnomaly>,
+}
+
+impl SolvedCircuit {
+    /// Whether this circuit participates in Stage 2 synchronous AC grid Union-Find.
+    pub fn is_active_ac(&self) -> bool {
+        if self.normally_open || self.is_dc {
+            return false;
+        }
+        if matches!(self.freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed) {
+            return false;
+        }
+        match self.kind {
+            SolvedCircuitKind::MappedCircuit | SolvedCircuitKind::SyntheticCircuit => {
+                self.max_voltage.is_none_or(|v| v >= CORE_MIN_VOLTAGE)
+            }
+            SolvedCircuitKind::SyntheticBusFine | SolvedCircuitKind::SyntheticBusCoarse => true,
+        }
+    }
+}
+
+/// One unblocked contiguous vertex slice `[start..end)` along a `LineInput`.
+#[derive(Debug, Clone)]
+pub struct WayRun {
+    pub line_idx: usize,
+    pub run_idx: usize,
+    pub start: usize,
+    pub end: usize,
+    pub is_start: bool,
+    pub is_end: bool,
+    pub circuit_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CircuitSolveOutput {
+    pub circuits: Vec<SolvedCircuit>,
+    pub members: Vec<SolvedCircuitMember>,
+    pub edges: Vec<SolvedCircuitEdge>,
+    /// Per-line unblocked runs for unmapped ways split by interior barriers.
+    pub line_runs: Vec<(usize, usize)>,
+    pub line_run_range: Vec<(usize, usize)>,
+    /// For each unmapped run index `0..run_circuits.len()`, the `circuit_id` that owns it.
+    pub run_circuits: Vec<Option<i64>>,
+    /// For each line index, the `circuit_id`s covering it when unsplit (mapped or synthetic).
+    pub line_circuits: Vec<Vec<i64>>,
+    /// For each substation `(osm_type, osm_id)`, the active circuit IDs touching it.
+    pub substation_incident_circuits: HashMap<(char, i64), Vec<i64>>,
+    pub freq_blocked_nodes: usize,
+    pub freq_blocked_subs: usize,
+    pub multi_circuit_ways: usize,
+    pub open_circuit_ways: usize,
+    pub circuit_partitioned_nodes: usize,
+}
