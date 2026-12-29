@@ -851,15 +851,22 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         "disused=yes line 2011 must not be assigned a grid_id"
     );
 
-    let switchable_open: Option<bool> =
-        sqlx::query_scalar("SELECT normally_open FROM power_line WHERE osm_id = 2014")
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
+    let switchable_row = sqlx::query(
+        "SELECT normally_open, transmission_system FROM power_line WHERE osm_id = 2014",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !switchable_row.get::<bool, _>("normally_open"),
+        "transmission_system=switchable busbar 2014 should keep raw normally_open=false"
+    );
     assert_eq!(
-        switchable_open,
-        Some(true),
-        "transmission_system=switchable busbar 2014 should be marked normally_open"
+        switchable_row
+            .get::<Option<String>, _>("transmission_system")
+            .as_deref(),
+        Some("switchable"),
+        "transmission_system=switchable busbar 2014 should preserve transmission_system"
     );
 
     let mut expected_dual = vec![grid_400.clone(), grid_115.clone()];
@@ -1011,7 +1018,7 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         (962_i64, "portal"),
     ] {
         let row = sqlx::query(
-            "SELECT kind, normally_open FROM power_point WHERE osm_type = 'N' AND osm_id = $1",
+            "SELECT kind, normally_open, jumper FROM power_point WHERE osm_type = 'N' AND osm_id = $1",
         )
         .bind(nid)
         .fetch_optional(&pool)
@@ -1020,8 +1027,13 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         .unwrap_or_else(|| panic!("jumper=no node {nid} must exist in power_point"));
         assert_eq!(row.get::<String, _>("kind"), expected_kind);
         assert!(
-            row.get::<bool, _>("normally_open"),
-            "jumper=no node {nid} should set normally_open=true"
+            !row.get::<bool, _>("normally_open"),
+            "jumper=no node {nid} should keep raw normally_open=false"
+        );
+        assert_eq!(
+            row.get::<Option<String>, _>("jumper").as_deref(),
+            Some("no"),
+            "jumper=no node {nid} should preserve raw jumper=no"
         );
     }
     let plain_insulator_exists: bool = sqlx::query_scalar(
@@ -1845,7 +1857,7 @@ async fn circuit_views_and_tiles_work_end_to_end() {
     ));
     assert!(matches!(
         way2029.get("circuit_rels"),
-        Some(Value::String(s)) if s.contains("Legacy 115kV Route") && s.contains("\"open\": true")
+        Some(Value::String(s)) if s.contains("Legacy 115kV Route") && s.contains("\"nb\": true")
     ));
 
     // Multi-circuit shared-pylon way 2030 lists both circuits 1005 and 1006.
