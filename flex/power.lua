@@ -142,6 +142,8 @@ local POINT_KINDS = {
     transformer = true,
     compensator = true,
     converter = true,
+    connection = true,
+    tap = true,
 }
 
 local SITE_KINDS = {
