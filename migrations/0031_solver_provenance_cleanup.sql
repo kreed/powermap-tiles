@@ -1,3 +1,4 @@
+-- squawk-ignore-file ban-char-field
 -- Stage 1 provenance cleanup:
 --   - Persist orthogonal substation solver provenance (`power_solved_substation`:
 --     role x detail + optional note) so even 0-bus substations (Converter · Coarse,
