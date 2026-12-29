@@ -589,7 +589,7 @@ BEGIN
                 AND ST_DWithin(p.geom, j.gpt, 0.6)
                 AND (
                     p.kind IN (
-                        'tower', 'pole', 'switch', 'transformer', 'compensator',
+                        'tower', 'pole', 'portal', 'switch', 'transformer', 'compensator',
                         'converter', 'connection', 'tap'
                     )
                     OR p.line_management = 'cross'
@@ -633,6 +633,16 @@ BEGIN
           AND p.kind IN ('connection', 'tap')
           AND NOT p.normally_open
           AND COALESCE(p.line_management, '') <> 'cross'
+          AND NOT EXISTS (
+              SELECT 1
+              FROM power_point eq
+              WHERE eq.geom && ST_Expand(p.geom, 0.6)
+                AND ST_DWithin(eq.geom, p.geom, 0.6)
+                AND eq.kind IN (
+                    'tower', 'pole', 'portal', 'switch', 'transformer',
+                    'compensator', 'converter'
+                )
+          )
     ),
     junctions AS (
         SELECT * FROM substation_junctions

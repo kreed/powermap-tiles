@@ -702,6 +702,14 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         0,
         "untagged outside-substation T-junction 1153 must not emit a connection dot"
     );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| as_int(f.get("max_voltage")) == Some(22_000))
+            .count(),
+        0,
+        "busbar T-junction at power=portal node 1157 must not emit a connection dot"
+    );
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
     assert!(has_str(&pts_z14, "switch", "circuit_breaker"));
