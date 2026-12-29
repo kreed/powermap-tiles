@@ -127,113 +127,143 @@ pub(crate) fn copy_f64_array(items: &[f64]) -> String {
     out
 }
 
+struct TsvBuf {
+    buf: String,
+    at_row_start: bool,
+}
+
+impl TsvBuf {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: String::with_capacity(cap),
+            at_row_start: true,
+        }
+    }
+
+    fn sep(&mut self) {
+        if self.at_row_start {
+            self.at_row_start = false;
+        } else {
+            self.buf.push('\t');
+        }
+    }
+
+    fn raw(&mut self, v: impl std::fmt::Display) -> &mut Self {
+        self.sep();
+        let _ = write!(self.buf, "{v}");
+        self
+    }
+
+    fn opt_raw(&mut self, v: Option<impl std::fmt::Display>) -> &mut Self {
+        self.sep();
+        match v {
+            Some(val) => {
+                let _ = write!(self.buf, "{val}");
+            }
+            None => self.buf.push_str("\\N"),
+        }
+        self
+    }
+
+    fn bool_col(&mut self, v: bool) -> &mut Self {
+        self.sep();
+        self.buf.push(if v { 't' } else { 'f' });
+        self
+    }
+
+    fn str_col(&mut self, s: &str) -> &mut Self {
+        self.sep();
+        self.buf.push_str(&copy_escape(s));
+        self
+    }
+
+    fn opt_str(&mut self, s: Option<&str>) -> &mut Self {
+        self.sep();
+        match s {
+            Some(val) => self.buf.push_str(&copy_escape(val)),
+            None => self.buf.push_str("\\N"),
+        }
+        self
+    }
+
+    fn opt_text_array(&mut self, arr: Option<&[String]>) -> &mut Self {
+        self.sep();
+        match arr {
+            Some(items) if !items.is_empty() => self.buf.push_str(&copy_escape_text_array(items)),
+            _ => self.buf.push_str("\\N"),
+        }
+        self
+    }
+
+    fn f64_array(&mut self, items: &[f64]) -> &mut Self {
+        self.sep();
+        self.buf.push_str(&copy_f64_array(items));
+        self
+    }
+
+    fn end_row(&mut self) {
+        self.buf.push('\n');
+        self.at_row_start = true;
+    }
+
+    async fn copy_into(
+        self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+        table: &str,
+        columns: &str,
+    ) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let copy_sql = format!("COPY {table} ({columns}) FROM STDIN WITH (FORMAT text)");
+        let mut copy = conn
+            .copy_in_raw(&copy_sql)
+            .await
+            .with_context(|| format!("starting COPY into {table}"))?;
+        copy.send(self.buf.as_bytes()).await?;
+        copy.finish().await?;
+        Ok(())
+    }
+}
+
 pub(crate) async fn copy_solved_circuits<'a>(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     table: &str,
     circuits: impl IntoIterator<Item = &'a SolvedCircuit>,
     mut grid_id_for: impl FnMut(&SolvedCircuit) -> Option<&'a str>,
 ) -> Result<()> {
-    let mut tsv = String::new();
+    let mut tsv = TsvBuf::with_capacity(1024);
     for c in circuits {
-        let _ = write!(
-            tsv,
-            "{}\t{}\t{}\t",
-            c.circuit_id,
-            c.kind.as_str(),
-            if c.kind.is_synthetic() { "t" } else { "f" }
-        );
-        match c.mode_reason {
-            Some(mr) => tsv.push_str(mr.as_str()),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        tsv.push(if c.normally_open { 't' } else { 'f' });
-        tsv.push('\t');
-        match c.open_reason {
-            Some(or) => tsv.push_str(or.as_str()),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match grid_id_for(c) {
-            Some(gid) => tsv.push_str(&copy_escape(gid)),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match c.substation_osm_type {
-            Some(t) => tsv.push(t),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match c.substation_osm_id {
-            Some(id) => {
-                let _ = write!(tsv, "{id}");
-            }
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match c.bus_index {
-            Some(v) => {
-                let _ = write!(tsv, "{v}");
-            }
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match c.bus_count {
-            Some(v) => {
-                let _ = write!(tsv, "{v}");
-            }
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match c.max_voltage {
-            Some(v) => {
-                let _ = write!(tsv, "{v}");
-            }
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match &c.voltage_pretty {
-            Some(vp) => tsv.push_str(&copy_escape(vp)),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match &c.frequency_raw {
-            Some(fr) => tsv.push_str(&copy_escape(fr)),
-            None => tsv.push_str("\\N"),
-        }
-        let _ = write!(
-            tsv,
-            "\t{}\t{:.1}\t",
-            if c.is_dc { "t" } else { "f" },
-            c.length_km
-        );
-        if c.substation_names.is_empty() {
-            tsv.push_str("\\N");
-        } else {
-            tsv.push_str(&copy_escape_text_array(&c.substation_names));
-        }
-        tsv.push('\t');
-        tsv.push_str(&copy_f64_array(&c.bbox));
-        let _ = writeln!(tsv, "\t{}", c.anomalies.len());
+        tsv.raw(c.circuit_id)
+            .raw(c.kind.as_str())
+            .bool_col(c.kind.is_synthetic())
+            .opt_raw(c.mode_reason.map(|mr| mr.as_str()))
+            .bool_col(c.normally_open)
+            .opt_raw(c.open_reason.map(|or| or.as_str()))
+            .opt_str(grid_id_for(c))
+            .opt_raw(c.substation_osm_type)
+            .opt_raw(c.substation_osm_id)
+            .opt_raw(c.bus_index)
+            .opt_raw(c.bus_count)
+            .opt_raw(c.max_voltage)
+            .opt_str(c.voltage_pretty.as_deref())
+            .opt_str(c.frequency_raw.as_deref())
+            .bool_col(c.is_dc)
+            .raw(format_args!("{:.1}", c.length_km))
+            .opt_text_array(Some(c.substation_names.as_slice()))
+            .f64_array(&c.bbox)
+            .raw(c.anomalies.len())
+            .end_row();
     }
-    if tsv.is_empty() {
-        return Ok(());
-    }
-    let copy_sql = format!(
-        "COPY {table} (
-             circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
-             max_voltage, voltage_pretty, frequency, is_dc, length_km,
-             substation_names, bbox, anomaly_count
-         ) FROM STDIN WITH (FORMAT text)"
-    );
-    let mut copy = conn
-        .copy_in_raw(&copy_sql)
-        .await
-        .with_context(|| format!("starting COPY into {table}"))?;
-    copy.send(tsv.as_bytes()).await?;
-    copy.finish().await?;
-    Ok(())
+    tsv.copy_into(
+        conn,
+        table,
+        "circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason, \
+         grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count, \
+         max_voltage, voltage_pretty, frequency, is_dc, length_km, \
+         substation_names, bbox, anomaly_count",
+    )
+    .await
 }
 
 pub(crate) async fn copy_solved_circuit_members<'a>(
@@ -242,7 +272,7 @@ pub(crate) async fn copy_solved_circuit_members<'a>(
     members: impl IntoIterator<Item = &'a SolvedCircuitMember>,
 ) -> Result<()> {
     let mut seen: HashSet<(i64, char, char, i64, i64)> = HashSet::new();
-    let mut tsv = String::new();
+    let mut tsv = TsvBuf::with_capacity(1024);
     for m in members {
         if seen.insert((
             m.circuit_id,
@@ -251,27 +281,20 @@ pub(crate) async fn copy_solved_circuit_members<'a>(
             m.osm_id,
             m.part_idx,
         )) {
-            let _ = writeln!(
-                tsv,
-                "{}\t{}\t{}\t{}\t{}",
-                m.circuit_id, m.member_kind, m.osm_type, m.osm_id, m.part_idx
-            );
+            tsv.raw(m.circuit_id)
+                .raw(m.member_kind)
+                .raw(m.osm_type)
+                .raw(m.osm_id)
+                .raw(m.part_idx)
+                .end_row();
         }
     }
-    if tsv.is_empty() {
-        return Ok(());
-    }
-    let copy_sql = format!(
-        "COPY {table} (circuit_id, member_kind, osm_type, osm_id, part_idx)
-         FROM STDIN WITH (FORMAT text)"
-    );
-    let mut copy = conn
-        .copy_in_raw(&copy_sql)
-        .await
-        .with_context(|| format!("starting COPY into {table}"))?;
-    copy.send(tsv.as_bytes()).await?;
-    copy.finish().await?;
-    Ok(())
+    tsv.copy_into(
+        conn,
+        table,
+        "circuit_id, member_kind, osm_type, osm_id, part_idx",
+    )
+    .await
 }
 
 pub(crate) async fn copy_solved_circuit_edges<'a>(
@@ -279,35 +302,22 @@ pub(crate) async fn copy_solved_circuit_edges<'a>(
     table: &str,
     edges: impl IntoIterator<Item = &'a SolvedCircuitEdge>,
 ) -> Result<()> {
-    let mut tsv = String::new();
+    let mut tsv = TsvBuf::with_capacity(1024);
     for e in edges {
-        let _ = write!(
-            tsv,
-            "{}\t{}\t{}\t",
-            e.circuit_a,
-            e.circuit_b,
-            e.link_kind.as_str()
-        );
-        match e.via_osm_type {
-            Some(t) => tsv.push(t),
-            None => tsv.push_str("\\N"),
-        }
-        let _ = writeln!(tsv, "\t{}\t{}", e.via_osm_id, e.weight);
+        tsv.raw(e.circuit_a)
+            .raw(e.circuit_b)
+            .raw(e.link_kind.as_str())
+            .opt_raw(e.via_osm_type)
+            .raw(e.via_osm_id)
+            .raw(e.weight)
+            .end_row();
     }
-    if tsv.is_empty() {
-        return Ok(());
-    }
-    let copy_sql = format!(
-        "COPY {table} (circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight)
-         FROM STDIN WITH (FORMAT text)"
-    );
-    let mut copy = conn
-        .copy_in_raw(&copy_sql)
-        .await
-        .with_context(|| format!("starting COPY into {table}"))?;
-    copy.send(tsv.as_bytes()).await?;
-    copy.finish().await?;
-    Ok(())
+    tsv.copy_into(
+        conn,
+        table,
+        "circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight",
+    )
+    .await
 }
 
 pub(crate) async fn copy_grid_memberships(
@@ -315,32 +325,16 @@ pub(crate) async fn copy_grid_memberships(
     table: &str,
     memberships: &[GridMembership],
 ) -> Result<()> {
-    if memberships.is_empty() {
-        return Ok(());
-    }
-    let mut tsv = String::with_capacity(memberships.len() * 28);
+    let mut tsv = TsvBuf::with_capacity(memberships.len() * 28);
     for m in memberships {
-        tsv.push(m.osm_type);
-        tsv.push('\t');
-        tsv.push_str(&m.osm_id.to_string());
-        tsv.push('\t');
-        tsv.push_str(&copy_escape(&m.grid_id));
-        tsv.push('\t');
-        match &m.grid_ids {
-            Some(ids) => tsv.push_str(&copy_escape_text_array(ids)),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\n');
+        tsv.raw(m.osm_type)
+            .raw(m.osm_id)
+            .str_col(&m.grid_id)
+            .opt_text_array(m.grid_ids.as_deref())
+            .end_row();
     }
-    let copy_sql =
-        format!("COPY {table} (osm_type, osm_id, grid_id, grid_ids) FROM STDIN WITH (FORMAT text)");
-    let mut copy = conn
-        .copy_in_raw(&copy_sql)
+    tsv.copy_into(conn, table, "osm_type, osm_id, grid_id, grid_ids")
         .await
-        .with_context(|| format!("starting COPY into {table}"))?;
-    copy.send(tsv.as_bytes()).await?;
-    copy.finish().await?;
-    Ok(())
 }
 
 pub(crate) async fn copy_and_materialize_split_lines(
@@ -352,40 +346,24 @@ pub(crate) async fn copy_and_materialize_split_lines(
     if splits.is_empty() {
         return Ok(());
     }
-    let mut tsv = String::with_capacity(splits.len() * 56);
+    let mut tsv = TsvBuf::with_capacity(splits.len() * 56);
     for sp in splits {
-        let _ = write!(
-            tsv,
-            "{}\t{}\t{}\t{}\t{}\t",
-            sp.osm_id, sp.part_idx, sp.v_start, sp.v_end, sp.expected_npoints
-        );
-        match &sp.grid_id {
-            Some(gid) => tsv.push_str(&copy_escape(gid)),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match &sp.grid_ids {
-            Some(ids) => tsv.push_str(&copy_escape_text_array(ids)),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match sp.circuit_id {
-            Some(cid) => {
-                let _ = writeln!(tsv, "{cid}");
-            }
-            None => tsv.push_str("\\N\n"),
-        }
+        tsv.raw(sp.osm_id)
+            .raw(sp.part_idx)
+            .raw(sp.v_start)
+            .raw(sp.v_end)
+            .raw(sp.expected_npoints)
+            .opt_str(sp.grid_id.as_deref())
+            .opt_text_array(sp.grid_ids.as_deref())
+            .opt_raw(sp.circuit_id)
+            .end_row();
     }
-    let copy_sql = format!(
-        "COPY {raw_table} (osm_id, part_idx, v_start, v_end, expected_npoints, grid_id, grid_ids, circuit_id)
-         FROM STDIN WITH (FORMAT text)"
-    );
-    let mut copy = conn
-        .copy_in_raw(&copy_sql)
-        .await
-        .with_context(|| format!("starting COPY into {raw_table}"))?;
-    copy.send(tsv.as_bytes()).await?;
-    copy.finish().await?;
+    tsv.copy_into(
+        conn,
+        raw_table,
+        "osm_id, part_idx, v_start, v_end, expected_npoints, grid_id, grid_ids, circuit_id",
+    )
+    .await?;
 
     let mat_sql = format!(
         "INSERT INTO {stage_table} (osm_id, part_idx, grid_id, grid_ids, circuit_ids, geom)
@@ -416,47 +394,23 @@ pub(crate) async fn copy_grid_stats(
     table: &str,
     stats: &[GridStatRow],
 ) -> Result<()> {
-    if stats.is_empty() {
-        return Ok(());
-    }
-    let mut tsv = String::with_capacity(stats.len() * 80);
+    let mut tsv = TsvBuf::with_capacity(stats.len() * 80);
     for s in stats {
-        tsv.push_str(&copy_escape(&s.grid_id));
-        tsv.push('\t');
-        match &s.name {
-            Some(name) => tsv.push_str(&copy_escape(name)),
-            None => tsv.push_str("\\N"),
-        }
-        let _ = write!(tsv, "\t{}\t{:.1}\t", s.way_count, s.approx_km);
-        match s.max_voltage {
-            Some(v) => {
-                let _ = write!(tsv, "{v}");
-            }
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match &s.colliding_seeds {
-            Some(cs) => tsv.push_str(&copy_escape_text_array(cs)),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match &s.seams_json {
-            Some(sj) => tsv.push_str(&copy_escape(sj)),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\n');
+        tsv.str_col(&s.grid_id)
+            .opt_str(s.name.as_deref())
+            .raw(s.way_count)
+            .raw(format_args!("{:.1}", s.approx_km))
+            .opt_raw(s.max_voltage)
+            .opt_text_array(s.colliding_seeds.as_deref())
+            .opt_str(s.seams_json.as_deref())
+            .end_row();
     }
-    let copy_sql = format!(
-        "COPY {table} (grid_id, name, way_count, approx_km, max_voltage, colliding_seeds, seams)
-         FROM STDIN WITH (FORMAT text)"
-    );
-    let mut copy = conn
-        .copy_in_raw(&copy_sql)
-        .await
-        .with_context(|| format!("starting COPY into {table}"))?;
-    copy.send(tsv.as_bytes()).await?;
-    copy.finish().await?;
-    Ok(())
+    tsv.copy_into(
+        conn,
+        table,
+        "grid_id, name, way_count, approx_km, max_voltage, colliding_seeds, seams",
+    )
+    .await
 }
 
 pub(crate) async fn copy_seams_raw(
@@ -464,66 +418,30 @@ pub(crate) async fn copy_seams_raw(
     table: &str,
     seams: &[PersistedSeamRow],
 ) -> Result<()> {
-    if seams.is_empty() {
-        return Ok(());
-    }
-    let mut tsv = String::with_capacity(seams.len() * 96);
+    let mut tsv = TsvBuf::with_capacity(seams.len() * 96);
     for row in seams {
-        let _ = write!(
-            tsv,
-            "{}\t{}\t{}\t{}\t{}\t",
-            copy_escape(&row.seed_a),
-            copy_escape(&row.seed_b),
-            row.corridor_idx,
-            row.hop_idx,
-            copy_escape(&row.element_kind),
-        );
-        match row.circuit_id {
-            Some(cid) => {
-                let _ = write!(tsv, "{cid}");
-            }
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match row.osm_type {
-            Some(t) => tsv.push(t),
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        match row.osm_id {
-            Some(id) => {
-                let _ = write!(tsv, "{id}");
-            }
-            None => tsv.push_str("\\N"),
-        }
-        tsv.push('\t');
-        tsv.push_str(&copy_escape(&row.reason));
-        tsv.push('\t');
-        match &row.label {
-            Some(l) => tsv.push_str(&copy_escape(l)),
-            None => tsv.push_str("\\N"),
-        }
-        let _ = writeln!(
-            tsv,
-            "\t{:.6}\t{:.6}\t{}",
-            row.lat,
-            row.lon,
-            copy_f64_array(&row.bbox)
-        );
+        tsv.str_col(&row.seed_a)
+            .str_col(&row.seed_b)
+            .raw(row.corridor_idx)
+            .raw(row.hop_idx)
+            .str_col(&row.element_kind)
+            .opt_raw(row.circuit_id)
+            .opt_raw(row.osm_type)
+            .opt_raw(row.osm_id)
+            .str_col(&row.reason)
+            .opt_str(row.label.as_deref())
+            .raw(format_args!("{:.6}", row.lat))
+            .raw(format_args!("{:.6}", row.lon))
+            .f64_array(&row.bbox)
+            .end_row();
     }
-    let copy_sql = format!(
-        "COPY {table} (
-             seed_a, seed_b, corridor_idx, hop_idx, element_kind, circuit_id,
-             osm_type, osm_id, reason, label, lat, lon, bbox
-         ) FROM STDIN WITH (FORMAT text)"
-    );
-    let mut copy = conn
-        .copy_in_raw(&copy_sql)
-        .await
-        .with_context(|| format!("starting COPY into {table}"))?;
-    copy.send(tsv.as_bytes()).await?;
-    copy.finish().await?;
-    Ok(())
+    tsv.copy_into(
+        conn,
+        table,
+        "seed_a, seed_b, corridor_idx, hop_idx, element_kind, circuit_id, \
+         osm_type, osm_id, reason, label, lat, lon, bbox",
+    )
+    .await
 }
 
 pub(crate) fn seams_materialize_select_sql(raw_table: &str) -> String {

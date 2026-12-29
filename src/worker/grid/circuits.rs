@@ -361,7 +361,7 @@ impl<'a> Stage1Ctx<'a> {
                 way_ids_present.push(l.osm_id);
             }
 
-            let mut sub_names = Vec::new();
+            let mut sub_names = mc.substation_names.clone();
             for &(stype, sid) in &mc.substation_refs {
                 if let Some(&sidx) = self.sub_by_key.get(&(stype, sid)) {
                     let s = &self.substations[sidx];
@@ -380,6 +380,7 @@ impl<'a> Stage1Ctx<'a> {
                 }
             }
             sub_names.sort();
+            sub_names.dedup();
 
             if way_ids_present.is_empty() && mc.substation_refs.is_empty() {
                 continue;
@@ -1463,6 +1464,7 @@ mod tests {
                 is_dc: false,
                 way_ids: vec![10],
                 substation_refs: vec![],
+                substation_names: vec![],
             },
             MappedCircuitInput {
                 osm_id: 1002,
@@ -1476,6 +1478,7 @@ mod tests {
                 is_dc: false,
                 way_ids: vec![20, 21],
                 substation_refs: vec![],
+                substation_names: vec![],
             },
         ];
 

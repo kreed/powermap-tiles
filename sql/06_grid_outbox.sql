@@ -1,6 +1,6 @@
--- Outbox table and statement-level triggers capturing topology-relevant
--- osm2pgsql mutations on power_line, power_point, power_polygon, and
--- power_circuit for accelerated synchronous grid recomputation.
+-- Outbox table and statement-level triggers capturing topology- and circuit-relevant
+-- osm2pgsql mutations on power_line, power_point, power_polygon, and power_circuit
+-- for real-time Stage 1 circuit delta passes and fast Stage 2 grid updates.
 -- Idempotent: safe to re-run on worker startup (`apply-sql`).
 
 CREATE TABLE IF NOT EXISTS power_grid_dirty (
@@ -24,17 +24,8 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO power_grid_dirty (
-        table_kind, osm_type, osm_id, is_barrier, high_signal, geom, dirty_at
-    )
-    SELECT
-        'L',
-        'W',
-        r.osm_id,
-        bool_or(r.normally_open OR lower(trim(COALESCE(r.transmission_system, ''))) = 'switchable'),
-        bool_or(r.normally_open OR lower(trim(COALESCE(r.transmission_system, ''))) = 'switchable'),
-        ST_Collect(r.geom),
-        now()
+    INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
+    SELECT 'L', 'W', r.osm_id, ST_Collect(r.geom), now()
     FROM changed_rows r
     WHERE (r.kind IN ('line', 'cable') AND (r.max_voltage >= 40000 OR r.is_dc))
        OR COALESCE(r.line_subtype, '') IN ('busbar', 'bay')
@@ -43,10 +34,8 @@ BEGIN
     GROUP BY r.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
-        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
-        geom        = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
-        dirty_at    = EXCLUDED.dirty_at;
+        geom     = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
+        dirty_at = EXCLUDED.dirty_at;
 
     RETURN NULL;
 END;
@@ -61,25 +50,11 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO power_grid_dirty (
-        table_kind, osm_type, osm_id, is_barrier, high_signal, geom, dirty_at
-    )
+    INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
     SELECT
         'L',
         'W',
         n.osm_id,
-        bool_or(
-            n.normally_open
-            OR o.normally_open
-            OR lower(trim(COALESCE(n.transmission_system, ''))) = 'switchable'
-            OR lower(trim(COALESCE(o.transmission_system, ''))) = 'switchable'
-        ),
-        bool_or(
-            n.normally_open
-            OR o.normally_open
-            OR lower(trim(COALESCE(n.transmission_system, ''))) = 'switchable'
-            OR lower(trim(COALESCE(o.transmission_system, ''))) = 'switchable'
-        ),
         ST_Collect(
             CASE
                 WHEN ST_OrderingEquals(n.geom, o.geom) THEN n.geom
@@ -114,10 +89,8 @@ BEGIN
     GROUP BY n.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
-        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
-        geom        = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
-        dirty_at    = EXCLUDED.dirty_at;
+        geom     = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
+        dirty_at = EXCLUDED.dirty_at;
 
     RETURN NULL;
 END;
@@ -132,41 +105,8 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO power_grid_dirty (
-        table_kind, osm_type, osm_id, is_barrier, high_signal, geom, dirty_at
-    )
-    SELECT
-        'P',
-        r.osm_type,
-        r.osm_id,
-        bool_or(
-            r.kind = 'converter'
-            OR (
-                r.osm_type = 'N'
-                AND r.normally_open
-                AND r.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
-            )
-            OR (
-                r.osm_type = 'N'
-                AND r.line_management IS NOT NULL
-                AND 'cross' = ANY(string_to_array(lower(replace(r.line_management, ' ', '')), ';'))
-            )
-        ),
-        bool_or(
-            r.kind = 'converter'
-            OR (
-                r.osm_type = 'N'
-                AND r.normally_open
-                AND r.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
-            )
-            OR (
-                r.osm_type = 'N'
-                AND r.line_management IS NOT NULL
-                AND 'cross' = ANY(string_to_array(lower(replace(r.line_management, ' ', '')), ';'))
-            )
-        ),
-        ST_Collect(r.geom),
-        now()
+    INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
+    SELECT 'P', r.osm_type, r.osm_id, ST_Collect(r.geom), now()
     FROM changed_rows r
     WHERE r.kind IN ('converter', 'transformer')
        OR (
@@ -182,10 +122,8 @@ BEGIN
     GROUP BY r.osm_type, r.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
-        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
-        geom        = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
-        dirty_at    = EXCLUDED.dirty_at;
+        geom     = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
+        dirty_at = EXCLUDED.dirty_at;
 
     RETURN NULL;
 END;
@@ -200,86 +138,21 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO power_grid_dirty (
-        table_kind, osm_type, osm_id, is_barrier, high_signal, geom, dirty_at
-    )
-    SELECT
-        'P',
-        n.osm_type,
-        n.osm_id,
-        bool_or(
-            n.kind = 'converter'
-            OR o.kind = 'converter'
-            OR (
-                n.osm_type = 'N'
-                AND n.normally_open
-                AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
-            )
-            OR (
-                o.osm_type = 'N'
-                AND o.normally_open
-                AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
-            )
-            OR (
-                n.osm_type = 'N'
-                AND n.line_management IS NOT NULL
-                AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))
-            )
-            OR (
-                o.osm_type = 'N'
-                AND o.line_management IS NOT NULL
-                AND 'cross' = ANY(string_to_array(lower(replace(o.line_management, ' ', '')), ';'))
-            )
-        ),
-        bool_or(
-            n.kind = 'converter'
-            OR o.kind = 'converter'
-            OR (
-                n.osm_type = 'N'
-                AND n.normally_open
-                AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
-            )
-            OR (
-                o.osm_type = 'N'
-                AND o.normally_open
-                AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
-            )
-            OR (
-                n.osm_type = 'N'
-                AND n.line_management IS NOT NULL
-                AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))
-            )
-            OR (
-                o.osm_type = 'N'
-                AND o.line_management IS NOT NULL
-                AND 'cross' = ANY(string_to_array(lower(replace(o.line_management, ' ', '')), ';'))
-            )
-        ),
-        ST_Collect(n.geom),
-        now()
+    INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
+    SELECT 'P', n.osm_type, n.osm_id, ST_Collect(n.geom), now()
     FROM new_rows n
     JOIN old_rows o ON o.osm_type = n.osm_type AND o.osm_id = n.osm_id
     WHERE (
             n.kind IN ('converter', 'transformer')
+            OR o.kind IN ('converter', 'transformer')
+            OR (n.osm_type = 'N' AND n.normally_open AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole'))
+            OR (o.osm_type = 'N' AND o.normally_open AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole'))
             OR (
-                n.osm_type = 'N'
-                AND n.normally_open
-                AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
-            )
-            OR (
-                n.osm_type = 'N'
-                AND n.line_management IS NOT NULL
+                n.osm_type = 'N' AND n.line_management IS NOT NULL
                 AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))
             )
-            OR o.kind IN ('converter', 'transformer')
             OR (
-                o.osm_type = 'N'
-                AND o.normally_open
-                AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
-            )
-            OR (
-                o.osm_type = 'N'
-                AND o.line_management IS NOT NULL
+                o.osm_type = 'N' AND o.line_management IS NOT NULL
                 AND 'cross' = ANY(string_to_array(lower(replace(o.line_management, ' ', '')), ';'))
             )
           )
@@ -294,10 +167,8 @@ BEGIN
     GROUP BY n.osm_type, n.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
-        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
-        geom        = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
-        dirty_at    = EXCLUDED.dirty_at;
+        geom     = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
+        dirty_at = EXCLUDED.dirty_at;
 
     RETURN NULL;
 END;
@@ -312,26 +183,15 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO power_grid_dirty (
-        table_kind, osm_type, osm_id, is_barrier, high_signal, geom, dirty_at
-    )
-    SELECT
-        'G',
-        r.osm_type,
-        r.osm_id,
-        bool_or(power_substation_has_any(r.substation, ARRAY['converter'])),
-        bool_or(power_substation_has_any(r.substation, ARRAY['converter'])),
-        ST_Collect(r.geom),
-        now()
+    INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
+    SELECT 'G', r.osm_type, r.osm_id, ST_Collect(r.geom), now()
     FROM changed_rows r
     WHERE r.kind = 'substation'
     GROUP BY r.osm_type, r.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
-        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
-        geom        = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
-        dirty_at    = EXCLUDED.dirty_at;
+        geom     = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
+        dirty_at = EXCLUDED.dirty_at;
 
     RETURN NULL;
 END;
@@ -346,21 +206,11 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO power_grid_dirty (
-        table_kind, osm_type, osm_id, is_barrier, high_signal, geom, dirty_at
-    )
+    INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
     SELECT
         'G',
         n.osm_type,
         n.osm_id,
-        bool_or(
-            (n.kind = 'substation' AND power_substation_has_any(n.substation, ARRAY['converter']))
-            OR (o.kind = 'substation' AND power_substation_has_any(o.substation, ARRAY['converter']))
-        ),
-        bool_or(
-            (n.kind = 'substation' AND power_substation_has_any(n.substation, ARRAY['converter']))
-            OR (o.kind = 'substation' AND power_substation_has_any(o.substation, ARRAY['converter']))
-        ),
         ST_Collect(
             CASE
                 WHEN ST_OrderingEquals(n.geom, o.geom) THEN n.geom
@@ -381,10 +231,8 @@ BEGIN
     GROUP BY n.osm_type, n.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
-        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
-        geom        = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
-        dirty_at    = EXCLUDED.dirty_at;
+        geom     = COALESCE(EXCLUDED.geom, power_grid_dirty.geom),
+        dirty_at = EXCLUDED.dirty_at;
 
     RETURN NULL;
 END;
@@ -399,15 +247,11 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO power_grid_dirty (
-        table_kind, osm_type, osm_id, is_barrier, high_signal, way_ids, dirty_at
-    )
+    INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, way_ids, dirty_at)
     SELECT
         'C',
         'R',
         r.osm_id,
-        bool_or(r.normally_open OR lower(trim(COALESCE(r.transmission_system, ''))) = 'switchable'),
-        bool_or(r.normally_open OR lower(trim(COALESCE(r.transmission_system, ''))) = 'switchable'),
         COALESCE(
             (
                 SELECT array_agg(DISTINCT wid)
@@ -422,9 +266,7 @@ BEGIN
     GROUP BY r.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
-        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
-        way_ids     = COALESCE(
+        way_ids = COALESCE(
             (
                 SELECT array_agg(DISTINCT wid)
                 FROM unnest(
@@ -434,7 +276,7 @@ BEGIN
             ),
             ARRAY[]::bigint[]
         ),
-        dirty_at    = EXCLUDED.dirty_at;
+        dirty_at = EXCLUDED.dirty_at;
 
     RETURN NULL;
 END;
@@ -449,25 +291,11 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO power_grid_dirty (
-        table_kind, osm_type, osm_id, is_barrier, high_signal, way_ids, dirty_at
-    )
+    INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, way_ids, dirty_at)
     SELECT
         'C',
         'R',
         n.osm_id,
-        bool_or(
-            n.normally_open
-            OR o.normally_open
-            OR lower(trim(COALESCE(n.transmission_system, ''))) = 'switchable'
-            OR lower(trim(COALESCE(o.transmission_system, ''))) = 'switchable'
-        ),
-        bool_or(
-            n.normally_open
-            OR o.normally_open
-            OR lower(trim(COALESCE(n.transmission_system, ''))) = 'switchable'
-            OR lower(trim(COALESCE(o.transmission_system, ''))) = 'switchable'
-        ),
         COALESCE(
             (
                 SELECT array_agg(DISTINCT wid)
@@ -508,9 +336,7 @@ BEGIN
     GROUP BY n.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
-        is_barrier  = power_grid_dirty.is_barrier OR EXCLUDED.is_barrier,
-        high_signal = power_grid_dirty.high_signal OR EXCLUDED.high_signal,
-        way_ids     = COALESCE(
+        way_ids = COALESCE(
             (
                 SELECT array_agg(DISTINCT wid)
                 FROM unnest(
@@ -520,7 +346,7 @@ BEGIN
             ),
             ARRAY[]::bigint[]
         ),
-        dirty_at    = EXCLUDED.dirty_at;
+        dirty_at = EXCLUDED.dirty_at;
 
     RETURN NULL;
 END;

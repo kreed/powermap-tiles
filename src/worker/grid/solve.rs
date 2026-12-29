@@ -1020,6 +1020,7 @@ mod tests {
             is_dc: freq == LineFreq::Dc,
             way_ids: way_ids.to_vec(),
             substation_refs: vec![],
+            substation_names: vec![],
         }
     }
 

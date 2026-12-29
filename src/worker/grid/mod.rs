@@ -13,7 +13,6 @@ use anyhow::{Context, Result};
 use sqlx::PgPool;
 use tracing::{info, warn};
 
-pub(crate) use seeds::CORE_MIN_VOLTAGE;
 pub use seeds::{GRID_SEEDS, GRID_SOLVE_ADVISORY_LOCK_KEY, GridSeed, LineFreq, classify_frequency};
 pub use solve::{
     GridMembership, GridRunSummary, GridStatRow, HvdcLine, LineSplitPart, PersistedSeamRow,

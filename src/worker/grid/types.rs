@@ -187,6 +187,9 @@ pub struct MappedCircuitInput {
     pub way_ids: Vec<i64>,
     /// Explicit substation members (`role IN ('substation', 'sub_station', 'endpoint')`).
     pub substation_refs: Vec<(char, i64)>,
+    /// Pre-resolved substation names from `power_point` for explicit substation members
+    /// (ensures substations without a physically touching bulk line still appear in `subs`).
+    pub substation_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

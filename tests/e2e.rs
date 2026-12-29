@@ -1295,433 +1295,162 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
 }
 
 #[tokio::test]
-async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
-    use powermap::worker::grid_outbox::{classify_dirty_outbox, pending_high_signal_count};
+async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
+    use powermap::worker::delta::{
+        DeltaCircuitOutcome, pending_dirty_count, try_run_delta_circuit_pass,
+        try_run_fast_stage2_solve,
+    };
     use powermap::worker::grids::{GRID_SOLVE_ADVISORY_LOCK_KEY, try_compute_and_store_grids};
 
     let pool = connect().await;
-
-    // Look up existing fixture grid_ids for way 2001 (400 kV grid) and way 2033 (115 kV grid).
-    let grid_400: String = sqlx::query_scalar(
-        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2001",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("fixture way 2001 must have a grid_id");
-    let grid_115: String = sqlx::query_scalar(
-        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2033",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("fixture way 2033 must have a grid_id");
-    assert_ne!(
-        grid_400, grid_115,
-        "fixture ways 2001 and 2033 must be on distinct grids"
-    );
 
     sqlx::query("DELETE FROM power_grid_dirty")
         .execute(&pool)
         .await
         .expect("clear power_grid_dirty");
 
-    // 1. Noise rejection: <40 kV line, minor_line, non-barrier tower, and pure metadata UPDATE
-    //    must not enqueue rows into power_grid_dirty.
+    // 1. Trigger noise rejection: <40 kV line, minor_line, plain tower, and pure power_line.name
+    //    metadata update must not enqueue into power_grid_dirty.
     sqlx::query(
         "INSERT INTO power_line (
              osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
-         )
-         SELECT 990001, 'line', false, false, false, ARRAY[20000], 20000, false, geom
-         FROM power_line WHERE osm_id = 2001",
+         ) VALUES
+             (990001, 'line', false, false, false, ARRAY[20000], 20000, false,
+              ST_Transform(ST_SetSRID(ST_MakeLine(ST_MakePoint(5.50, 49.10), ST_MakePoint(5.55, 49.10)), 4326), 3857)),
+             (990002, 'minor_line', false, false, false, ARRAY[110000], 110000, false,
+              ST_Transform(ST_SetSRID(ST_MakeLine(ST_MakePoint(5.50, 49.12), ST_MakePoint(5.55, 49.12)), 4326), 3857))",
     )
     .execute(&pool)
     .await
-    .expect("insert <40 kV line");
-
-    sqlx::query(
-        "INSERT INTO power_line (
-             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
-         )
-         SELECT 990002, 'minor_line', false, false, false, ARRAY[110000], 110000, false, geom
-         FROM power_line WHERE osm_id = 2001",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert minor_line");
+    .expect("insert noise lines");
 
     sqlx::query(
         "INSERT INTO power_point (
              osm_type, osm_id, kind, construction, disused, normally_open, is_dc, geom
          ) VALUES (
              'N', 990004, 'tower', false, false, false, false,
-             ST_Transform(ST_SetSRID(ST_MakePoint(6.13, 49.61), 4326), 3857)
+             ST_Transform(ST_SetSRID(ST_MakePoint(5.50, 49.14), 4326), 3857)
          )",
     )
     .execute(&pool)
     .await
     .expect("insert non-barrier tower");
 
-    let dirty_after_noise: i64 = sqlx::query_scalar("SELECT count(*) FROM power_grid_dirty")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
     assert_eq!(
-        dirty_after_noise, 0,
+        pending_dirty_count(&pool).await.unwrap(),
+        0,
         "noise inserts (<40 kV, minor_line, plain tower) must not enqueue into power_grid_dirty"
     );
 
-    // Insert a >=40 kV line touching the isolated grid_400 stub (way 2025), clear outbox,
-    // then verify pure metadata UPDATE is ignored.
+    // 2. Insert an isolated 230 kV AC test line + mapped circuit far from fixture features,
+    //    verify Stage 1 delta detects topology_changed=true and Fast Stage 2 assigns a grid_id.
     sqlx::query(
-        "INSERT INTO power_line (
-             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
-         )
-         SELECT
-             990010,
-             'line',
-             false,
-             false,
-             false,
-             ARRAY[230000],
-             230000,
-             false,
-             ST_MakeLine(ST_EndPoint(geom), ST_Translate(ST_EndPoint(geom), -100, -100))
-         FROM power_line WHERE osm_id = 2025",
+        "INSERT INTO planet_osm_ways (id, nodes) VALUES (990020, ARRAY[990201, 990202])
+         ON CONFLICT (id) DO UPDATE SET nodes = EXCLUDED.nodes",
     )
     .execute(&pool)
     .await
-    .expect("insert 230 kV test line");
-    sqlx::query("DELETE FROM power_grid_dirty")
-        .execute(&pool)
-        .await
-        .unwrap();
+    .expect("insert synthetic slim way 990020");
 
-    sqlx::query("UPDATE power_line SET name = 'Metadata Only Rename' WHERE osm_id = 990010")
-        .execute(&pool)
+    sqlx::query(
+        "INSERT INTO power_line (
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage,
+             voltage_pretty, frequency, is_dc, geom
+         ) VALUES (
+             990020, 'line', false, false, false, ARRAY[230000], 230000, '230 kV', '50', false,
+             ST_Transform(ST_SetSRID(ST_MakeLine(ST_MakePoint(5.00, 49.00), ST_MakePoint(5.25, 49.00)), 4326), 3857)
+         )",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert 230 kV test line 990020");
+
+    sqlx::query(
+        r#"INSERT INTO power_circuit (
+             osm_id, kind, construction, disused, normally_open, max_voltage, voltage_pretty,
+             frequency, is_dc, name, way_ids, members
+         ) VALUES (
+             990021, 'circuit', false, false, false, 230000, '230 kV', '50', false,
+             'Delta Test Circuit', ARRAY[990020::bigint],
+             '[{"type":"w","id":990020,"role":"line"}]'::jsonb
+         )"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("insert test circuit 990021");
+
+    assert!(pending_dirty_count(&pool).await.unwrap() >= 1);
+
+    let delta_add = try_run_delta_circuit_pass(&pool)
         .await
-        .expect("metadata-only update on 230 kV line");
-    let dirty_after_meta: i64 = sqlx::query_scalar("SELECT count(*) FROM power_grid_dirty")
-        .fetch_one(&pool)
+        .expect("Stage 1 delta pass for added circuit 990021");
+    match delta_add {
+        DeltaCircuitOutcome::Applied(summary) => {
+            assert!(
+                summary.topology_changed,
+                "adding new mapped circuit 990021 must report topology_changed=true"
+            );
+        }
+        other => panic!("expected DeltaCircuitOutcome::Applied, got {other:?}"),
+    }
+    assert_eq!(pending_dirty_count(&pool).await.unwrap(), 0);
+
+    let fast_s2 = try_run_fast_stage2_solve(&pool)
         .await
-        .unwrap();
+        .expect("fast Stage 2 solve after delta add")
+        .expect("fast Stage 2 should acquire lock");
+    assert!(fast_s2.circuits_changed >= 1);
+
+    let c990021_grid: Option<String> =
+        sqlx::query_scalar("SELECT grid_id FROM power_solved_circuit WHERE circuit_id = 990021")
+            .fetch_one(&pool)
+            .await
+            .expect("query solved circuit 990021");
     assert_eq!(
-        dirty_after_meta, 0,
-        "metadata-only UPDATE on power_line must not enqueue into power_grid_dirty"
+        c990021_grid.as_deref(),
+        Some("#990020"),
+        "fast Stage 2 should assign deterministic unnamed grid_id #990020 to new circuit 990021"
     );
 
-    // 2. Rule 2: Barrier / split primitives immediately enqueue as is_barrier=true, high_signal=true.
-    sqlx::query(
-        "INSERT INTO power_point (
-             osm_type, osm_id, kind, construction, disused, normally_open, line_management, is_dc, geom
-         ) VALUES
-             ('N', 990005, 'switch', false, false, true, NULL, false,
-              ST_Transform(ST_SetSRID(ST_MakePoint(0.01, 0.01), 4326), 3857)),
-             ('N', 990006, 'converter', false, false, false, NULL, false,
-              ST_Transform(ST_SetSRID(ST_MakePoint(0.02, 0.01), 4326), 3857)),
-             ('N', 990007, 'tower', false, false, false, 'cross', false,
-              ST_Transform(ST_SetSRID(ST_MakePoint(0.03, 0.01), 4326), 3857))",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert barrier points");
-
-    sqlx::query(
-        "INSERT INTO power_line (
-             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
-         )
-         SELECT 990008, 'line', false, false, true, ARRAY[20000], 20000, false, geom
-         FROM power_line WHERE osm_id = 2001",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert normally_open line");
-
-    let barrier_summary = classify_dirty_outbox(&pool)
-        .await
-        .expect("classify barrier outbox");
-    assert_eq!(barrier_summary.evaluated, 0);
-    assert_eq!(barrier_summary.pending_high_signal, 4);
-    assert_eq!(barrier_summary.pending_barriers, 4);
-
-    // 3. Rule 1a (spatial): Single-grid >=40 kV edit is pruned; unlabeled >=40 kV line near a grid is promoted.
-    sqlx::query("DELETE FROM power_grid_dirty")
+    // 3. Pure metadata rename on power_circuit updates power_circuit_summary via Stage 1 delta
+    //    with topology_changed=false (no Stage 2 needed!).
+    sqlx::query("UPDATE power_circuit SET name = 'Delta Renamed Circuit' WHERE osm_id = 990021")
         .execute(&pool)
         .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO power_grid_membership (osm_type, osm_id, grid_id) VALUES ('W', 990010, $1)",
-    )
-    .bind(&grid_400)
-    .execute(&pool)
-    .await
-    .expect("label 990010 on grid_400");
+        .expect("rename circuit 990021");
+    assert_eq!(pending_dirty_count(&pool).await.unwrap(), 1);
 
-    sqlx::query("UPDATE power_line SET max_voltage = 220000 WHERE osm_id = 990010")
-        .execute(&pool)
+    let delta_meta = try_run_delta_circuit_pass(&pool)
         .await
-        .expect("single-grid voltage update on 990010");
-    let single_grid_summary = classify_dirty_outbox(&pool)
-        .await
-        .expect("classify single-grid line edit");
-    assert_eq!(single_grid_summary.evaluated, 1);
-    assert_eq!(single_grid_summary.promoted, 0);
-    assert_eq!(single_grid_summary.pruned, 1);
-    assert_eq!(single_grid_summary.pending_high_signal, 0);
-
-    // Remove grid membership so 990010 becomes a newly added unlabeled >=40 kV line touching
-    // only grid_400 (way 2025): single-grid unlabeled additions must also be pruned so routine
-    // single-grid mapping does not trigger accelerated solves.
-    sqlx::query("DELETE FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 990010")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE power_line SET max_voltage = 230000 WHERE osm_id = 990010")
-        .execute(&pool)
-        .await
-        .expect("unlabeled bulk line update on 990010");
-    let unlabeled_single_grid_summary = classify_dirty_outbox(&pool)
-        .await
-        .expect("classify unlabeled bulk line touching only grid_400");
-    assert_eq!(unlabeled_single_grid_summary.evaluated, 1);
-    assert_eq!(unlabeled_single_grid_summary.promoted, 0);
-    assert_eq!(unlabeled_single_grid_summary.pruned, 1);
-    assert_eq!(unlabeled_single_grid_summary.pending_high_signal, 0);
-    assert_eq!(unlabeled_single_grid_summary.pending_barriers, 0);
-
-    // 3b. Topological mid-air crossing rejection: a line anchored to single-grid node 807
-    //     (way 2025, grid_400) whose geometry crosses grid_115 (way 2002) in mid-span without
-    //     sharing a node in planet_osm_ways must be pruned, while sharing node 112 with way 2002
-    //     must promote it.
-    sqlx::query("DELETE FROM power_line WHERE osm_id = 990010")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM power_grid_dirty")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO power_line (
-             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
-         )
-         SELECT
-             990014,
-             'line',
-             false,
-             false,
-             false,
-             ARRAY[400000],
-             400000,
-             false,
-             ST_MakeLine(ARRAY[
-                 ST_EndPoint(a.geom),
-                 ST_LineInterpolatePoint(b.geom, 0.5),
-                 ST_Translate(ST_LineInterpolatePoint(b.geom, 0.5), 1000, 0)
-             ])
-         FROM power_line a, power_line b
-         WHERE a.osm_id = 2025 AND b.osm_id = 2002",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert crossing line 990014");
-    sqlx::query(
-        "INSERT INTO power_grid_membership (osm_type, osm_id, grid_id) VALUES ('W', 990014, $1)",
-    )
-    .bind(&grid_400)
-    .execute(&pool)
-    .await
-    .expect("label 990014 on grid_400");
-    sqlx::query(
-        "INSERT INTO planet_osm_ways (id, nodes, tags)
-         VALUES (990014, ARRAY[807::bigint, 999999::bigint], '{}'::jsonb)",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert slim nodes for 990014");
-    sqlx::query("DELETE FROM power_grid_dirty")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    sqlx::query("UPDATE power_line SET max_voltage = 380000 WHERE osm_id = 990014")
-        .execute(&pool)
-        .await
-        .expect("update crossing line 990014 without shared node on grid_115");
-    let crossing_summary = classify_dirty_outbox(&pool)
-        .await
-        .expect("classify mid-air crossing edit");
-    assert_eq!(crossing_summary.evaluated, 1);
-    assert_eq!(crossing_summary.promoted, 0);
-    assert_eq!(crossing_summary.pruned, 1);
-    assert_eq!(crossing_summary.pending_high_signal, 0);
-
-    sqlx::query(
-        "UPDATE planet_osm_ways SET nodes = ARRAY[807::bigint, 112::bigint] WHERE id = 990014",
-    )
-    .execute(&pool)
-    .await
-    .expect("connect 990014 to way 2002 node 112");
-    sqlx::query("UPDATE power_line SET max_voltage = 400000 WHERE osm_id = 990014")
-        .execute(&pool)
-        .await
-        .expect("update 990014 after sharing node with grid_115");
-    let shared_node_summary = classify_dirty_outbox(&pool)
-        .await
-        .expect("classify shared-node cross-grid edit");
-    assert_eq!(shared_node_summary.evaluated, 1);
-    assert_eq!(shared_node_summary.promoted, 1);
-    assert_eq!(shared_node_summary.pending_high_signal, 1);
-
-    // 4. Rule 1b (circuits): Single-grid circuit is pruned; multi-grid circuit is promoted.
-    sqlx::query("DELETE FROM power_grid_dirty")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO power_circuit (
-             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, way_ids
-         ) VALUES
-             (990011, 'circuit', false, false, false, ARRAY[400000], 400000, false, ARRAY[2001::bigint, 2031::bigint]),
-             (990012, 'circuit', false, false, false, ARRAY[400000], 400000, false, ARRAY[2001::bigint, 2033::bigint])",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert single-grid and dual-grid circuits");
-
-    let circuit_summary = classify_dirty_outbox(&pool)
-        .await
-        .expect("classify circuit edits");
-    assert_eq!(circuit_summary.evaluated, 2);
-    assert_eq!(circuit_summary.promoted, 1);
-    assert_eq!(circuit_summary.pruned, 1);
-    assert_eq!(circuit_summary.pending_high_signal, 1);
-    let remaining_circuit: i64 = sqlx::query_scalar(
-        "SELECT osm_id FROM power_grid_dirty WHERE table_kind = 'C' AND high_signal",
+        .expect("Stage 1 delta pass for metadata rename");
+    match delta_meta {
+        DeltaCircuitOutcome::Applied(summary) => {
+            assert!(
+                !summary.topology_changed,
+                "pure circuit name rename must report topology_changed=false"
+            );
+        }
+        other => panic!("expected DeltaCircuitOutcome::Applied, got {other:?}"),
+    }
+    let renamed_json: String = sqlx::query_scalar(
+        "SELECT circuits FROM power_circuit_summary WHERE member_kind = 'L' AND osm_type = 'W' AND osm_id = 990020",
     )
     .fetch_one(&pool)
     .await
-    .expect("dual-grid circuit 990012 should remain high_signal");
-    assert_eq!(remaining_circuit, 990012);
-
-    // 5. Rule 1a (substation polygon): Dual-grid substation polygon is promoted.
-    //    Insert matching power_point first so parallel polygon/label invariant checks stay green.
-    sqlx::query("DELETE FROM power_grid_dirty")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO power_point (
-             osm_type, osm_id, kind, construction, disused, normally_open, is_dc, geom
-         )
-         SELECT 'W', 990013, 'substation', false, false, false, false, ST_StartPoint(geom)
-         FROM power_line WHERE osm_id = 2001",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert label point for dual-grid substation");
-    sqlx::query(
-        "INSERT INTO power_polygon (
-             osm_type, osm_id, kind, construction, disused, geom
-         )
-         SELECT
-             'W',
-             990013,
-             'substation',
-             false,
-             false,
-             ST_Multi(ST_Buffer(ST_MakeLine(ST_StartPoint(a.geom), ST_StartPoint(b.geom)), 20))
-         FROM power_line a, power_line b
-         WHERE a.osm_id = 2001 AND b.osm_id = 2033",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert dual-grid substation polygon");
-
-    let sub_summary = classify_dirty_outbox(&pool)
-        .await
-        .expect("classify dual-grid substation");
-    assert_eq!(sub_summary.evaluated, 1);
-    assert_eq!(sub_summary.promoted, 1);
-    assert_eq!(sub_summary.pending_high_signal, 1);
-
-    // 5b. Overhead flyover substation rejection: a substation touching grid_400's endpoint
-    //     plus the mid-span of grid_115 (way 2002, not terminating) must be pruned.
-    sqlx::query("DELETE FROM power_grid_dirty")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO power_point (
-             osm_type, osm_id, kind, construction, disused, normally_open, is_dc, geom
-         )
-         SELECT 'W', 990015, 'substation', false, false, false, false, ST_EndPoint(geom)
-         FROM power_line WHERE osm_id = 2025",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert label point for flyover substation");
-    sqlx::query(
-        "INSERT INTO power_polygon (
-             osm_type, osm_id, kind, construction, disused, geom
-         )
-         SELECT
-             'W',
-             990015,
-             'substation',
-             false,
-             false,
-             ST_Multi(ST_Union(
-                 ST_Buffer(ST_EndPoint(a.geom), 20),
-                 ST_Buffer(ST_LineInterpolatePoint(b.geom, 0.25), 20)
-             ))
-         FROM power_line a, power_line b
-         WHERE a.osm_id = 2025 AND b.osm_id = 2002",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert flyover substation polygon");
-
-    let flyover_summary = classify_dirty_outbox(&pool)
-        .await
-        .expect("classify flyover substation");
-    assert_eq!(flyover_summary.evaluated, 1);
-    assert_eq!(flyover_summary.promoted, 0);
-    assert_eq!(flyover_summary.pruned, 1);
-    assert_eq!(flyover_summary.pending_high_signal, 0);
-
-    // Clean up all synthetic live rows (deleting barrier points keeps high-signal rows in power_grid_dirty).
-    sqlx::query("DELETE FROM power_polygon WHERE osm_type = 'W' AND osm_id IN (990013, 990015)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "DELETE FROM power_point WHERE osm_id IN (990004, 990005, 990006, 990007, 990013, 990015)",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("DELETE FROM power_line WHERE osm_id IN (990001, 990002, 990008, 990010, 990014)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM planet_osm_ways WHERE id = 990014")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 990014")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM power_circuit WHERE osm_id IN (990011, 990012)")
-        .execute(&pool)
-        .await
-        .unwrap();
-
+    .expect("query updated power_circuit_summary");
     assert!(
-        pending_high_signal_count(&pool).await.unwrap() >= 1,
-        "expected pending high-signal dirty rows before solve"
+        renamed_json.contains("Delta Renamed Circuit"),
+        "power_circuit_summary should reflect renamed circuit immediately: {renamed_json}"
     );
 
-    // 6. Advisory lock prevents overlapping grid passes, and releasing it allows solve + outbox drain.
+    // 4. Pure metadata update on power_line.name must NOT enqueue into power_grid_dirty.
+    sqlx::query("UPDATE power_line SET name = 'Ignored Line Rename' WHERE osm_id = 990020")
+        .execute(&pool)
+        .await
+        .expect("rename line 990020");
+    assert_eq!(pending_dirty_count(&pool).await.unwrap(), 0);
+
+    // 5. Advisory lock prevents overlapping delta & full passes.
     let mut lock_conn = pool
         .acquire()
         .await
@@ -1731,15 +1460,13 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
         .fetch_one(&mut *lock_conn)
         .await
         .expect("acquire advisory lock");
-    assert!(got_lock, "test connection should acquire advisory lock");
+    assert!(got_lock);
 
-    let skipped = try_compute_and_store_grids(&pool)
-        .await
-        .expect("try_compute_and_store_grids while locked should not error");
-    assert!(
-        skipped.is_none(),
-        "try_compute_and_store_grids must return None when another session holds the advisory lock"
+    assert_eq!(
+        try_run_delta_circuit_pass(&pool).await.unwrap(),
+        DeltaCircuitOutcome::Locked
     );
+    assert!(try_compute_and_store_grids(&pool).await.unwrap().is_none());
 
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
@@ -1748,19 +1475,26 @@ async fn grid_dirty_outbox_triggers_classification_and_advisory_lock() {
         .expect("release advisory lock");
     drop(lock_conn);
 
-    let solved = try_compute_and_store_grids(&pool)
+    // Cleanup synthetic rows and re-run delta + fast Stage 2 to leave DB spotless.
+    sqlx::query("DELETE FROM power_circuit WHERE osm_id = 990021")
+        .execute(&pool)
         .await
-        .expect("try_compute_and_store_grids after unlock should succeed");
-    assert!(
-        solved.is_some(),
-        "try_compute_and_store_grids should run once advisory lock is released"
-    );
-
-    assert_eq!(
-        pending_high_signal_count(&pool).await.unwrap(),
-        0,
-        "successful grid solve must drain power_grid_dirty up to solve start"
-    );
+        .unwrap();
+    sqlx::query("DELETE FROM power_line WHERE osm_id IN (990001, 990002, 990020)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM power_point WHERE osm_type = 'N' AND osm_id = 990004")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM planet_osm_ways WHERE id = 990020")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _ = try_run_delta_circuit_pass(&pool).await.unwrap();
+    let _ = try_run_fast_stage2_solve(&pool).await.unwrap();
+    assert_eq!(pending_dirty_count(&pool).await.unwrap(), 0);
 }
 
 #[tokio::test]

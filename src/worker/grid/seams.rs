@@ -1294,6 +1294,7 @@ mod tests {
                 is_dc: false,
                 way_ids: vec![101, 102],
                 substation_refs: vec![('W', 80_001)],
+                substation_names: vec![],
             },
             MappedCircuitInput {
                 osm_id: 7002,
@@ -1307,6 +1308,7 @@ mod tests {
                 is_dc: false,
                 way_ids: vec![201, 202],
                 substation_refs: vec![('W', 80_001)],
+                substation_names: vec![],
             },
         ];
 
@@ -1373,6 +1375,7 @@ mod tests {
                 is_dc: false,
                 way_ids: vec![101],
                 substation_refs: vec![],
+                substation_names: vec![],
             },
             MappedCircuitInput {
                 osm_id: 7002,
@@ -1386,6 +1389,7 @@ mod tests {
                 is_dc: false,
                 way_ids: vec![201],
                 substation_refs: vec![],
+                substation_names: vec![],
             },
         ];
 
@@ -1450,6 +1454,7 @@ mod tests {
                 is_dc: false,
                 way_ids: vec![l.osm_id],
                 substation_refs: vec![],
+                substation_names: vec![],
             })
             .collect();
 

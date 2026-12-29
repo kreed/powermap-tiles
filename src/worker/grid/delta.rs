@@ -110,6 +110,23 @@ pub(crate) fn classify_owned_circuits(
     owned
 }
 
+/// Returns the number of pending dirty primitives waiting in `power_grid_dirty`.
+pub async fn pending_dirty_count(pool: &PgPool) -> Result<u64> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.power_grid_dirty') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .context("checking power_grid_dirty existence")?;
+    if !exists {
+        return Ok(0);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM power_grid_dirty")
+        .fetch_one(pool)
+        .await
+        .context("counting rows in power_grid_dirty")?;
+    Ok(count.max(0) as u64)
+}
+
 /// Execute a real-time Stage 1 delta pass for pending rows in `power_grid_dirty`.
 pub async fn try_run_delta_circuit_pass(pool: &PgPool) -> Result<DeltaCircuitOutcome> {
     let mut conn = pool
@@ -716,6 +733,16 @@ async fn run_delta_circuit_pass_locked(
              ),
              sp.geom
          FROM tmp_delta_split_stage sp;
+
+         DELETE FROM power_grid_membership m
+         WHERE (
+             (m.osm_type = 'W' AND EXISTS (SELECT 1 FROM tmp_delta_owned_ways ow WHERE ow.osm_id = m.osm_id))
+             OR EXISTS (SELECT 1 FROM tmp_delta_owned_subs os WHERE os.osm_type = m.osm_type AND os.osm_id = m.osm_id)
+         )
+           AND NOT EXISTS (
+               SELECT 1 FROM power_solved_circuit_member cm
+               WHERE cm.osm_type = m.osm_type AND cm.osm_id = m.osm_id
+           );
 
          DELETE FROM power_circuit_summary cs
          WHERE EXISTS (

@@ -737,17 +737,24 @@ async fn fetch_mapped_circuits(
          ),
          sub_agg AS (
              SELECT
-                 circuit_id,
-                 array_agg(DISTINCT (CASE mtype WHEN 'w' THEN 'W' ELSE 'R' END || mid::text)) AS sub_refs
-             FROM direct_members
-             WHERE mtype IN ('w', 'r') AND role IN ('substation', 'sub_station', 'endpoint')
-             GROUP BY circuit_id
+                 dm.circuit_id,
+                 array_agg(DISTINCT (CASE dm.mtype WHEN 'w' THEN 'W' ELSE 'R' END || dm.mid::text))
+                     FILTER (WHERE dm.mtype IN ('w', 'r')) AS sub_refs,
+                 array_agg(DISTINCT pt.name ORDER BY pt.name)
+                     FILTER (WHERE pt.name IS NOT NULL AND pt.name <> '') AS sub_names
+             FROM direct_members dm
+             LEFT JOIN power_point pt
+               ON pt.osm_type = (CASE dm.mtype WHEN 'n' THEN 'N' WHEN 'w' THEN 'W' ELSE 'R' END)::char(1)
+              AND pt.osm_id = dm.mid
+             WHERE dm.mtype IN ('n', 'w', 'r') AND dm.role IN ('substation', 'sub_station', 'endpoint')
+             GROUP BY dm.circuit_id
          )
          SELECT
              pc.osm_id, pc.kind, pc.normally_open, pc.transmission_system,
              pc.max_voltage, pc.voltage_pretty, pc.frequency, pc.is_dc,
              COALESCE(wa.way_ids, pc.way_ids, ARRAY[]::bigint[]) AS way_ids,
-             COALESCE(sa.sub_refs, ARRAY[]::text[]) AS sub_refs
+             COALESCE(sa.sub_refs, ARRAY[]::text[]) AS sub_refs,
+             COALESCE(sa.sub_names, ARRAY[]::text[]) AS sub_names
          FROM power_circuit pc
          {scope_join_pc}
          LEFT JOIN way_agg wa ON wa.circuit_id = pc.osm_id
@@ -805,6 +812,7 @@ async fn fetch_mapped_circuits(
                     Some((chars.next()?, chars.as_str().parse::<i64>().ok()?))
                 })
                 .collect(),
+            substation_names: r.get("sub_names"),
         });
     }
     Ok(mapped_circuits)
