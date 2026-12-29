@@ -344,6 +344,13 @@
   <node id="1153" version="1" lat="49.6101" lon="6.1327"/>
   <node id="1154" version="1" lat="49.6101" lon="6.1330"/>
   <node id="1155" version="1" lat="49.6103" lon="6.1327"/>
+  <!-- Busbar T-junction with power=portal node 1157 (22 kV, must not emit a connection dot) -->
+  <node id="1156" version="1" lat="49.6108" lon="6.1324"/>
+  <node id="1157" version="1" lat="49.6108" lon="6.1327">
+    <tag k="power" v="portal"/>
+  </node>
+  <node id="1158" version="1" lat="49.6108" lon="6.1330"/>
+  <node id="1159" version="1" lat="49.6110" lon="6.1327"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -1016,6 +1023,19 @@
     <nd ref="1153"/><nd ref="1155"/>
     <tag k="power" v="minor_line"/>
     <tag k="voltage" v="11000"/>
+  </way>
+  <!-- Busbar T-junction at power=portal node 1157 (22 kV): portal icon takes precedence over connection dot -->
+  <way id="2114" version="1">
+    <nd ref="1156"/><nd ref="1157"/><nd ref="1158"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="22000"/>
+  </way>
+  <way id="2115" version="1">
+    <nd ref="1157"/><nd ref="1159"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="bay"/>
+    <tag k="voltage" v="22000"/>
   </way>
 
   <!-- Relations -->
