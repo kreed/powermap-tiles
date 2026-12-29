@@ -244,6 +244,8 @@ pub struct SolvedCircuit {
     pub mode_reason: Option<SubstationModeReason>,
     pub normally_open: bool,
     pub open_reason: Option<OpenReason>,
+    /// Interior barrier OSM node ID that marked a mapped circuit open (if any).
+    pub open_via_node_id: Option<i64>,
     pub substation_osm_type: Option<char>,
     pub substation_osm_id: Option<i64>,
     pub bus_index: Option<i32>,

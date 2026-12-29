@@ -103,13 +103,13 @@ fn detect_mapped_circuit_interior_barrier(
     member_line_indices: &[usize],
     lines: &[LineInput],
     blocked_nodes: &HashMap<i64, BarrierKind>,
-) -> Option<BarrierKind> {
+) -> Option<(BarrierKind, i64)> {
     if member_line_indices.is_empty() || blocked_nodes.is_empty() {
         return None;
     }
 
     let mut blocked_way_count: HashMap<i64, (usize, BarrierKind)> = HashMap::new();
-    let mut any_blocked: Option<BarrierKind> = None;
+    let mut any_blocked: Option<(BarrierKind, i64)> = None;
 
     for &line_idx in member_line_indices {
         let nodes = &lines[line_idx].nodes;
@@ -118,16 +118,16 @@ fn detect_mapped_circuit_interior_barrier(
         for (pos, &nid) in nodes.iter().enumerate() {
             if let Some(&bkind) = blocked_nodes.get(&nid) {
                 if any_blocked.is_none() {
-                    any_blocked = Some(bkind);
+                    any_blocked = Some((bkind, nid));
                 }
                 if pos > 0 && pos + 1 < len {
-                    return Some(bkind);
+                    return Some((bkind, nid));
                 }
                 if seen_in_way.insert(nid) {
                     let entry = blocked_way_count.entry(nid).or_insert((0, bkind));
                     entry.0 += 1;
                     if entry.0 >= 2 {
-                        return Some(entry.1);
+                        return Some((entry.1, nid));
                     }
                 }
             }
@@ -135,7 +135,7 @@ fn detect_mapped_circuit_interior_barrier(
     }
 
     if member_line_indices.len() >= 2
-        && let Some(bkind) = any_blocked
+        && let Some((bkind, nid)) = any_blocked
     {
         let mut dsu = Dsu::new(member_line_indices.len());
         let mut node_owner: HashMap<i64, usize> = HashMap::new();
@@ -153,7 +153,7 @@ fn detect_mapped_circuit_interior_barrier(
         }
         let first_root = dsu.find(0);
         if (1..member_line_indices.len()).any(|i| dsu.find(i) != first_root) {
-            return Some(bkind);
+            return Some((bkind, nid));
         }
     }
 
@@ -324,17 +324,19 @@ impl<'a> Stage1Ctx<'a> {
                 None
             });
 
+            let mut open_via_node_id = None;
             if eligible_bulk_ac && !normally_open {
                 if way_freq_conflict {
                     normally_open = true;
                     open_reason = Some(OpenReason::FrequencyConflict);
-                } else if let Some(bkind) = detect_mapped_circuit_interior_barrier(
+                } else if let Some((bkind, nid)) = detect_mapped_circuit_interior_barrier(
                     &member_line_indices,
                     self.lines,
                     self.blocked_nodes,
                 ) {
                     normally_open = true;
                     open_reason = Some(OpenReason::from_barrier(bkind));
+                    open_via_node_id = Some(nid);
                 }
             }
 
@@ -406,6 +408,7 @@ impl<'a> Stage1Ctx<'a> {
                 mode_reason: None,
                 normally_open,
                 open_reason,
+                open_via_node_id,
                 substation_osm_type: None,
                 substation_osm_id: None,
                 bus_index: None,
@@ -702,6 +705,7 @@ impl<'a> Stage1Ctx<'a> {
                     mode_reason: Some(mode_reason),
                     normally_open: false,
                     open_reason: None,
+                    open_via_node_id: None,
                     substation_osm_type: Some(sub.osm_type),
                     substation_osm_id: Some(sub.osm_id),
                     bus_index: Some((bus_pos + 1) as i32),
@@ -918,6 +922,7 @@ impl<'a> Stage1Ctx<'a> {
                 mode_reason: None,
                 normally_open: false,
                 open_reason: None,
+                open_via_node_id: None,
                 substation_osm_type: None,
                 substation_osm_id: None,
                 bus_index: None,
@@ -1093,6 +1098,7 @@ impl<'a> Stage1Ctx<'a> {
                     mode_reason: Some(SubstationModeReason::NoInternalWiring),
                     normally_open: false,
                     open_reason: None,
+                    open_via_node_id: None,
                     substation_osm_type: Some(sub.osm_type),
                     substation_osm_id: Some(sub.osm_id),
                     bus_index: Some(1),

@@ -427,7 +427,7 @@
     <tag k="voltage" v="115000"/>
   </way>
 
-  <!-- Substation with internal plain power=line (no line=busbar/bay): must not coarsely bridge 2018 & 2019 -->
+  <!-- Substation with internal busbar (line=busbar): must not coarsely bridge 2018 & 2019 -->
   <way id="2016" version="1">
     <nd ref="601"/><nd ref="602"/><nd ref="603"/><nd ref="604"/><nd ref="601"/>
     <tag k="power" v="substation"/>
@@ -438,6 +438,7 @@
   <way id="2017" version="1">
     <nd ref="605"/><nd ref="606"/>
     <tag k="power" v="line"/>
+    <tag k="line" v="busbar"/>
     <tag k="voltage" v="115000"/>
   </way>
   <way id="2018" version="1">

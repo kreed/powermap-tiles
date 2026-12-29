@@ -1667,7 +1667,8 @@ async fn circuit_views_and_tiles_work_end_to_end() {
                 elem->>'op' AS op, elem->>'start' AS start_date, \
                 (elem->>'km')::double precision AS km, \
                 elem->>'subs' AS subs, \
-                jsonb_array_length(elem->'bbox') AS bbox_len \
+                jsonb_array_length(elem->'bbox') AS bbox_len, \
+                COALESCE(jsonb_array_length(elem->'edges'), 0) AS edge_len \
          FROM power_circuit_summary, \
               LATERAL jsonb_array_elements(circuits::jsonb) AS elem \
          WHERE member_kind = 'L' AND osm_type = 'W' AND osm_id = 2001 \
@@ -1676,6 +1677,10 @@ async fn circuit_views_and_tiles_work_end_to_end() {
     .fetch_one(&pool)
     .await
     .expect("power_circuit_summary missing circuit 1003 for way 2001");
+    assert!(
+        rel1003_row.get::<i32, _>("edge_len") >= 1,
+        "connected circuit 1003 should project neighbor edges into power_circuit_summary"
+    );
     assert!(
         rel1003_row
             .get::<String, _>("circuit_ids")
