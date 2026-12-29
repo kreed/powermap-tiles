@@ -69,6 +69,40 @@ pub fn format_voltages_pretty(voltages: impl IntoIterator<Item = i32>) -> Option
     )
 }
 
+fn line_voltages(line: &LineInput) -> Vec<i32> {
+    if !line.voltages.is_empty() {
+        line.voltages.iter().copied().filter(|&v| v > 0).collect()
+    } else {
+        line.max_voltage.into_iter().filter(|&v| v > 0).collect()
+    }
+}
+
+/// True when the non-empty voltage sets of incident ways at a shared node cannot
+/// be connected by shared voltage values (i.e. >= 2 disjoint voltage components).
+/// A `287 kV; 230 kV` double-circuit tower branching into `287 kV` and `230 kV`
+/// ways is connected via the shared-pylon way (not a mismatch), whereas a `287 kV`
+/// way directly touching a `230 kV` way has 2 disjoint components (mismatch).
+fn has_voltage_mismatch<'a>(ways: impl IntoIterator<Item = &'a LineInput>) -> bool {
+    let sets: Vec<Vec<i32>> = ways
+        .into_iter()
+        .map(line_voltages)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sets.len() < 2 {
+        return false;
+    }
+    let mut dsu = Dsu::new(sets.len());
+    for i in 0..sets.len() {
+        for j in (i + 1)..sets.len() {
+            if sets[i].iter().any(|v| sets[j].contains(v)) {
+                dsu.union(i, j);
+            }
+        }
+    }
+    let root0 = dsu.find(0);
+    (1..sets.len()).any(|i| dsu.find(i) != root0)
+}
+
 fn push_line_voltages(dst: &mut Vec<i32>, line: &LineInput) {
     if !line.voltages.is_empty() {
         dst.extend(line.voltages.iter().copied());
@@ -1417,27 +1451,27 @@ impl<'a> Stage1Ctx<'a> {
         inc_ways.dedup();
 
         let mut degree = 0usize;
+        let mut pass_throughs = 0usize;
         for &local_i in inc {
             let r = &self.runs[ext_run_indices[local_i]];
             let nodes = &self.lines[r.line_idx].nodes;
             for (pos, &node_val) in nodes[r.start..r.end].iter().enumerate() {
                 if node_val == nid {
                     let abs_pos = r.start + pos;
-                    degree += if abs_pos == 0 || abs_pos + 1 == nodes.len() {
-                        1
+                    if abs_pos == 0 || abs_pos + 1 == nodes.len() {
+                        degree += 1;
                     } else {
-                        2
-                    };
+                        degree += 2;
+                        pass_throughs += 1;
+                    }
                 }
             }
         }
 
-        let mut voltages: Vec<i32> = inc
-            .iter()
-            .filter_map(|&li| self.lines[self.runs[ext_run_indices[li]].line_idx].max_voltage)
-            .collect();
-        voltages.sort_unstable();
-        voltages.dedup();
+        let voltage_mismatch = has_voltage_mismatch(
+            inc.iter()
+                .map(|&li| &self.lines[self.runs[ext_run_indices[li]].line_idx]),
+        );
 
         let mut operators: Vec<&str> = inc
             .iter()
@@ -1452,9 +1486,9 @@ impl<'a> Stage1Ctx<'a> {
         operators.sort_unstable();
         operators.dedup();
 
-        let kind = if degree >= 4 {
+        let kind = if degree >= 4 && pass_throughs >= 1 {
             AnomalyKind::UnmarkedCrossing
-        } else if voltages.len() >= 2 {
+        } else if voltage_mismatch {
             AnomalyKind::VoltageMismatch
         } else if operators.len() >= 2 {
             AnomalyKind::OperatorMismatch
@@ -2203,15 +2237,17 @@ impl<'a> Stage1Ctx<'a> {
         inc_lines.dedup();
 
         let mut degree = 0usize;
+        let mut pass_throughs = 0usize;
         for &li in &inc_lines {
             let nodes = &self.lines[li].nodes;
             for (pos, &v) in nodes.iter().enumerate() {
                 if v == nid {
-                    degree += if pos == 0 || pos + 1 == nodes.len() {
-                        1
+                    if pos == 0 || pos + 1 == nodes.len() {
+                        degree += 1;
                     } else {
-                        2
-                    };
+                        degree += 2;
+                        pass_throughs += 1;
+                    }
                 }
             }
         }
@@ -2222,12 +2258,7 @@ impl<'a> Stage1Ctx<'a> {
                 .is_some_and(|&ci| self.circuits[ci].kind.is_substation_bus())
         });
 
-        let mut known_voltages: Vec<i32> = inc_lines
-            .iter()
-            .filter_map(|&li| self.lines[li].max_voltage)
-            .collect();
-        known_voltages.sort_unstable();
-        known_voltages.dedup();
+        let voltage_mismatch = has_voltage_mismatch(inc_lines.iter().map(|&li| &self.lines[li]));
 
         let all_high_conf = distinct_cids.iter().all(|cid| {
             self.circuit_id_to_idx.get(cid).is_some_and(|&ci| {
@@ -2238,9 +2269,9 @@ impl<'a> Stage1Ctx<'a> {
             })
         });
 
-        if !touches_bus && degree >= 4 {
+        if !touches_bus && degree >= 4 && pass_throughs >= 1 {
             (CircuitLinkKind::UnmarkedCrossing, 1)
-        } else if !touches_bus && known_voltages.len() >= 2 {
+        } else if !touches_bus && voltage_mismatch {
             (CircuitLinkKind::VoltageMismatch, 1)
         } else if all_high_conf {
             (CircuitLinkKind::SharedNode, 20)
@@ -2961,6 +2992,48 @@ mod tests {
                 .find(|c| c.circuit_id == 99002)
                 .unwrap()
                 .is_active_ac()
+        );
+    }
+
+    #[test]
+    fn four_endpoint_split_tower_and_multi_voltage_branch_are_not_false_anomalies() {
+        // Node 500: 4 way endpoints meeting at a loop-in/out tap tower on a 287/230 kV
+        // double-circuit corridor -> must NOT be flagged as UnmarkedCrossing or VoltageMismatch.
+        let mut dc_in = make_line(1, Some(287_000), &[10, 500]);
+        dc_in.voltages = vec![287_000, 230_000];
+        let mut dc_out = make_line(2, Some(287_000), &[500, 20]);
+        dc_out.voltages = vec![287_000, 230_000];
+        let tap_a = make_line(3, Some(230_000), &[500, 30]);
+        let tap_b = make_line(4, Some(230_000), &[500, 40]);
+
+        // Node 600: single-circuit 287 kV way directly touching single-circuit 230 kV way ->
+        // genuine disjoint voltage mismatch, MUST still be flagged.
+        let sc_287 = make_line(5, Some(287_000), &[20, 600]);
+        let sc_230 = make_line(6, Some(230_000), &[600, 70]);
+
+        let out = solve_circuits(
+            &[dc_in, dc_out, tap_a, tap_b, sc_287, sc_230],
+            &HashMap::new(),
+            &HashSet::new(),
+            &[],
+            &[],
+        );
+        let syn = out
+            .circuits
+            .iter()
+            .find(|c| c.kind == SolvedCircuitKind::SyntheticCircuit)
+            .expect("expected synthetic circuit");
+        assert!(
+            !syn.anomalies.iter().any(|a| a.node_id == 500),
+            "4-endpoint double-circuit split tower 500 should not be flagged, got {:?}",
+            syn.anomalies
+        );
+        assert!(
+            syn.anomalies
+                .iter()
+                .any(|a| a.node_id == 600 && a.kind == AnomalyKind::VoltageMismatch),
+            "disjoint 287 kV / 230 kV junction 600 must still be flagged as VoltageMismatch, got {:?}",
+            syn.anomalies
         );
     }
 }
