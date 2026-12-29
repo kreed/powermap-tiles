@@ -1367,10 +1367,10 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
 
     sqlx::query(
         r#"INSERT INTO power_circuit (
-             osm_id, kind, construction, disused, normally_open, max_voltage, voltage_pretty,
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, voltage_pretty,
              frequency, is_dc, name, way_ids, members
          ) VALUES (
-             990021, 'circuit', false, false, false, 230000, '230 kV', '50', false,
+             990021, 'circuit', false, false, false, ARRAY[230000], 230000, '230 kV', '50', false,
              'Delta Test Circuit', ARRAY[990020::bigint],
              '[{"type":"w","id":990020,"role":"line"}]'::jsonb
          )"#,
