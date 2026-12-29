@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use sqlx::{PgPool, Row};
 
 use super::db::{self, ReplicationState};
-use super::grid_outbox::{self, PendingOutboxCounts};
+use super::grid::delta;
 use crate::history::sync as history_sync;
 
 const STATUS_TABLES: &[&str] = &[
@@ -13,10 +13,14 @@ const STATUS_TABLES: &[&str] = &[
     "power_point",
     "power_polygon",
     "power_circuit",
+    "power_solved_circuit",
+    "power_solved_circuit_member",
+    "power_solved_circuit_edge",
     "power_circuit_summary",
     "power_line_lowzoom",
     "power_grid_membership",
     "power_grid_line_split",
+    "power_grid_seams",
     "power_line_history",
     "power_point_history",
     "power_polygon_history",
@@ -43,7 +47,7 @@ pub struct WorkerStatus {
     pub replication: Option<ReplicationState>,
     pub history_tables_present: bool,
     pub history_dirty: u64,
-    pub grid_dirty: PendingOutboxCounts,
+    pub grid_dirty: u64,
     pub grids: Option<GridStatus>,
     pub meta: Vec<(String, String)>,
     pub tables: Vec<TableStatus>,
@@ -53,7 +57,7 @@ pub async fn collect_status(pool: &PgPool) -> Result<WorkerStatus> {
     let replication = db::replication_state(pool).await?;
     let history_tables_present = history_sync::history_tables_exist(pool).await?;
     let history_dirty = history_sync::dirty_count(pool).await?;
-    let grid_dirty = grid_outbox::pending_counts(pool).await?;
+    let grid_dirty = delta::pending_dirty_count(pool).await?;
 
     let has_grid_stats: bool =
         sqlx::query_scalar("SELECT to_regclass('public.power_grid_stats') IS NOT NULL")
@@ -191,15 +195,7 @@ pub fn format_status(status: &WorkerStatus) -> String {
             "absent"
         }
     );
-    let _ = write!(
-        out,
-        "  grid_dirty:    {} high-signal ({} barriers), {} unclassified",
-        status.grid_dirty.high_signal, status.grid_dirty.barriers, status.grid_dirty.unclassified
-    );
-    if let Some(oldest) = status.grid_dirty.oldest_high_signal_age_secs {
-        let _ = write!(out, " [oldest: {}]", format_duration(oldest));
-    }
-    let _ = writeln!(out);
+    let _ = writeln!(out, "  grid_dirty:    {}", status.grid_dirty);
 
     match &status.grids {
         Some(g) => {
@@ -266,13 +262,7 @@ mod tests {
             }),
             history_tables_present: true,
             history_dirty: 12,
-            grid_dirty: PendingOutboxCounts {
-                unclassified: 3,
-                high_signal: 2,
-                barriers: 1,
-                oldest_high_signal_age_secs: Some(180),
-                newest_high_signal_age_secs: Some(45),
-            },
+            grid_dirty: 5,
             grids: Some(GridStatus {
                 grids: 42,
                 total_ways: 123_456,
@@ -299,11 +289,7 @@ mod tests {
         let text = format_status(&status);
         assert!(text.contains("lag:       1m 15s (75s)"));
         assert!(text.contains("history_dirty: 12 (history tables: present)"));
-        assert!(
-            text.contains(
-                "grid_dirty:    2 high-signal (1 barriers), 3 unclassified [oldest: 3m 0s]"
-            )
-        );
+        assert!(text.contains("grid_dirty:    5"));
         assert!(text.contains("Grids: 42 grids, 123456 member ways"));
         assert!(text.contains("bootstrap_completed_at: 2026-01-01 00:00:00+00"));
         assert!(text.contains("power_line"));

@@ -19,10 +19,13 @@ pub struct Metrics {
     pub lowzoom_refresh_total: AtomicU64,
     pub lowzoom_refresh_duration_ms: AtomicU64,
     pub grid_refresh_total: AtomicU64,
-    pub grid_accelerated_refresh_total: AtomicU64,
     pub grid_refresh_duration_ms: AtomicU64,
     pub grid_seed_collisions: AtomicU64,
     pub grid_dirty_count: AtomicU64,
+    pub circuit_delta_runs_total: AtomicU64,
+    pub circuit_delta_duration_ms: AtomicU64,
+    pub grid_fast_stage2_runs_total: AtomicU64,
+    pub grid_fast_stage2_duration_ms: AtomicU64,
     pub history_sync_runs_total: AtomicU64,
     pub history_sync_errors_total: AtomicU64,
     pub history_sync_rows_total: AtomicU64,
@@ -41,10 +44,15 @@ impl Metrics {
         let lowzoom_runs = self.lowzoom_refresh_total.load(Ordering::Relaxed);
         let lowzoom_secs = self.lowzoom_refresh_duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
         let grid_runs = self.grid_refresh_total.load(Ordering::Relaxed);
-        let grid_accelerated_runs = self.grid_accelerated_refresh_total.load(Ordering::Relaxed);
         let grid_secs = self.grid_refresh_duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
         let grid_collisions = self.grid_seed_collisions.load(Ordering::Relaxed);
         let grid_dirty = self.grid_dirty_count.load(Ordering::Relaxed);
+        let circuit_delta_runs = self.circuit_delta_runs_total.load(Ordering::Relaxed);
+        let circuit_delta_secs =
+            self.circuit_delta_duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        let fast_stage2_runs = self.grid_fast_stage2_runs_total.load(Ordering::Relaxed);
+        let fast_stage2_secs =
+            self.grid_fast_stage2_duration_ms.load(Ordering::Relaxed) as f64 / 1000.0;
         let history_sync_runs = self.history_sync_runs_total.load(Ordering::Relaxed);
         let history_sync_errors = self.history_sync_errors_total.load(Ordering::Relaxed);
         let history_sync_rows = self.history_sync_rows_total.load(Ordering::Relaxed);
@@ -78,21 +86,30 @@ impl Metrics {
                 "# HELP powermap_lowzoom_refresh_duration_seconds Duration of the most recent low-zoom refresh.\n",
                 "# TYPE powermap_lowzoom_refresh_duration_seconds gauge\n",
                 "powermap_lowzoom_refresh_duration_seconds {lowzoom_secs:.3}\n",
-                "# HELP powermap_grid_refresh_total Total synchronous grid membership refreshes.\n",
+                "# HELP powermap_grid_refresh_total Total full two-stage synchronous grid passes.\n",
                 "# TYPE powermap_grid_refresh_total counter\n",
                 "powermap_grid_refresh_total {grid_runs}\n",
-                "# HELP powermap_grid_accelerated_refresh_total Synchronous grid refreshes triggered by high-signal dirty outbox events.\n",
-                "# TYPE powermap_grid_accelerated_refresh_total counter\n",
-                "powermap_grid_accelerated_refresh_total {grid_accelerated_runs}\n",
-                "# HELP powermap_grid_refresh_duration_seconds Duration of the most recent synchronous grid pass.\n",
+                "# HELP powermap_grid_refresh_duration_seconds Duration of the most recent full grid pass.\n",
                 "# TYPE powermap_grid_refresh_duration_seconds gauge\n",
                 "powermap_grid_refresh_duration_seconds {grid_secs:.3}\n",
                 "# HELP powermap_grid_seed_collisions Number of curated grid seed collisions detected in the latest pass.\n",
                 "# TYPE powermap_grid_seed_collisions gauge\n",
                 "powermap_grid_seed_collisions {grid_collisions}\n",
-                "# HELP powermap_grid_dirty_count Pending high-signal dirty features in power_grid_dirty.\n",
+                "# HELP powermap_grid_dirty_count Pending dirty features in power_grid_dirty.\n",
                 "# TYPE powermap_grid_dirty_count gauge\n",
                 "powermap_grid_dirty_count {grid_dirty}\n",
+                "# HELP powermap_circuit_delta_runs_total Total real-time Stage 1 circuit delta passes completed.\n",
+                "# TYPE powermap_circuit_delta_runs_total counter\n",
+                "powermap_circuit_delta_runs_total {circuit_delta_runs}\n",
+                "# HELP powermap_circuit_delta_duration_seconds Duration of the most recent Stage 1 circuit delta pass.\n",
+                "# TYPE powermap_circuit_delta_duration_seconds gauge\n",
+                "powermap_circuit_delta_duration_seconds {circuit_delta_secs:.3}\n",
+                "# HELP powermap_grid_fast_stage2_runs_total Total fast non-spatial Stage 2 circuit-graph solves completed.\n",
+                "# TYPE powermap_grid_fast_stage2_runs_total counter\n",
+                "powermap_grid_fast_stage2_runs_total {fast_stage2_runs}\n",
+                "# HELP powermap_grid_fast_stage2_duration_seconds Duration of the most recent fast Stage 2 circuit-graph solve.\n",
+                "# TYPE powermap_grid_fast_stage2_duration_seconds gauge\n",
+                "powermap_grid_fast_stage2_duration_seconds {fast_stage2_secs:.3}\n",
                 "# HELP powermap_history_sync_runs_total Total continuous history outbox sync passes completed.\n",
                 "# TYPE powermap_history_sync_runs_total counter\n",
                 "powermap_history_sync_runs_total {history_sync_runs}\n",
@@ -120,10 +137,13 @@ impl Metrics {
             lowzoom_runs = lowzoom_runs,
             lowzoom_secs = lowzoom_secs,
             grid_runs = grid_runs,
-            grid_accelerated_runs = grid_accelerated_runs,
             grid_secs = grid_secs,
             grid_collisions = grid_collisions,
             grid_dirty = grid_dirty,
+            circuit_delta_runs = circuit_delta_runs,
+            circuit_delta_secs = circuit_delta_secs,
+            fast_stage2_runs = fast_stage2_runs,
+            fast_stage2_secs = fast_stage2_secs,
             history_sync_runs = history_sync_runs,
             history_sync_errors = history_sync_errors,
             history_sync_rows = history_sync_rows,
@@ -174,8 +194,11 @@ mod tests {
         m.replication_runs_total.store(42, Ordering::Relaxed);
         m.last_diff_duration_ms.store(1250, Ordering::Relaxed);
         m.replication_lag_seconds.store(65, Ordering::Relaxed);
-        m.grid_accelerated_refresh_total.store(3, Ordering::Relaxed);
         m.grid_dirty_count.store(2, Ordering::Relaxed);
+        m.circuit_delta_runs_total.store(11, Ordering::Relaxed);
+        m.circuit_delta_duration_ms.store(450, Ordering::Relaxed);
+        m.grid_fast_stage2_runs_total.store(5, Ordering::Relaxed);
+        m.grid_fast_stage2_duration_ms.store(820, Ordering::Relaxed);
         m.history_sync_runs_total.store(7, Ordering::Relaxed);
         m.history_sync_errors_total.store(1, Ordering::Relaxed);
         m.history_sync_rows_total.store(123, Ordering::Relaxed);
@@ -189,8 +212,11 @@ mod tests {
         assert!(body.contains("powermap_replication_runs_total 42\n"));
         assert!(body.contains("powermap_last_diff_duration_seconds 1.250\n"));
         assert!(body.contains("powermap_replication_lag_seconds 65\n"));
-        assert!(body.contains("powermap_grid_accelerated_refresh_total 3\n"));
         assert!(body.contains("powermap_grid_dirty_count 2\n"));
+        assert!(body.contains("powermap_circuit_delta_runs_total 11\n"));
+        assert!(body.contains("powermap_circuit_delta_duration_seconds 0.450\n"));
+        assert!(body.contains("powermap_grid_fast_stage2_runs_total 5\n"));
+        assert!(body.contains("powermap_grid_fast_stage2_duration_seconds 0.820\n"));
         assert!(body.contains("powermap_history_sync_runs_total 7\n"));
         assert!(body.contains("powermap_history_sync_errors_total 1\n"));
         assert!(body.contains("powermap_history_sync_rows_total 123\n"));

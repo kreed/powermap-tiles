@@ -64,8 +64,20 @@ pub async fn drop_dependent_views(pool: &PgPool) -> Result<()> {
     sqlx::raw_sql(
         "DROP MATERIALIZED VIEW IF EXISTS power_line_lowzoom;
          DROP MATERIALIZED VIEW IF EXISTS power_circuit_substation;
-         DROP MATERIALIZED VIEW IF EXISTS power_circuit_summary;
-         DROP MATERIALIZED VIEW IF EXISTS power_circuit_geom;",
+         DROP MATERIALIZED VIEW IF EXISTS power_circuit_geom;
+         DO $$
+         BEGIN
+             IF EXISTS (
+                 SELECT 1 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'public'
+                   AND c.relname = 'power_circuit_summary'
+                   AND c.relkind = 'm'
+             ) THEN
+                 DROP MATERIALIZED VIEW power_circuit_summary;
+             END IF;
+         END
+         $$;",
     )
     .execute(pool)
     .await
@@ -116,11 +128,18 @@ pub async fn apply_sql_dir(pool: &PgPool, sql_dir: &Path) -> Result<()> {
 }
 
 pub async fn refresh_lowzoom(pool: &PgPool) -> Result<()> {
-    let has_circuit_summary: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.power_circuit_summary') IS NOT NULL")
-            .fetch_one(pool)
-            .await?;
-    if has_circuit_summary {
+    let circuit_summary_is_matview: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public'
+               AND c.relname = 'power_circuit_summary'
+               AND c.relkind = 'm'
+         )",
+    )
+    .fetch_one(pool)
+    .await?;
+    if circuit_summary_is_matview {
         sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_circuit_summary;")
             .execute(pool)
             .await
