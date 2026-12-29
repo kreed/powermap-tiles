@@ -991,6 +991,7 @@ mod tests {
     ) -> LineInput {
         LineInput {
             osm_id,
+            voltages: max_voltage.into_iter().collect(),
             max_voltage,
             voltage_pretty: max_voltage.map(format_voltage_pretty),
             freq,

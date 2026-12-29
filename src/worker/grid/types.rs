@@ -132,6 +132,7 @@ pub enum SubstationMode {
 #[derive(Debug, Clone)]
 pub struct LineInput {
     pub osm_id: i64,
+    pub voltages: Vec<i32>,
     pub max_voltage: Option<i32>,
     pub voltage_pretty: Option<String>,
     pub freq: LineFreq,
