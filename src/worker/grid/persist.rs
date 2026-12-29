@@ -27,8 +27,8 @@ pub(crate) const SOLVED_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_buil
     'mr', sc.mode_reason,
     'bi', sc.bus_index,
     'bc', sc.bus_count,
-    'or', sc.open_reason,
-    'onid', sc.open_via_node_id,
+    'nbr', sc.non_bridging_reason,
+    'nbnid', sc.non_bridging_via_node_id,
     'anom', NULLIF(sc.anomaly_count, 0),
     'anoms', sc.anomalies,
     'ec', CASE WHEN ce.edge_count > 25 THEN ce.edge_count END,
@@ -44,7 +44,7 @@ pub(crate) const SOLVED_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_buil
     'op', pc.operator,
     'op_wd', pc.operator_wikidata,
     'start', pc.start_date,
-    'open', NULLIF(sc.normally_open, false),
+    'nb', NULLIF(sc.non_bridging, false),
     'const', NULLIF(COALESCE(pc.construction, false), false),
     'disused', NULLIF(COALESCE(pc.disused, false), false),
     'km', NULLIF(sc.length_km, 0.0),
@@ -367,9 +367,9 @@ pub(crate) async fn copy_solved_circuits<'a>(
             .raw(c.kind.as_str())
             .bool_col(c.kind.is_synthetic())
             .opt_raw(c.mode_reason.map(|mr| mr.as_str()))
-            .bool_col(c.normally_open)
-            .opt_raw(c.open_reason.map(|or| or.as_str()))
-            .opt_raw(c.open_via_node_id)
+            .bool_col(c.non_bridging)
+            .opt_raw(c.non_bridging_reason.map(|r| r.as_str()))
+            .opt_raw(c.non_bridging_via_node_id)
             .opt_str(grid_id_for(c))
             .opt_raw(c.substation_osm_type)
             .opt_raw(c.substation_osm_id)
@@ -390,8 +390,8 @@ pub(crate) async fn copy_solved_circuits<'a>(
     tsv.copy_into(
         conn,
         table,
-        "circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason, \
-         open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count, \
+        "circuit_id, kind, is_synthetic, mode_reason, non_bridging, non_bridging_reason, \
+         non_bridging_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count, \
          max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km, \
          substation_names, bbox, anomaly_count, anomalies",
     )
@@ -817,7 +817,8 @@ async fn run_stage3_feature_inheritance(
           AND s.kind = 'substation' AND NOT s.disused AND NOT s.construction
          JOIN power_line l
            ON l.kind IN ('line', 'cable')
-          AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+          AND NOT l.is_dc AND NOT l.disused AND NOT l.construction
+          AND NOT l.normally_open AND lower(trim(COALESCE(l.transmission_system, ''))) <> 'switchable'
           AND (l.max_voltage IS NULL OR l.max_voltage < $1)
           AND ST_DWithin(s.geom, l.geom, 15)
           AND (ST_DWithin(s.geom, ST_StartPoint(l.geom), 15) OR ST_DWithin(s.geom, ST_EndPoint(l.geom), 15))
@@ -841,7 +842,8 @@ async fn run_stage3_feature_inheritance(
              FROM power_grid_membership_stage m
              JOIN power_line l ON m.osm_type = 'W' AND l.osm_id = m.osm_id
              WHERE l.kind IN ('line', 'cable')
-               AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+               AND NOT l.disused AND NOT l.construction
+               AND NOT l.normally_open AND lower(trim(COALESCE(l.transmission_system, ''))) <> 'switchable'
              UNION ALL
              SELECT unnest(COALESCE(sp.grid_ids, ARRAY[sp.grid_id])) AS grid_id, sp.geom
              FROM power_grid_line_split_stage sp
@@ -1040,7 +1042,7 @@ pub(crate) fn circuit_summary_insert_sql(
          SELECT
              wl.member_kind, wl.osm_type, wl.osm_id,
              ';' || string_agg(ai.circuit_id::text, ';' ORDER BY ai.circuit_id) || ';',
-             jsonb_agg(ai.info ORDER BY (ai.circuit_id < 0) ASC, ai.max_voltage DESC NULLS LAST, ai.name NULLS LAST, ai.circuit_id)::text
+             jsonb_agg(ai.info ORDER BY ai.max_voltage DESC NULLS LAST, (ai.circuit_id < 0) ASC, ai.name NULLS LAST, ai.circuit_id)::text
          FROM whole_links wl
          JOIN all_info ai ON ai.circuit_id = wl.circuit_id
          GROUP BY wl.member_kind, wl.osm_type, wl.osm_id
@@ -1106,21 +1108,22 @@ async fn commit_full_stage_transaction(
          DELETE FROM power_solved_circuit c
          WHERE NOT EXISTS (SELECT 1 FROM power_solved_circuit_stage s WHERE s.circuit_id = c.circuit_id);
          INSERT INTO power_solved_circuit (
-             circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             circuit_id, kind, is_synthetic, mode_reason, non_bridging, non_bridging_reason,
+             non_bridging_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
              max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
              substation_names, bbox, anomaly_count, anomalies
          )
          SELECT
-             circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             circuit_id, kind, is_synthetic, mode_reason, non_bridging, non_bridging_reason,
+             non_bridging_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
              max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
              substation_names, bbox, anomaly_count, anomalies
          FROM power_solved_circuit_stage
          ON CONFLICT (circuit_id) DO UPDATE
          SET kind = EXCLUDED.kind, is_synthetic = EXCLUDED.is_synthetic,
-             mode_reason = EXCLUDED.mode_reason, normally_open = EXCLUDED.normally_open,
-             open_reason = EXCLUDED.open_reason, open_via_node_id = EXCLUDED.open_via_node_id,
+             mode_reason = EXCLUDED.mode_reason, non_bridging = EXCLUDED.non_bridging,
+             non_bridging_reason = EXCLUDED.non_bridging_reason,
+             non_bridging_via_node_id = EXCLUDED.non_bridging_via_node_id,
              grid_id = EXCLUDED.grid_id,
              substation_osm_type = EXCLUDED.substation_osm_type,
              substation_osm_id = EXCLUDED.substation_osm_id,
@@ -1133,9 +1136,9 @@ async fn commit_full_stage_transaction(
              anomalies = EXCLUDED.anomalies
          WHERE power_solved_circuit.kind IS DISTINCT FROM EXCLUDED.kind
             OR power_solved_circuit.mode_reason IS DISTINCT FROM EXCLUDED.mode_reason
-            OR power_solved_circuit.normally_open IS DISTINCT FROM EXCLUDED.normally_open
-            OR power_solved_circuit.open_reason IS DISTINCT FROM EXCLUDED.open_reason
-            OR power_solved_circuit.open_via_node_id IS DISTINCT FROM EXCLUDED.open_via_node_id
+            OR power_solved_circuit.non_bridging IS DISTINCT FROM EXCLUDED.non_bridging
+            OR power_solved_circuit.non_bridging_reason IS DISTINCT FROM EXCLUDED.non_bridging_reason
+            OR power_solved_circuit.non_bridging_via_node_id IS DISTINCT FROM EXCLUDED.non_bridging_via_node_id
             OR power_solved_circuit.grid_id IS DISTINCT FROM EXCLUDED.grid_id
             OR power_solved_circuit.bus_index IS DISTINCT FROM EXCLUDED.bus_index
             OR power_solved_circuit.bus_count IS DISTINCT FROM EXCLUDED.bus_count

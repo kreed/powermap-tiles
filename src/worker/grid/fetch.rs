@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use sqlx::{AssertSqlSafe, Row};
 
 use super::circuits::{
-    BarrierKind, LineInput, MappedCircuitInput, MappedRelationKind, OpenReason, SubstationDetail,
-    SubstationInput, SubstationRole,
+    BarrierKind, LineInput, MappedCircuitInput, MappedRelationKind, NonBridgingReason,
+    SubstationDetail, SubstationInput, SubstationRole,
 };
 use super::seeds::{CORE_MIN_VOLTAGE, LineFreq, classify_frequency};
 
@@ -109,12 +109,12 @@ async fn materialize_barriers_and_converters(
                  CASE
                      WHEN kind = 'converter' THEN 'converter'
                      WHEN osm_type = 'N' AND normally_open AND kind = 'switch' THEN 'switch'
-                     WHEN osm_type = 'N' AND normally_open AND kind IN ('insulator', 'portal', 'tower', 'pole', 'connection', 'tap') THEN 'jumper_no'
+                     WHEN osm_type = 'N' AND lower(trim(COALESCE(jumper, ''))) = 'no' THEN 'jumper_no'
                      ELSE NULL
                  END AS barrier_kind,
                  (
                      kind = 'converter'
-                     OR (osm_type = 'N' AND normally_open AND kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
+                     OR (osm_type = 'N' AND ((normally_open AND kind = 'switch') OR lower(trim(COALESCE(jumper, ''))) = 'no'))
                  ) AS is_barrier,
                  (
                      osm_type = 'N'
@@ -124,7 +124,7 @@ async fn materialize_barriers_and_converters(
                  geom
              FROM power_point
              WHERE kind = 'converter'
-                OR (osm_type = 'N' AND normally_open AND kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
+                OR (osm_type = 'N' AND ((normally_open AND kind = 'switch') OR lower(trim(COALESCE(jumper, ''))) = 'no'))
                 OR (
                     osm_type = 'N'
                     AND line_management IS NOT NULL
@@ -148,12 +148,12 @@ async fn materialize_barriers_and_converters(
                  CASE
                      WHEN p.kind = 'converter' THEN 'converter'
                      WHEN p.osm_type = 'N' AND p.normally_open AND p.kind = 'switch' THEN 'switch'
-                     WHEN p.osm_type = 'N' AND p.normally_open AND p.kind IN ('insulator', 'portal', 'tower', 'pole', 'connection', 'tap') THEN 'jumper_no'
+                     WHEN p.osm_type = 'N' AND lower(trim(COALESCE(p.jumper, ''))) = 'no' THEN 'jumper_no'
                      ELSE NULL
                  END AS barrier_kind,
                  (
                      p.kind = 'converter'
-                     OR (p.osm_type = 'N' AND p.normally_open AND p.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
+                     OR (p.osm_type = 'N' AND ((p.normally_open AND p.kind = 'switch') OR lower(trim(COALESCE(p.jumper, ''))) = 'no'))
                  ) AS is_barrier,
                  (
                      p.osm_type = 'N'
@@ -164,7 +164,7 @@ async fn materialize_barriers_and_converters(
              FROM scope_geoms sg
              JOIN power_point p ON ST_DWithin(sg.geom, p.geom, 50)
              WHERE p.kind = 'converter'
-                OR (p.osm_type = 'N' AND p.normally_open AND p.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
+                OR (p.osm_type = 'N' AND ((p.normally_open AND p.kind = 'switch') OR lower(trim(COALESCE(p.jumper, ''))) = 'no'))
                 OR (
                     p.osm_type = 'N'
                     AND p.line_management IS NOT NULL
@@ -381,7 +381,8 @@ async fn fetch_barrier_and_crossing_nodes(
              FROM tmp_conv_polys cp
              JOIN power_line l
                ON l.kind IN ('line', 'cable')
-              AND NOT l.is_dc AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+              AND NOT l.is_dc AND NOT l.disused AND NOT l.construction
+              AND NOT l.normally_open AND lower(trim(COALESCE(l.transmission_system, ''))) <> 'switchable'
               AND l.max_voltage >= $1 AND ST_Intersects(cp.geom, l.geom)
              JOIN planet_osm_ways w ON w.id = l.osm_id
              CROSS JOIN LATERAL ST_DumpPoints(l.geom) AS dp
@@ -546,7 +547,8 @@ async fn fetch_substations(
                          SELECT 1 FROM power_line b
                          WHERE b.kind IN ('line', 'cable')
                            AND NOT b.disused AND NOT b.construction
-                           AND b.normally_open AND ST_Intersects(s.geom, b.geom)
+                           AND (b.normally_open OR lower(trim(COALESCE(b.transmission_system, ''))) = 'switchable')
+                           AND ST_Intersects(s.geom, b.geom)
                      )
                      OR EXISTS (
                          SELECT 1 FROM tmp_barrier_pts bp
@@ -731,7 +733,7 @@ async fn fetch_lines(
              l.frequency,
              l.is_dc,
              l.normally_open,
-             (COALESCE(lower(l.transmission_system), '') = 'switchable') AS is_switchable,
+             (lower(trim(COALESCE(l.transmission_system, ''))) = 'switchable') AS is_switchable,
              l.line_subtype,
              l.operator,
              ST_Length(l.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(l.geom), 4326)))) / 1000.0 AS length_km,
@@ -965,11 +967,11 @@ async fn fetch_mapped_circuits(
         mapped_circuits.push(MappedCircuitInput {
             osm_id: r.get("osm_id"),
             rel_kind,
-            normally_open: tagged_open || ts_switchable,
-            open_reason: if tagged_open {
-                Some(OpenReason::TaggedOpen)
+            non_bridging: tagged_open || ts_switchable,
+            non_bridging_reason: if tagged_open {
+                Some(NonBridgingReason::TaggedOpen)
             } else if ts_switchable {
-                Some(OpenReason::TaggedSwitchable)
+                Some(NonBridgingReason::TaggedSwitchable)
             } else {
                 None
             },

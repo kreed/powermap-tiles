@@ -111,8 +111,10 @@ BEGIN
     WHERE r.kind IN ('converter', 'transformer')
        OR (
             r.osm_type = 'N'
-            AND r.normally_open
-            AND r.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap')
+            AND (
+                (r.normally_open AND r.kind = 'switch')
+                OR lower(trim(COALESCE(r.jumper, ''))) = 'no'
+            )
           )
        OR (
             r.osm_type = 'N'
@@ -145,8 +147,8 @@ BEGIN
     WHERE (
             n.kind IN ('converter', 'transformer')
             OR o.kind IN ('converter', 'transformer')
-            OR (n.osm_type = 'N' AND n.normally_open AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
-            OR (o.osm_type = 'N' AND o.normally_open AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
+            OR (n.osm_type = 'N' AND ((n.normally_open AND n.kind = 'switch') OR lower(trim(COALESCE(n.jumper, ''))) = 'no'))
+            OR (o.osm_type = 'N' AND ((o.normally_open AND o.kind = 'switch') OR lower(trim(COALESCE(o.jumper, ''))) = 'no'))
             OR (
                 n.osm_type = 'N' AND n.line_management IS NOT NULL
                 AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))
@@ -159,6 +161,7 @@ BEGIN
       AND (
             n.kind IS DISTINCT FROM o.kind
             OR n.normally_open IS DISTINCT FROM o.normally_open
+            OR n.jumper IS DISTINCT FROM o.jumper
             OR n.line_management IS DISTINCT FROM o.line_management
             OR n.disused IS DISTINCT FROM o.disused
             OR n.construction IS DISTINCT FROM o.construction

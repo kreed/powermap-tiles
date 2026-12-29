@@ -53,7 +53,7 @@ pub enum BarrierKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OpenReason {
+pub enum NonBridgingReason {
     TaggedOpen,
     TaggedSwitchable,
     InteriorSwitch,
@@ -62,7 +62,7 @@ pub enum OpenReason {
     FrequencyConflict,
 }
 
-impl OpenReason {
+impl NonBridgingReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::TaggedOpen => "tagged_open",
@@ -261,6 +261,14 @@ pub struct LineInput {
     pub in_substation: Option<(char, i64)>,
 }
 
+impl LineInput {
+    /// True when the line's raw OSM tags mark it non-bridging for grid solving
+    /// (`normally_open=yes` or `transmission_system=switchable`).
+    pub fn is_non_bridging(&self) -> bool {
+        self.normally_open || self.is_switchable
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SubstationInput {
     pub osm_type: char,
@@ -291,8 +299,8 @@ pub enum MappedRelationKind {
 pub struct MappedCircuitInput {
     pub osm_id: i64,
     pub rel_kind: MappedRelationKind,
-    pub normally_open: bool,
-    pub open_reason: Option<OpenReason>,
+    pub non_bridging: bool,
+    pub non_bridging_reason: Option<NonBridgingReason>,
     pub max_voltage: Option<i32>,
     pub voltage_pretty: Option<String>,
     pub freq: LineFreq,
@@ -359,10 +367,10 @@ pub struct SolvedCircuit {
     pub circuit_id: i64,
     pub kind: SolvedCircuitKind,
     pub mode_reason: Option<SubstationModeReason>,
-    pub normally_open: bool,
-    pub open_reason: Option<OpenReason>,
-    /// Interior barrier OSM node ID that marked a mapped circuit open (if any).
-    pub open_via_node_id: Option<i64>,
+    pub non_bridging: bool,
+    pub non_bridging_reason: Option<NonBridgingReason>,
+    /// Interior barrier OSM node ID that marked a mapped circuit non-bridging (if any).
+    pub non_bridging_via_node_id: Option<i64>,
     pub substation_osm_type: Option<char>,
     pub substation_osm_id: Option<i64>,
     pub bus_index: Option<i32>,
@@ -393,7 +401,7 @@ pub struct SolvedCircuit {
 impl SolvedCircuit {
     /// Whether this circuit participates in Stage 2 synchronous AC grid Union-Find.
     pub fn is_active_ac(&self) -> bool {
-        if self.normally_open || self.is_dc {
+        if self.non_bridging || self.is_dc {
             return false;
         }
         if matches!(

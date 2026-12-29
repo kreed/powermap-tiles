@@ -396,33 +396,33 @@ impl<'a> Stage1Ctx<'a> {
                 way_freq
             };
 
-            let mut normally_open = mc.normally_open;
-            let mut open_reason = mc.open_reason.or(if mc.normally_open {
-                Some(OpenReason::TaggedOpen)
+            let mut non_bridging = mc.non_bridging;
+            let mut non_bridging_reason = mc.non_bridging_reason.or(if mc.non_bridging {
+                Some(NonBridgingReason::TaggedOpen)
             } else {
                 None
             });
 
-            let mut open_via_node_id = None;
-            if (eligible_bulk_ac || eligible_bulk_dc) && !normally_open {
+            let mut non_bridging_via_node_id = None;
+            if (eligible_bulk_ac || eligible_bulk_dc) && !non_bridging {
                 if let Some(open_line) =
                     member_line_indices
                         .iter()
                         .map(|&li| &self.lines[li])
                         .find(|l| {
-                            l.normally_open
+                            l.is_non_bridging()
                                 && way_mapped_count.get(&l.osm_id).copied().unwrap_or(0) == 1
                         })
                 {
-                    normally_open = true;
-                    open_reason = Some(if open_line.is_switchable {
-                        OpenReason::TaggedSwitchable
+                    non_bridging = true;
+                    non_bridging_reason = Some(if open_line.is_switchable {
+                        NonBridgingReason::TaggedSwitchable
                     } else {
-                        OpenReason::TaggedOpen
+                        NonBridgingReason::TaggedOpen
                     });
                 } else if eligible_bulk_ac && way_freq_conflict {
-                    normally_open = true;
-                    open_reason = Some(OpenReason::FrequencyConflict);
+                    non_bridging = true;
+                    non_bridging_reason = Some(NonBridgingReason::FrequencyConflict);
                 } else if eligible_bulk_ac
                     && let Some((bkind, nid)) = detect_mapped_circuit_interior_barrier(
                         &member_line_indices,
@@ -430,9 +430,9 @@ impl<'a> Stage1Ctx<'a> {
                         self.blocked_nodes,
                     )
                 {
-                    normally_open = true;
-                    open_reason = Some(OpenReason::from_barrier(bkind));
-                    open_via_node_id = Some(nid);
+                    non_bridging = true;
+                    non_bridging_reason = Some(NonBridgingReason::from_barrier(bkind));
+                    non_bridging_via_node_id = Some(nid);
                 }
             }
 
@@ -505,9 +505,9 @@ impl<'a> Stage1Ctx<'a> {
                 circuit_id: mc.osm_id,
                 kind: SolvedCircuitKind::MappedCircuit,
                 mode_reason: None,
-                normally_open,
-                open_reason,
-                open_via_node_id,
+                non_bridging,
+                non_bridging_reason,
+                non_bridging_via_node_id,
                 substation_osm_type: None,
                 substation_osm_id: None,
                 bus_index: None,
@@ -541,14 +541,14 @@ impl<'a> Stage1Ctx<'a> {
                     part_idx: -1,
                 });
                 if eligible_bulk_ac {
-                    if normally_open {
+                    if non_bridging {
                         self.line_has_open_mapped[li] = true;
                         self.line_open_ac[li].push(mc.osm_id);
                     } else {
                         self.line_active_mapped[li].push(mc.osm_id);
                     }
                 } else if eligible_bulk_dc {
-                    if normally_open {
+                    if non_bridging {
                         self.line_has_open_mapped[li] = true;
                     } else {
                         self.line_active_dc_mapped[li].push(mc.osm_id);
@@ -593,7 +593,7 @@ impl<'a> Stage1Ctx<'a> {
             if !self.line_active_mapped[idx].is_empty()
                 || !self.line_active_dc_mapped[idx].is_empty()
                 || self.line_has_open_mapped[idx]
-                || l.normally_open
+                || l.is_non_bridging()
             {
                 continue;
             }
@@ -830,9 +830,9 @@ impl<'a> Stage1Ctx<'a> {
                     circuit_id: cid,
                     kind: SolvedCircuitKind::SyntheticBusFine,
                     mode_reason: Some(mode_reason),
-                    normally_open: false,
-                    open_reason: None,
-                    open_via_node_id: None,
+                    non_bridging: false,
+                    non_bridging_reason: None,
+                    non_bridging_via_node_id: None,
                     substation_osm_type: Some(sub.osm_type),
                     substation_osm_id: Some(sub.osm_id),
                     bus_index: Some((bus_pos + 1) as i32),
@@ -1051,9 +1051,9 @@ impl<'a> Stage1Ctx<'a> {
                 circuit_id: cid,
                 kind: SolvedCircuitKind::SyntheticCircuit,
                 mode_reason: None,
-                normally_open: false,
-                open_reason: None,
-                open_via_node_id: None,
+                non_bridging: false,
+                non_bridging_reason: None,
+                non_bridging_via_node_id: None,
                 substation_osm_type: None,
                 substation_osm_id: None,
                 bus_index: None,
@@ -1247,9 +1247,9 @@ impl<'a> Stage1Ctx<'a> {
                 circuit_id: cid,
                 kind: SolvedCircuitKind::SyntheticCircuit,
                 mode_reason: None,
-                normally_open: false,
-                open_reason: None,
-                open_via_node_id: None,
+                non_bridging: false,
+                non_bridging_reason: None,
+                non_bridging_via_node_id: None,
                 substation_osm_type: None,
                 substation_osm_id: None,
                 bus_index: None,
@@ -1276,15 +1276,16 @@ impl<'a> Stage1Ctx<'a> {
         }
     }
 
-    /// Pass 4c: Synthesize unmapped `normally_open=yes` bulk AC ways as
-    /// `SyntheticCircuit { normally_open: true, open_reason: Some(TaggedOpen) }`
+    /// Pass 4c: Synthesize unmapped non-bridging (`normally_open=yes` or
+    /// `transmission_system=switchable`) bulk AC ways as
+    /// `SyntheticCircuit { non_bridging: true, non_bridging_reason }`
     /// so they emit `OpenTie` boundary edges and appear under `Not connected` in
-    /// Substation Connectivity just like mapped open circuits.
+    /// Substation Connectivity just like mapped non-bridging circuits.
     fn synthesize_open_circuits(&mut self) {
         let open_line_indices: Vec<usize> = (0..self.lines.len())
             .filter(|&li| {
                 let l = &self.lines[li];
-                l.normally_open
+                l.is_non_bridging()
                     && !l.is_dc
                     && l.in_substation.is_none()
                     && !matches!(l.freq, LineFreq::Traction | LineFreq::Mixed)
@@ -1404,13 +1405,13 @@ impl<'a> Stage1Ctx<'a> {
                 circuit_id: cid,
                 kind: SolvedCircuitKind::SyntheticCircuit,
                 mode_reason: None,
-                normally_open: true,
-                open_reason: Some(if any_switchable {
-                    OpenReason::TaggedSwitchable
+                non_bridging: true,
+                non_bridging_reason: Some(if any_switchable {
+                    NonBridgingReason::TaggedSwitchable
                 } else {
-                    OpenReason::TaggedOpen
+                    NonBridgingReason::TaggedOpen
                 }),
-                open_via_node_id: None,
+                non_bridging_via_node_id: None,
                 substation_osm_type: None,
                 substation_osm_id: None,
                 bus_index: None,
@@ -1735,9 +1736,9 @@ impl<'a> Stage1Ctx<'a> {
                 circuit_id: bus_cid,
                 kind: SolvedCircuitKind::SyntheticBusCoarse,
                 mode_reason: Some(SubstationModeReason::NoInternalWiring),
-                normally_open: false,
-                open_reason: None,
-                open_via_node_id: None,
+                non_bridging: false,
+                non_bridging_reason: None,
+                non_bridging_via_node_id: None,
                 substation_osm_type: Some(sub.osm_type),
                 substation_osm_id: Some(sub.osm_id),
                 bus_index: Some(1),
@@ -1782,7 +1783,7 @@ impl<'a> Stage1Ctx<'a> {
                 .insert(bus_cid, ac_incident_cids.iter().copied().collect());
             for &(wid, is_start) in &sub.way_ends {
                 if let Some(&li) = self.way_to_idx.get(&wid) {
-                    if self.lines[li].is_dc || self.lines[li].normally_open {
+                    if self.lines[li].is_dc || self.lines[li].is_non_bridging() {
                         continue;
                     }
                     let nodes = &self.lines[li].nodes;
@@ -2125,7 +2126,7 @@ impl<'a> Stage1Ctx<'a> {
                     for cid in self.circuits_at_converter_way_end(li, is_start) {
                         if let Some(&ci) = self.circuit_id_to_idx.get(&cid) {
                             let c = &self.circuits[ci];
-                            if c.is_dc && !c.normally_open {
+                            if c.is_dc && !c.non_bridging {
                                 dc.push(cid);
                             } else if c.is_active_ac() {
                                 ac.push(cid);
@@ -2198,7 +2199,7 @@ impl<'a> Stage1Ctx<'a> {
         // 4. Normally-open internal substation bay/jumper ways directly bridging
         //    two distinct active AC buses/circuits: emit direct `open_tie` edge.
         for l in self.lines {
-            if !l.normally_open || l.is_dc || l.in_substation.is_none() {
+            if !l.is_non_bridging() || l.is_dc || l.in_substation.is_none() {
                 continue;
             }
             let mut touched = Vec::new();
@@ -2295,7 +2296,7 @@ impl<'a> Stage1Ctx<'a> {
                 for &wid in &c.way_ids {
                     *mapped_ac_count.entry(wid).or_insert(0) += 1;
                 }
-            } else if c.is_dc && !c.normally_open {
+            } else if c.is_dc && !c.non_bridging {
                 for &wid in &c.way_ids {
                     *mapped_dc_count.entry(wid).or_insert(0) += 1;
                 }
@@ -2305,7 +2306,7 @@ impl<'a> Stage1Ctx<'a> {
         for c in &mut self.circuits {
             let counts = if c.is_active_ac() {
                 &mapped_ac_count
-            } else if c.is_dc && !c.normally_open {
+            } else if c.is_dc && !c.non_bridging {
                 &mapped_dc_count
             } else {
                 c.effective_km = 0.0;
@@ -2487,8 +2488,8 @@ mod tests {
             MappedCircuitInput {
                 osm_id: 1001,
                 rel_kind: MappedRelationKind::Circuit,
-                normally_open: false,
-                open_reason: None,
+                non_bridging: false,
+                non_bridging_reason: None,
                 max_voltage: Some(345_000),
                 voltage_pretty: Some("345 kV".to_owned()),
                 freq: LineFreq::Hz60,
@@ -2501,8 +2502,8 @@ mod tests {
             MappedCircuitInput {
                 osm_id: 1002,
                 rel_kind: MappedRelationKind::Circuit,
-                normally_open: false,
-                open_reason: None,
+                non_bridging: false,
+                non_bridging_reason: None,
                 max_voltage: Some(345_000),
                 voltage_pretty: Some("345 kV".to_owned()),
                 freq: LineFreq::Hz60,
@@ -2516,13 +2517,16 @@ mod tests {
 
         let out = solve_circuits(&lines, &blocked, &HashSet::new(), &[], &mapped);
         let c1001 = out.circuits.iter().find(|c| c.circuit_id == 1001).unwrap();
-        assert!(c1001.normally_open);
-        assert_eq!(c1001.open_reason, Some(OpenReason::InteriorSwitch));
+        assert!(c1001.non_bridging);
+        assert_eq!(
+            c1001.non_bridging_reason,
+            Some(NonBridgingReason::InteriorSwitch)
+        );
         assert!(!c1001.is_active_ac());
 
         let c1002 = out.circuits.iter().find(|c| c.circuit_id == 1002).unwrap();
-        assert!(!c1002.normally_open);
-        assert_eq!(c1002.open_reason, None);
+        assert!(!c1002.non_bridging);
+        assert_eq!(c1002.non_bridging_reason, None);
         assert!(c1002.is_active_ac());
         assert!(
             out.edges.iter().all(|e| !e.link_kind.is_conducting()),
@@ -2861,8 +2865,11 @@ mod tests {
             .iter()
             .find(|c| c.way_ids == vec![3])
             .expect("expected open synthetic circuit for normally_open way 3");
-        assert!(open_c.normally_open);
-        assert_eq!(open_c.open_reason, Some(OpenReason::TaggedOpen));
+        assert!(open_c.non_bridging);
+        assert_eq!(
+            open_c.non_bridging_reason,
+            Some(NonBridgingReason::TaggedOpen)
+        );
         assert_eq!(
             out.edges
                 .iter()
@@ -2887,7 +2894,6 @@ mod tests {
         open_way.normally_open = true;
 
         let mut switchable_way = make_line(20, Some(345_000), &[3, 4]);
-        switchable_way.normally_open = true;
         switchable_way.is_switchable = true;
 
         // Shared-pylon way referenced by 2 mapped circuits must not open either circuit.
@@ -2898,8 +2904,8 @@ mod tests {
             MappedCircuitInput {
                 osm_id: 8756002,
                 rel_kind: MappedRelationKind::Circuit,
-                normally_open: false,
-                open_reason: None,
+                non_bridging: false,
+                non_bridging_reason: None,
                 max_voltage: Some(69_000),
                 voltage_pretty: Some("69 kV".to_owned()),
                 freq: LineFreq::Hz60,
@@ -2912,8 +2918,8 @@ mod tests {
             MappedCircuitInput {
                 osm_id: 13038634,
                 rel_kind: MappedRelationKind::Circuit,
-                normally_open: false,
-                open_reason: None,
+                non_bridging: false,
+                non_bridging_reason: None,
                 max_voltage: Some(345_000),
                 voltage_pretty: Some("345 kV".to_owned()),
                 freq: LineFreq::Hz60,
@@ -2926,8 +2932,8 @@ mod tests {
             MappedCircuitInput {
                 osm_id: 99001,
                 rel_kind: MappedRelationKind::Circuit,
-                normally_open: false,
-                open_reason: None,
+                non_bridging: false,
+                non_bridging_reason: None,
                 max_voltage: Some(230_000),
                 voltage_pretty: Some("230 kV".to_owned()),
                 freq: LineFreq::Hz60,
@@ -2940,8 +2946,8 @@ mod tests {
             MappedCircuitInput {
                 osm_id: 99002,
                 rel_kind: MappedRelationKind::Circuit,
-                normally_open: false,
-                open_reason: None,
+                non_bridging: false,
+                non_bridging_reason: None,
                 max_voltage: Some(230_000),
                 voltage_pretty: Some("230 kV".to_owned()),
                 freq: LineFreq::Hz60,
@@ -2966,8 +2972,11 @@ mod tests {
             .iter()
             .find(|c| c.circuit_id == 8756002)
             .unwrap();
-        assert!(c_open.normally_open);
-        assert_eq!(c_open.open_reason, Some(OpenReason::TaggedOpen));
+        assert!(c_open.non_bridging);
+        assert_eq!(
+            c_open.non_bridging_reason,
+            Some(NonBridgingReason::TaggedOpen)
+        );
         assert!(!c_open.is_active_ac());
 
         let c_sw = out
@@ -2975,8 +2984,11 @@ mod tests {
             .iter()
             .find(|c| c.circuit_id == 13038634)
             .unwrap();
-        assert!(c_sw.normally_open);
-        assert_eq!(c_sw.open_reason, Some(OpenReason::TaggedSwitchable));
+        assert!(c_sw.non_bridging);
+        assert_eq!(
+            c_sw.non_bridging_reason,
+            Some(NonBridgingReason::TaggedSwitchable)
+        );
         assert!(!c_sw.is_active_ac());
 
         assert!(

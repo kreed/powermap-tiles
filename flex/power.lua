@@ -51,6 +51,7 @@ local power_point = osm2pgsql.define_table({
         { column = 'construction',    type = 'bool', not_null = true },
         { column = 'disused',         type = 'bool', not_null = true },
         { column = 'normally_open',   type = 'bool', not_null = true },
+        { column = 'jumper',          type = 'text' },
         { column = 'line_management', type = 'text' },
         { column = 'max_voltage',     type = 'int4' },
         { column = 'voltage_pretty',  type = 'text' },
@@ -375,27 +376,9 @@ local function label_point_for_area(geom)
     return nil
 end
 
-local function is_switchable_transmission_system(raw)
-    local ts = trim(raw)
-    if not ts then
-        return false
-    end
-    return ts:lower() == 'switchable'
-end
-
-local function is_non_bridging_line(tags)
-    return trim(tags.normally_open) == 'yes'
-        or is_switchable_transmission_system(tags.transmission_system)
-end
-
 local function is_no_jumper(tags)
     local j = trim(tags.jumper)
     return j ~= nil and j:lower() == 'no'
-end
-
-local function is_open_point(kind, tags)
-    return (kind == 'switch' and trim(tags.normally_open) == 'yes')
-        or is_no_jumper(tags)
 end
 
 local function parse_point_voltages(tags)
@@ -429,7 +412,8 @@ local function build_point_row(kind, construction, disused, tags, geom)
         location = trim(tags.location),
         construction = construction,
         disused = disused,
-        normally_open = is_open_point(kind, tags),
+        normally_open = (trim(tags.normally_open) == 'yes'),
+        jumper = trim(tags.jumper),
         line_management = trim(tags.line_management),
         max_voltage = max_voltage,
         voltage_pretty = voltage_pretty,
@@ -519,7 +503,7 @@ function osm2pgsql.process_way(object)
             layer = parse_layer(object.tags.layer),
             construction = construction,
             disused = disused,
-            normally_open = is_non_bridging_line(object.tags),
+            normally_open = (trim(object.tags.normally_open) == 'yes'),
             transmission_system = trim(object.tags.transmission_system),
             voltages = voltages_pg,
             max_voltage = max_voltage,

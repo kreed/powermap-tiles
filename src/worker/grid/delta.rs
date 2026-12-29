@@ -62,7 +62,7 @@ pub(crate) struct CircuitTopoSig {
     pub circuit_id: i64,
     pub active_ac: bool,
     pub is_dc: bool,
-    pub normally_open: bool,
+    pub non_bridging: bool,
     pub freq: LineFreq,
 }
 
@@ -497,7 +497,7 @@ async fn run_delta_circuit_pass_locked(
 
     // Load prior topological signatures & existing grid_ids for owned circuits.
     let old_owned_rows = sqlx::query(
-        "SELECT sc.circuit_id, sc.kind, sc.normally_open, sc.is_dc, sc.frequency, sc.max_voltage, sc.grid_id
+        "SELECT sc.circuit_id, sc.kind, sc.non_bridging, sc.is_dc, sc.frequency, sc.max_voltage, sc.grid_id
          FROM power_solved_circuit sc
          JOIN tmp_delta_old_owned oo ON oo.circuit_id = sc.circuit_id",
     )
@@ -509,11 +509,11 @@ async fn run_delta_circuit_pass_locked(
     for r in old_owned_rows {
         let cid: i64 = r.get("circuit_id");
         let kind_str: &str = r.get("kind");
-        let normally_open: bool = r.get("normally_open");
+        let non_bridging: bool = r.get("non_bridging");
         let is_dc: bool = r.get("is_dc");
         let freq = classify_frequency(r.get::<Option<&str>, _>("frequency"));
         let max_v: Option<i32> = r.get("max_voltage");
-        let active_ac = !normally_open
+        let active_ac = !non_bridging
             && !is_dc
             && !matches!(freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed)
             && (matches!(kind_str, "synthetic_bus_fine" | "synthetic_bus_coarse")
@@ -522,7 +522,7 @@ async fn run_delta_circuit_pass_locked(
             circuit_id: cid,
             active_ac,
             is_dc,
-            normally_open,
+            non_bridging,
             freq,
         });
         if let Some(gid) = r.get::<Option<String>, _>("grid_id") {
@@ -576,7 +576,7 @@ async fn run_delta_circuit_pass_locked(
             circuit_id: c.circuit_id,
             active_ac: c.is_active_ac(),
             is_dc: c.is_dc,
-            normally_open: c.normally_open,
+            non_bridging: c.non_bridging,
             freq: c.freq,
         })
         .collect();
@@ -662,7 +662,7 @@ async fn run_delta_circuit_pass_locked(
         "tmp_delta_new_circuit",
         new_owned_circuits.iter().copied(),
         |c| {
-            if c.is_active_ac() || (c.is_dc && !c.normally_open) {
+            if c.is_active_ac() || (c.is_dc && !c.non_bridging) {
                 existing_grid_ids.get(&c.circuit_id).map(String::as_str)
             } else {
                 None
@@ -754,21 +754,22 @@ async fn run_delta_circuit_pass_locked(
            AND NOT EXISTS (SELECT 1 FROM tmp_delta_new_circuit nc WHERE nc.circuit_id = c.circuit_id);
 
          INSERT INTO power_solved_circuit (
-             circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             circuit_id, kind, is_synthetic, mode_reason, non_bridging, non_bridging_reason,
+             non_bridging_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
              max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
              substation_names, bbox, anomaly_count, anomalies
          )
          SELECT
-             circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             circuit_id, kind, is_synthetic, mode_reason, non_bridging, non_bridging_reason,
+             non_bridging_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
              max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
              substation_names, bbox, anomaly_count, anomalies
          FROM tmp_delta_new_circuit
          ON CONFLICT (circuit_id) DO UPDATE
          SET kind = EXCLUDED.kind, is_synthetic = EXCLUDED.is_synthetic,
-             mode_reason = EXCLUDED.mode_reason, normally_open = EXCLUDED.normally_open,
-             open_reason = EXCLUDED.open_reason, open_via_node_id = EXCLUDED.open_via_node_id,
+             mode_reason = EXCLUDED.mode_reason, non_bridging = EXCLUDED.non_bridging,
+             non_bridging_reason = EXCLUDED.non_bridging_reason,
+             non_bridging_via_node_id = EXCLUDED.non_bridging_via_node_id,
              grid_id = EXCLUDED.grid_id,
              substation_osm_type = EXCLUDED.substation_osm_type,
              substation_osm_id = EXCLUDED.substation_osm_id,
@@ -932,7 +933,7 @@ async fn run_fast_stage2_locked(
 
     // 1. Load scalar Stage 1 circuits, members, and edges (zero geometry scans).
     let circuit_rows = sqlx::query(
-        "SELECT circuit_id, kind, normally_open, grid_id,
+        "SELECT circuit_id, kind, non_bridging, grid_id,
                 substation_osm_type::text AS sub_type, substation_osm_id,
                 max_voltage, frequency, is_dc, length_km, effective_km,
                 substation_names, bbox, anomaly_count
@@ -982,9 +983,9 @@ async fn run_fast_stage2_locked(
             circuit_id: cid,
             kind,
             mode_reason: None,
-            normally_open: r.get("normally_open"),
-            open_reason: None,
-            open_via_node_id: None,
+            non_bridging: r.get("non_bridging"),
+            non_bridging_reason: None,
+            non_bridging_via_node_id: None,
             substation_osm_type: r
                 .get::<Option<String>, _>("sub_type")
                 .and_then(|s| s.chars().next()),
@@ -1475,7 +1476,7 @@ mod tests {
             circuit_id: 1001,
             active_ac: true,
             is_dc: false,
-            normally_open: false,
+            non_bridging: false,
             freq: LineFreq::Hz60,
         };
         let e1 = EdgeTopoSig {
@@ -1492,7 +1493,7 @@ mod tests {
         ));
 
         let mut c1_open = c1.clone();
-        c1_open.normally_open = true;
+        c1_open.non_bridging = true;
         c1_open.active_ac = false;
         assert!(has_topology_changed(
             std::slice::from_ref(&c1),
