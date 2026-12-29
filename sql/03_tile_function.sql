@@ -256,6 +256,14 @@ BEGIN
                 gs.seams::text AS grid_seams,
                 cs.circuit_ids,
                 cs.circuits AS circuit_rels,
+                CASE
+                    WHEN ss.osm_id IS NOT NULL
+                    THEN jsonb_strip_nulls(jsonb_build_object(
+                        'r', ss.role,
+                        'd', ss.detail,
+                        'n', ss.note
+                    ))::text
+                END AS sub_solver,
                 ST_AsMVTGeom(p.geom, bounds, 8192, 256, true) AS geom
             FROM filtered p
             LEFT JOIN LATERAL (
@@ -304,6 +312,10 @@ BEGIN
                AND cs.member_kind = 'S'
                AND cs.osm_type = p.osm_type
                AND cs.osm_id = p.osm_id
+            LEFT JOIN power_solved_substation ss
+                ON p.kind = 'substation'
+               AND ss.osm_type = p.osm_type
+               AND ss.osm_id = p.osm_id
             ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
         ) pts
         UNION ALL
@@ -349,6 +361,7 @@ BEGIN
             NULL::text AS grid_seams,
             NULL::text AS circuit_ids,
             NULL::text AS circuit_rels,
+            NULL::text AS sub_solver,
             ST_AsMVTGeom(ep.geom, bounds, 8192, 256, true) AS geom
         FROM power_line l
         CROSS JOIN LATERAL (
@@ -405,7 +418,15 @@ BEGIN
             END AS grid_colliding_seeds,
             gs.seams::text AS grid_seams,
             cs.circuit_ids,
-            cs.circuits AS circuit_rels
+            cs.circuits AS circuit_rels,
+            CASE
+                WHEN ss.osm_id IS NOT NULL
+                THEN jsonb_strip_nulls(jsonb_build_object(
+                    'r', ss.role,
+                    'd', ss.detail,
+                    'n', ss.note
+                ))::text
+            END AS sub_solver
         FROM power_polygon poly
         LEFT JOIN power_point p
             ON p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id
@@ -418,6 +439,10 @@ BEGIN
            AND cs.member_kind = 'S'
            AND cs.osm_type = poly.osm_type
            AND cs.osm_id = poly.osm_id
+        LEFT JOIN power_solved_substation ss
+            ON poly.kind = 'substation'
+           AND ss.osm_type = poly.osm_type
+           AND ss.osm_id = poly.osm_id
         WHERE poly.geom && bounds
           AND power_polygon_visible(z, poly.kind, poly.substation, p.max_voltage)
     )
@@ -446,6 +471,7 @@ BEGIN
                     grid_seams,
                     circuit_ids,
                     circuit_rels,
+                    sub_solver,
                     ST_AsMVTGeom(
                         simp_geom,
                         bounds,

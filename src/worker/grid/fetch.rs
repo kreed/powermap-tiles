@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use sqlx::{AssertSqlSafe, Row};
 
 use super::circuits::{
-    BarrierKind, LineInput, MappedCircuitInput, MappedRelationKind, OpenReason, SubstationInput,
-    SubstationMode, SubstationRole,
+    BarrierKind, LineInput, MappedCircuitInput, MappedRelationKind, OpenReason, SubstationDetail,
+    SubstationInput, SubstationRole,
 };
 use super::seeds::{CORE_MIN_VOLTAGE, LineFreq, classify_frequency};
 
@@ -94,7 +94,7 @@ async fn materialize_barriers_and_converters(
 ) -> Result<()> {
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
-                              tmp_conv_polys, tmp_dc_subs, tmp_fine_subs;",
+                              tmp_conv_polys, tmp_inferred_conv_subs, tmp_fine_subs;",
     )
     .execute(&mut **conn)
     .await?;
@@ -254,38 +254,88 @@ async fn materialize_barriers_and_converters(
             .context("materializing converter polygon temp table")?;
     }
 
-    let dc_subs_sql = match scope {
+    // Infer untagged converter substations only when an active regular substation
+    // mixes both bulk DC and bulk AC endpoints (within 30 m) and has no mapped
+    // internal AC busbar/bay wiring (so finely wired AC yards adjacent to a DC
+    // cable are never clobbered into coarse converter mode).
+    let inferred_conv_sql = match scope {
         FetchScope::Full => {
-            "CREATE TEMP TABLE tmp_dc_subs AS
+            "CREATE TEMP TABLE tmp_inferred_conv_subs AS
              WITH dc_endpoints AS MATERIALIZED (
                  SELECT ST_StartPoint(geom) AS pt FROM power_line WHERE is_dc AND NOT disused AND NOT construction
                  UNION ALL
                  SELECT ST_EndPoint(geom) AS pt FROM power_line WHERE is_dc AND NOT disused AND NOT construction
+             ),
+             dc_candidates AS (
+                 SELECT DISTINCT poly.osm_type, poly.osm_id, poly.geom
+                 FROM dc_endpoints dc
+                 JOIN power_polygon poly
+                   ON poly.kind = 'substation'
+                  AND NOT poly.disused AND NOT poly.construction
+                  AND NOT power_substation_has_any(poly.substation, ARRAY['transition', 'traction', 'converter'])
+                  AND ST_DWithin(poly.geom, dc.pt, 30)
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM tmp_conv_polys cp
+                     WHERE cp.osm_type = poly.osm_type AND cp.osm_id = poly.osm_id
+                 )
              )
-             SELECT DISTINCT poly.osm_type, poly.osm_id
-             FROM dc_endpoints dc
-             JOIN power_polygon poly
-               ON poly.kind = 'substation'
-              AND NOT poly.disused AND NOT poly.construction
-              AND ST_DWithin(poly.geom, dc.pt, 30);
-             CREATE INDEX ON tmp_dc_subs (osm_type, osm_id);"
+             SELECT c.osm_type, c.osm_id
+             FROM dc_candidates c
+             WHERE EXISTS (
+                 SELECT 1 FROM power_line ac
+                 WHERE ac.kind IN ('line', 'cable')
+                   AND NOT ac.is_dc AND NOT ac.disused AND NOT ac.construction
+                   AND ac.max_voltage >= $1
+                   AND (ST_DWithin(c.geom, ST_StartPoint(ac.geom), 30) OR ST_DWithin(c.geom, ST_EndPoint(ac.geom), 30))
+             )
+               AND NOT EXISTS (
+                 SELECT 1 FROM power_line b
+                 WHERE b.kind IN ('line', 'cable')
+                   AND NOT b.is_dc AND NOT b.disused AND NOT b.construction
+                   AND COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
+                   AND ST_Intersects(c.geom, b.geom)
+             )"
         }
         FetchScope::Delta => {
-            "CREATE TEMP TABLE tmp_dc_subs AS
+            "CREATE TEMP TABLE tmp_inferred_conv_subs AS
              SELECT DISTINCT poly.osm_type, poly.osm_id
              FROM power_polygon poly
              JOIN tmp_delta_scope_subs ss ON ss.osm_type = poly.osm_type AND ss.osm_id = poly.osm_id
              JOIN power_line dc
                ON dc.is_dc AND NOT dc.disused AND NOT dc.construction
               AND (ST_DWithin(poly.geom, ST_StartPoint(dc.geom), 30) OR ST_DWithin(poly.geom, ST_EndPoint(dc.geom), 30))
-             WHERE poly.kind = 'substation' AND NOT poly.disused AND NOT poly.construction;
-             CREATE INDEX ON tmp_dc_subs (osm_type, osm_id);"
+             WHERE poly.kind = 'substation'
+               AND NOT poly.disused AND NOT poly.construction
+               AND NOT power_substation_has_any(poly.substation, ARRAY['transition', 'traction', 'converter'])
+               AND NOT EXISTS (
+                   SELECT 1 FROM tmp_conv_polys cp
+                   WHERE cp.osm_type = poly.osm_type AND cp.osm_id = poly.osm_id
+               )
+               AND EXISTS (
+                   SELECT 1 FROM power_line ac
+                   WHERE ac.kind IN ('line', 'cable')
+                     AND NOT ac.is_dc AND NOT ac.disused AND NOT ac.construction
+                     AND ac.max_voltage >= $1
+                     AND (ST_DWithin(poly.geom, ST_StartPoint(ac.geom), 30) OR ST_DWithin(poly.geom, ST_EndPoint(ac.geom), 30))
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM power_line b
+                   WHERE b.kind IN ('line', 'cable')
+                     AND NOT b.is_dc AND NOT b.disused AND NOT b.construction
+                     AND COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
+                     AND ST_Intersects(poly.geom, b.geom)
+               )"
         }
     };
-    sqlx::raw_sql(dc_subs_sql)
+    sqlx::query(inferred_conv_sql)
+        .bind(CORE_MIN_VOLTAGE)
         .execute(&mut **conn)
         .await
-        .context("materializing tmp_dc_subs")?;
+        .context("materializing tmp_inferred_conv_subs")?;
+    sqlx::raw_sql("CREATE INDEX ON tmp_inferred_conv_subs (osm_type, osm_id);")
+        .execute(&mut **conn)
+        .await
+        .context("indexing tmp_inferred_conv_subs")?;
 
     Ok(())
 }
@@ -394,7 +444,7 @@ async fn fetch_substations(
              FROM power_line l
              {way_scope_join}
              WHERE l.kind IN ('line', 'cable')
-               AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+               AND NOT l.disused AND NOT l.construction
                AND l.max_voltage >= $1
          ),
          bulk_endpoints AS (
@@ -414,11 +464,11 @@ async fn fetch_substations(
                          SELECT 1 FROM tmp_conv_polys cp
                          WHERE cp.osm_type = poly.osm_type AND cp.osm_id = poly.osm_id
                      )
-                     OR EXISTS (
-                         SELECT 1 FROM tmp_dc_subs ds
-                         WHERE ds.osm_type = poly.osm_type AND ds.osm_id = poly.osm_id
-                     )
-                 ) AS is_converter,
+                 ) AS is_explicit_converter,
+                 EXISTS (
+                     SELECT 1 FROM tmp_inferred_conv_subs ds
+                     WHERE ds.osm_type = poly.osm_type AND ds.osm_id = poly.osm_id
+                 ) AS is_inferred_converter,
                  EXISTS (
                      SELECT 1 FROM tmp_conv_polys cp
                      WHERE cp.osm_type = poly.osm_type AND cp.osm_id = poly.osm_id
@@ -435,7 +485,8 @@ async fn fetch_substations(
                  poly.osm_id,
                  poly.geom,
                  poly.is_transition,
-                 poly.is_converter,
+                 poly.is_explicit_converter,
+                 poly.is_inferred_converter,
                  poly.is_opaque_conv,
                  array_agg(e.osm_id ORDER BY e.osm_id, e.is_start) AS way_ids,
                  array_agg(e.is_start ORDER BY e.osm_id, e.is_start) AS way_is_start,
@@ -446,10 +497,10 @@ async fn fetch_substations(
              FROM sub_base poly
              JOIN bulk_endpoints e
                ON (
-                   ((poly.is_converter OR poly.is_transition OR e.is_dc) AND ST_DWithin(poly.geom, e.pt, 30))
-                   OR (NOT poly.is_converter AND NOT poly.is_transition AND NOT e.is_dc AND ST_DWithin(poly.geom, e.pt, 15))
+                   ((poly.is_explicit_converter OR poly.is_inferred_converter OR poly.is_transition OR e.is_dc) AND ST_DWithin(poly.geom, e.pt, 30))
+                   OR (NOT poly.is_explicit_converter AND NOT poly.is_inferred_converter AND NOT poly.is_transition AND NOT e.is_dc AND ST_DWithin(poly.geom, e.pt, 15))
                )
-             GROUP BY poly.osm_type, poly.osm_id, poly.geom, poly.is_transition, poly.is_converter, poly.is_opaque_conv
+             GROUP BY poly.osm_type, poly.osm_id, poly.geom, poly.is_transition, poly.is_explicit_converter, poly.is_inferred_converter, poly.is_opaque_conv
          ),
          sub_classified AS (
              SELECT
@@ -457,7 +508,8 @@ async fn fetch_substations(
                  s.osm_id,
                  s.geom,
                  s.is_transition,
-                 s.is_converter,
+                 s.is_explicit_converter,
+                 s.is_inferred_converter,
                  s.is_opaque_conv,
                  EXISTS (
                      SELECT 1 FROM power_line b
@@ -501,18 +553,19 @@ async fn fetch_substations(
              ST_XMax(ST_Transform(ST_Envelope(sc.geom), 4326)) AS east,
              ST_YMax(ST_Transform(ST_Envelope(sc.geom), 4326)) AS north,
              sc.is_transition,
-             sc.is_converter,
+             sc.is_explicit_converter,
+             sc.is_inferred_converter,
              sc.is_opaque_conv,
              sc.has_internal_wiring,
              sc.has_barriers,
              CASE
-                 WHEN NOT sc.is_converter AND NOT sc.is_transition
+                 WHEN NOT sc.is_explicit_converter AND NOT sc.is_inferred_converter AND NOT sc.is_transition
                   AND (sc.has_internal_wiring OR sc.has_barriers) AND sc.inner_way_ids IS NOT NULL
                  THEN sc.inner_way_ids
                  ELSE sc.way_ids
              END AS way_ids,
              CASE
-                 WHEN NOT sc.is_converter AND NOT sc.is_transition
+                 WHEN NOT sc.is_explicit_converter AND NOT sc.is_inferred_converter AND NOT sc.is_transition
                   AND (sc.has_internal_wiring OR sc.has_barriers) AND sc.inner_way_ids IS NOT NULL
                  THEN sc.inner_way_is_start
                  ELSE sc.way_is_start
@@ -539,35 +592,34 @@ async fn fetch_substations(
         };
         let osm_id: i64 = r.get("osm_id");
         let is_transition: bool = r.get("is_transition");
-        let is_converter: bool = r.get("is_converter");
+        let is_explicit_converter: bool = r.get("is_explicit_converter");
+        let is_inferred_converter: bool = r.get("is_inferred_converter");
         let is_opaque_conv: bool = r.get("is_opaque_conv");
         let has_internal_wiring: bool = r.get("has_internal_wiring");
         let has_barriers: bool = r.get("has_barriers");
-        let (role, mode) = if is_transition {
-            (SubstationRole::Transition, SubstationMode::NonBridging)
-        } else if is_converter {
+        let (role, detail, inferred_converter) = if is_transition {
+            let detail = if has_internal_wiring || has_barriers {
+                SubstationDetail::Detailed
+            } else {
+                SubstationDetail::Coarse
+            };
+            (SubstationRole::Transition, detail, false)
+        } else if is_explicit_converter {
             if !is_opaque_conv && (has_internal_wiring || has_barriers) {
                 fine_types.push(osm_type_str.clone());
                 fine_ids.push(osm_id);
-                (
-                    SubstationRole::Converter { opaque: false },
-                    SubstationMode::Fine { has_barriers: true },
-                )
+                (SubstationRole::Converter, SubstationDetail::Detailed, false)
             } else {
-                (
-                    SubstationRole::Converter { opaque: true },
-                    SubstationMode::NonBridging,
-                )
+                (SubstationRole::Converter, SubstationDetail::Coarse, false)
             }
+        } else if is_inferred_converter {
+            (SubstationRole::Converter, SubstationDetail::Coarse, true)
         } else if has_internal_wiring || has_barriers {
             fine_types.push(osm_type_str.clone());
             fine_ids.push(osm_id);
-            (
-                SubstationRole::Regular,
-                SubstationMode::Fine { has_barriers },
-            )
+            (SubstationRole::Standard, SubstationDetail::Detailed, false)
         } else {
-            (SubstationRole::Regular, SubstationMode::Coarse)
+            (SubstationRole::Standard, SubstationDetail::Coarse, false)
         };
         let way_ids: Vec<i64> = r.get("way_ids");
         let way_is_start: Vec<bool> = r.get("way_is_start");
@@ -587,8 +639,11 @@ async fn fetch_substations(
                 r.get::<Option<f64>, _>("east").unwrap_or(lon),
                 r.get::<Option<f64>, _>("north").unwrap_or(lat),
             ],
-            mode,
             role,
+            detail,
+            has_internal_wiring,
+            has_barriers,
+            inferred_converter,
             way_ends: way_ids
                 .into_iter()
                 .zip(way_is_start)
@@ -652,6 +707,7 @@ async fn fetch_lines(
              l.voltage_pretty,
              l.frequency,
              l.is_dc,
+             l.normally_open,
              l.line_subtype,
              l.operator,
              ST_Length(l.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(l.geom), 4326)))) / 1000.0 AS length_km,
@@ -685,7 +741,7 @@ async fn fetch_lines(
              LIMIT 1
          ) fs ON true
          WHERE l.kind IN ('line', 'cable')
-           AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
+           AND NOT l.disused AND NOT l.construction
            AND (
                l.max_voltage >= $1
                OR (NOT l.is_dc AND COALESCE(l.line_subtype, '') IN ('busbar', 'bay') AND fs.sub_id IS NOT NULL)
@@ -736,6 +792,7 @@ async fn fetch_lines(
             freq: if is_dc { LineFreq::Dc } else { freq },
             frequency_raw: freq_raw,
             is_dc,
+            normally_open: r.get("normally_open"),
             line_subtype: r.get("line_subtype"),
             operator: r.get("operator"),
             length_km: r.get::<Option<f64>, _>("length_km").unwrap_or(0.0).max(0.0),

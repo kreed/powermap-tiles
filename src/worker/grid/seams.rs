@@ -502,7 +502,7 @@ pub(crate) fn find_weighted_circuit_seams(
     // 3. Gather synchronous AC edges inside this component.
     let mut active_edges: Vec<(usize, usize, usize)> = Vec::new(); // (edge_idx, local_a, local_b)
     for (eidx, e) in circuit_out.edges.iter().enumerate() {
-        if !e.link_kind.is_synchronous_ac() {
+        if !e.link_kind.is_conducting() {
             continue;
         }
         let (Some(&ga), Some(&gb)) = (cid_to_idx.get(&e.circuit_a), cid_to_idx.get(&e.circuit_b))
@@ -1237,7 +1237,7 @@ fn print_corridor(
 #[cfg(test)]
 mod tests {
     use super::super::circuits::{
-        MappedCircuitInput, MappedRelationKind, SubstationInput, SubstationMode, SubstationRole,
+        MappedCircuitInput, MappedRelationKind, SubstationDetail, SubstationInput, SubstationRole,
         format_voltage_pretty,
     };
     use super::*;
@@ -1251,6 +1251,7 @@ mod tests {
             freq: LineFreq::Hz60,
             frequency_raw: Some("60".to_owned()),
             is_dc: false,
+            normally_open: false,
             line_subtype: None,
             operator: None,
             length_km: 20.0,
@@ -1282,8 +1283,11 @@ mod tests {
             lat: 34.50,
             lon: -91.50,
             bbox: [-91.51, 34.49, -91.49, 34.51],
-            mode: SubstationMode::Coarse,
-            role: SubstationRole::Regular,
+            role: SubstationRole::Standard,
+            detail: SubstationDetail::Coarse,
+            has_internal_wiring: false,
+            has_barriers: false,
+            inferred_converter: false,
             way_ends: vec![(102, Some(false)), (202, Some(false))],
         }];
         let mapped = vec![
