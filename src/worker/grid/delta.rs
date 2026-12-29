@@ -11,9 +11,10 @@ use super::circuits::{
 };
 use super::fetch::{FetchScope, fetch_circuit_graph_scoped};
 use super::persist::{
-    SOLVED_CIRCUIT_JSONB_EXPR, SPLIT_CIRCUIT_JSONB_EXPR, copy_and_materialize_split_lines,
-    copy_grid_memberships, copy_grid_stats, copy_seams_raw, copy_solved_circuit_edges,
-    copy_solved_circuit_members, copy_solved_circuits, seams_materialize_select_sql,
+    SOLVED_CIRCUIT_JSONB_EXPR, SPLIT_CIRCUIT_JSONB_EXPR, circuit_edges_agg_select_sql,
+    copy_and_materialize_split_lines, copy_grid_memberships, copy_grid_stats, copy_seams_raw,
+    copy_solved_circuit_edges, copy_solved_circuit_members, copy_solved_circuits,
+    seams_materialize_select_sql,
 };
 use super::seeds::{
     CORE_MIN_VOLTAGE, GRID_SEEDS, GRID_SOLVE_ADVISORY_LOCK_KEY, LineFreq, classify_frequency,
@@ -662,6 +663,11 @@ async fn run_delta_circuit_pass_locked(
     )
     .await?;
 
+    let delta_edges_select = circuit_edges_agg_select_sql(
+        "power_solved_circuit",
+        "power_solved_circuit_edge",
+        Some("tmp_delta_edge_scope"),
+    );
     let commit_sql = format!(
         "BEGIN;
          CREATE TEMP TABLE tmp_delta_touched_keys ON COMMIT DROP AS
@@ -669,6 +675,19 @@ async fn run_delta_circuit_pass_locked(
          FROM power_solved_circuit_member m
          JOIN tmp_delta_old_owned oo ON oo.circuit_id = m.circuit_id
          WHERE m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM power_solved_circuit_edge e
+         JOIN tmp_delta_old_owned oo ON oo.circuit_id = e.circuit_a OR oo.circuit_id = e.circuit_b
+         JOIN power_solved_circuit_member m
+           ON m.circuit_id = CASE WHEN oo.circuit_id = e.circuit_a THEN e.circuit_b ELSE e.circuit_a END
+          AND m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM tmp_delta_new_edge e
+         JOIN power_solved_circuit_member m
+           ON (m.circuit_id = e.circuit_a OR m.circuit_id = e.circuit_b)
+          AND m.part_idx = -1
          UNION
          SELECT DISTINCT member_kind, osm_type, osm_id FROM tmp_delta_new_member WHERE part_idx = -1
          UNION
@@ -687,27 +706,29 @@ async fn run_delta_circuit_pass_locked(
 
          INSERT INTO power_solved_circuit (
              circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
              max_voltage, voltage_pretty, frequency, is_dc, length_km,
-             substation_names, bbox, anomaly_count
+             substation_names, bbox, anomaly_count, anomalies
          )
          SELECT
              circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
              max_voltage, voltage_pretty, frequency, is_dc, length_km,
-             substation_names, bbox, anomaly_count
+             substation_names, bbox, anomaly_count, anomalies
          FROM tmp_delta_new_circuit
          ON CONFLICT (circuit_id) DO UPDATE
          SET kind = EXCLUDED.kind, is_synthetic = EXCLUDED.is_synthetic,
              mode_reason = EXCLUDED.mode_reason, normally_open = EXCLUDED.normally_open,
-             open_reason = EXCLUDED.open_reason, grid_id = EXCLUDED.grid_id,
+             open_reason = EXCLUDED.open_reason, open_via_node_id = EXCLUDED.open_via_node_id,
+             grid_id = EXCLUDED.grid_id,
              substation_osm_type = EXCLUDED.substation_osm_type,
              substation_osm_id = EXCLUDED.substation_osm_id,
              bus_index = EXCLUDED.bus_index, bus_count = EXCLUDED.bus_count,
              max_voltage = EXCLUDED.max_voltage, voltage_pretty = EXCLUDED.voltage_pretty,
              frequency = EXCLUDED.frequency, is_dc = EXCLUDED.is_dc,
              length_km = EXCLUDED.length_km, substation_names = EXCLUDED.substation_names,
-             bbox = EXCLUDED.bbox, anomaly_count = EXCLUDED.anomaly_count;
+             bbox = EXCLUDED.bbox, anomaly_count = EXCLUDED.anomaly_count,
+             anomalies = EXCLUDED.anomalies;
 
          INSERT INTO power_solved_circuit_member (circuit_id, member_kind, osm_type, osm_id, part_idx)
          SELECT circuit_id, member_kind, osm_type, osm_id, part_idx FROM tmp_delta_new_member
@@ -717,6 +738,28 @@ async fn run_delta_circuit_pass_locked(
          SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight FROM tmp_delta_new_edge
          ON CONFLICT (circuit_a, circuit_b, link_kind, via_osm_id) DO UPDATE
          SET via_osm_type = EXCLUDED.via_osm_type, weight = EXCLUDED.weight;
+
+         CREATE TEMP TABLE tmp_delta_edge_scope (circuit_id bigint PRIMARY KEY) ON COMMIT DROP;
+         INSERT INTO tmp_delta_edge_scope (circuit_id)
+         SELECT DISTINCT m.circuit_id
+         FROM tmp_delta_touched_keys tk
+         JOIN power_solved_circuit_member m
+           ON m.member_kind = tk.member_kind AND m.osm_type = tk.osm_type
+          AND m.osm_id = tk.osm_id AND m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.circuit_id
+         FROM tmp_delta_split_stage sp
+         JOIN power_solved_circuit_member m
+           ON m.member_kind = 'L' AND m.osm_type = 'W'
+          AND m.osm_id = sp.osm_id AND m.part_idx = sp.part_idx;
+
+         CREATE TEMP TABLE tmp_delta_edges (
+             circuit_id bigint PRIMARY KEY,
+             edge_count integer NOT NULL,
+             edges jsonb NOT NULL
+         ) ON COMMIT DROP;
+         INSERT INTO tmp_delta_edges (circuit_id, edge_count, edges)
+         {delta_edges_select};
 
          DELETE FROM power_grid_line_split sp
          WHERE EXISTS (SELECT 1 FROM tmp_delta_owned_ways ow WHERE ow.osm_id = sp.osm_id);
@@ -728,6 +771,7 @@ async fn run_delta_circuit_pass_locked(
                  SELECT jsonb_agg({SPLIT_CIRCUIT_JSONB_EXPR} ORDER BY sc.circuit_id)::text
                  FROM power_solved_circuit_member m
                  JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
+                 LEFT JOIN tmp_delta_edges ce ON ce.circuit_id = sc.circuit_id
                  WHERE m.member_kind = 'L' AND m.osm_type = 'W'
                    AND m.osm_id = sp.osm_id AND m.part_idx = sp.part_idx
              ),
@@ -764,6 +808,7 @@ async fn run_delta_circuit_pass_locked(
           AND m.osm_id = tk.osm_id AND m.part_idx = -1
          JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
          LEFT JOIN power_circuit pc ON NOT sc.is_synthetic AND pc.osm_id = sc.circuit_id
+         LEFT JOIN tmp_delta_edges ce ON ce.circuit_id = sc.circuit_id
          GROUP BY m.member_kind, m.osm_type, m.osm_id;
 
          DELETE FROM power_grid_dirty WHERE dirty_at <= (SELECT started_at FROM tmp_delta_params);
@@ -887,6 +932,7 @@ async fn run_fast_stage2_locked(
             mode_reason: None,
             normally_open: r.get("normally_open"),
             open_reason: None,
+            open_via_node_id: None,
             substation_osm_type: r
                 .get::<Option<String>, _>("sub_type")
                 .and_then(|s| s.chars().next()),
@@ -1169,6 +1215,11 @@ async fn run_fast_stage2_locked(
     }
 
     let seams_select = seams_materialize_select_sql("tmp_fast_seams_raw");
+    let fast_edges_select = circuit_edges_agg_select_sql(
+        "power_solved_circuit",
+        "power_solved_circuit_edge",
+        Some("tmp_fast_edge_scope"),
+    );
     let commit_sql = format!(
         "BEGIN;
          UPDATE power_solved_circuit sc
@@ -1188,12 +1239,48 @@ async fn run_fast_stage2_locked(
          WHERE power_grid_membership.grid_id IS DISTINCT FROM EXCLUDED.grid_id
             OR power_grid_membership.grid_ids IS DISTINCT FROM EXCLUDED.grid_ids;
 
+         CREATE TEMP TABLE tmp_fast_affected_keys ON COMMIT DROP AS
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM power_solved_circuit_member m
+         JOIN tmp_fast_changed_circuits fc ON fc.circuit_id = m.circuit_id
+         WHERE m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM power_solved_circuit_edge e
+         JOIN tmp_fast_changed_circuits fc ON fc.circuit_id = e.circuit_a OR fc.circuit_id = e.circuit_b
+         JOIN power_solved_circuit_member m
+           ON m.circuit_id = CASE WHEN fc.circuit_id = e.circuit_a THEN e.circuit_b ELSE e.circuit_a END
+          AND m.part_idx = -1;
+
+         CREATE TEMP TABLE tmp_fast_edge_scope (circuit_id bigint PRIMARY KEY) ON COMMIT DROP;
+         INSERT INTO tmp_fast_edge_scope (circuit_id)
+         SELECT DISTINCT m.circuit_id
+         FROM tmp_fast_affected_keys ak
+         JOIN power_solved_circuit_member m
+           ON m.member_kind = ak.member_kind AND m.osm_type = ak.osm_type
+          AND m.osm_id = ak.osm_id AND m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.circuit_id
+         FROM tmp_fast_split_updates u
+         JOIN power_solved_circuit_member m
+           ON m.member_kind = 'L' AND m.osm_type = 'W'
+          AND m.osm_id = u.osm_id AND m.part_idx = u.part_idx;
+
+         CREATE TEMP TABLE tmp_fast_edges (
+             circuit_id bigint PRIMARY KEY,
+             edge_count integer NOT NULL,
+             edges jsonb NOT NULL
+         ) ON COMMIT DROP;
+         INSERT INTO tmp_fast_edges (circuit_id, edge_count, edges)
+         {fast_edges_select};
+
          UPDATE power_grid_line_split sp
          SET grid_id = u.grid_id,
              circuits = (
                  SELECT jsonb_agg({SPLIT_CIRCUIT_JSONB_EXPR} ORDER BY sc.circuit_id)::text
                  FROM power_solved_circuit_member m
                  JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
+                 LEFT JOIN tmp_fast_edges ce ON ce.circuit_id = sc.circuit_id
                  WHERE m.member_kind = 'L' AND m.osm_type = 'W'
                    AND m.osm_id = sp.osm_id AND m.part_idx = sp.part_idx
              )
@@ -1238,12 +1325,6 @@ async fn run_fast_stage2_locked(
              osm_type, osm_id, reason, label, geom, bbox
          ) {seams_select};
 
-         WITH affected_keys AS (
-             SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
-             FROM power_solved_circuit_member m
-             JOIN tmp_fast_changed_circuits fc ON fc.circuit_id = m.circuit_id
-             WHERE m.part_idx = -1
-         )
          INSERT INTO power_circuit_summary (member_kind, osm_type, osm_id, circuit_ids, circuits)
          SELECT
              m.member_kind, m.osm_type, m.osm_id,
@@ -1252,12 +1333,13 @@ async fn run_fast_stage2_locked(
                  {SOLVED_CIRCUIT_JSONB_EXPR}
                  ORDER BY (sc.circuit_id < 0) ASC, COALESCE(pc.max_voltage, sc.max_voltage) DESC NULLS LAST, pc.name NULLS LAST, sc.circuit_id
              )::text
-         FROM affected_keys ak
+         FROM tmp_fast_affected_keys ak
          JOIN power_solved_circuit_member m
            ON m.member_kind = ak.member_kind AND m.osm_type = ak.osm_type
           AND m.osm_id = ak.osm_id AND m.part_idx = -1
          JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
          LEFT JOIN power_circuit pc ON NOT sc.is_synthetic AND pc.osm_id = sc.circuit_id
+         LEFT JOIN tmp_fast_edges ce ON ce.circuit_id = sc.circuit_id
          GROUP BY m.member_kind, m.osm_type, m.osm_id
          ON CONFLICT (member_kind, osm_type, osm_id) DO UPDATE
          SET circuit_ids = EXCLUDED.circuit_ids, circuits = EXCLUDED.circuits;

@@ -262,6 +262,18 @@ fn accumulate_components_from_circuits(
     circuit_out: &CircuitSolveOutput,
     dsu: &mut Dsu,
 ) -> HashMap<usize, CompAcc> {
+    // Count how many active AC circuits share each way so shared-pylon double-circuit
+    // corridors don't double-count route length in fast non-spatial Stage 2.
+    let mut way_active_count: HashMap<i64, usize> = HashMap::new();
+    for c in &circuit_out.circuits {
+        if !c.is_active_ac() {
+            continue;
+        }
+        for &wid in &c.way_ids {
+            *way_active_count.entry(wid).or_insert(0) += 1;
+        }
+    }
+
     let mut comps: HashMap<usize, CompAcc> = HashMap::new();
     let mut comp_ways_seen: HashMap<usize, HashSet<i64>> = HashMap::new();
     for (cidx, c) in circuit_out.circuits.iter().enumerate() {
@@ -269,16 +281,27 @@ fn accumulate_components_from_circuits(
             continue;
         }
         let root = dsu.find(cidx);
+        let has_ways = !c.way_ids.is_empty();
         let v = c.max_voltage.unwrap_or(0);
         let acc = comps.entry(root).or_insert(CompAcc {
             way_count: 0,
             approx_km: 0.0,
             max_voltage: c.max_voltage,
             anchor_is_split: false,
-            anchor_voltage: v,
-            anchor_osm_id: c.anchor_osm_id,
+            anchor_voltage: -1,
+            anchor_osm_id: i64::MAX,
         });
-        acc.approx_km += c.length_km;
+        let eff_km = if has_ways {
+            let share_sum: f64 = c
+                .way_ids
+                .iter()
+                .map(|wid| 1.0 / (*way_active_count.get(wid).unwrap_or(&1)).max(1) as f64)
+                .sum();
+            c.length_km * (share_sum / c.way_ids.len() as f64)
+        } else {
+            c.length_km
+        };
+        acc.approx_km += eff_km;
         acc.max_voltage = match (acc.max_voltage, c.max_voltage) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -289,11 +312,19 @@ fn accumulate_components_from_circuits(
                 acc.way_count += 1;
             }
         }
-        if v > acc.anchor_voltage
-            || (v == acc.anchor_voltage && c.anchor_osm_id < acc.anchor_osm_id)
+        // Match full Stage 2 (`accumulate_components_from_lines`): only circuits owning
+        // line ways anchor unnamed `#<way_osm_id>` grid IDs (never wayless coarse buses).
+        if has_ways
+            && (v > acc.anchor_voltage
+                || (v == acc.anchor_voltage && c.anchor_osm_id < acc.anchor_osm_id))
         {
             acc.anchor_voltage = v;
             acc.anchor_osm_id = c.anchor_osm_id;
+        }
+    }
+    for acc in comps.values_mut() {
+        if acc.anchor_osm_id == i64::MAX {
+            acc.anchor_osm_id = 0;
         }
     }
     comps
@@ -1636,6 +1667,59 @@ mod tests {
                 (2, "WECC".to_owned()),
                 (3, "WECC".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn fast_stage2_matches_full_stage2_for_shared_pylons_and_coarse_substation_anchors() {
+        // 1. A 6 km double-circuit shared-pylon way carrying 2 mapped circuits must NOT
+        //    double-count to 12 km (and spawn a spurious unnamed grid >= 10 km) in fast Stage 2.
+        // 2. A coarse substation with a lower OSM ID than its line ways must NOT hijack the
+        //    unnamed grid's `#<line_osm_id>` anchor in fast Stage 2.
+        let mut short_double = make_line(500, Some(230_000), LineFreq::Hz60, 10.0, 10.0, &[1, 2]);
+        short_double.length_km = 6.0;
+        let long_line = make_line(2000, Some(500_000), LineFreq::Hz60, 20.0, 20.0, &[10, 11]);
+        let lines = vec![short_double, long_line];
+        let mut coarse_sub = make_sub('W', 100, SubstationMode::Coarse, vec![(2000, Some(true))]);
+        coarse_sub.max_voltage = Some(500_000);
+        let subs = vec![coarse_sub];
+        let circuits = vec![
+            make_mapped(
+                9001,
+                MappedRelationKind::Circuit,
+                false,
+                Some(230_000),
+                LineFreq::Hz60,
+                &[500],
+            ),
+            make_mapped(
+                9002,
+                MappedRelationKind::Circuit,
+                false,
+                Some(230_000),
+                LineFreq::Hz60,
+                &[500],
+            ),
+        ];
+
+        let s1 = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &subs, &circuits);
+        let full = solve_grids_from_circuits(&s1, &lines, &[]);
+        let fast = solve_grids_from_circuits(&s1, &[], &[]);
+
+        assert_eq!(
+            full.stats.len(),
+            1,
+            "6 km double-circuit corridor must stay below 10 km threshold in full Stage 2"
+        );
+        assert_eq!(
+            fast.stats.len(),
+            1,
+            "6 km double-circuit corridor must stay below 10 km threshold in fast Stage 2"
+        );
+        assert_eq!(full.stats[0].grid_id, "#2000");
+        assert_eq!(
+            fast.stats[0].grid_id, "#2000",
+            "fast Stage 2 must anchor unnamed grid to line way #2000, not coarse substation #100"
         );
     }
 }

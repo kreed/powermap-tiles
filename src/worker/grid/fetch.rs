@@ -438,10 +438,7 @@ async fn fetch_substations(
                      WHERE b.kind IN ('line', 'cable')
                        AND NOT b.disused AND NOT b.construction
                        AND ST_Intersects(s.geom, b.geom)
-                       AND (
-                           COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
-                           OR (b.max_voltage >= $1 AND ST_Covers(s.geom, b.geom))
-                       )
+                       AND COALESCE(b.line_subtype, '') IN ('busbar', 'bay')
                  ) AS has_internal_wiring,
                  (
                      EXISTS (

@@ -97,7 +97,7 @@ BEGIN
         SELECT
             l.osm_id, l.kind, l.line_subtype, l.location, l.layer,
             power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer) AS z_tier,
-            l.construction, l.disused,
+            l.construction, l.disused, l.normally_open,
             l.max_voltage, l.voltages[1] AS voltage1, l.voltages[2] AS voltage2,
             l.voltages[3] AS voltage3, l.voltages[4] AS voltage4,
             cardinality(l.voltages) AS voltage_count,
@@ -233,7 +233,7 @@ BEGIN
                 p.osm_type, p.osm_id, p.kind, p.substation, p.compensator,
                 p.switch, p.transformer, p.rating,
                 ctx.angle, ctx.min_tier, ctx.max_tier,
-                p.location, p.construction, p.disused,
+                p.location, p.construction, p.disused, p.normally_open, p.line_management,
                 p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
                 CASE
                     WHEN p.kind = 'substation'
@@ -322,6 +322,8 @@ BEGIN
             l.location,
             l.construction,
             l.disused,
+            false AS normally_open,
+            NULL::text AS line_management,
             NULL::integer AS max_voltage,
             NULL::text AS voltage_pretty,
             NULL::text AS frequency,

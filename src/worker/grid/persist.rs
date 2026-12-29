@@ -12,8 +12,15 @@ use super::solve::{
     resolve_intra_grid_hvdc,
 };
 
+/// Maximum number of connected neighbor edges projected per circuit into
+/// `power_circuit_summary.circuits` / `power_grid_line_split.circuits` MVT JSON.
+pub(crate) const MAX_SUMMARY_EDGES: usize = 25;
+
+/// Maximum number of internal anomalies serialized into `power_solved_circuit.anomalies`.
+pub(crate) const MAX_PERSISTED_ANOMALIES: usize = 15;
+
 /// Single source of truth for building the compact circuit JSONB object stored
-/// in `power_circuit_summary.circuits` (referencing aliases `sc` and `pc`).
+/// in `power_circuit_summary.circuits` (referencing aliases `sc`, `pc`, and `ce`).
 pub(crate) const SOLVED_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_build_object(
     'id', sc.circuit_id,
     'k', sc.kind,
@@ -23,7 +30,11 @@ pub(crate) const SOLVED_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_buil
     'bi', sc.bus_index,
     'bc', sc.bus_count,
     'or', sc.open_reason,
+    'onid', sc.open_via_node_id,
     'anom', NULLIF(sc.anomaly_count, 0),
+    'anoms', sc.anomalies,
+    'ec', CASE WHEN ce.edge_count > 25 THEN ce.edge_count END,
+    'edges', ce.edges,
     'name', pc.name,
     'ref', pc.ref,
     'refs', pc.refs,
@@ -56,7 +67,7 @@ pub(crate) const SOLVED_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_buil
 ))";
 
 /// Single source of truth for building the compact per-part circuit JSONB object
-/// stored in `power_grid_line_split.circuits` (referencing alias `sc`).
+/// stored in `power_grid_line_split.circuits` (referencing aliases `sc` and `ce`).
 pub(crate) const SPLIT_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_build_object(
     'id', sc.circuit_id,
     'k', sc.kind,
@@ -65,6 +76,8 @@ pub(crate) const SPLIT_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_build
     'mr', sc.mode_reason,
     'bi', sc.bus_index,
     'bc', sc.bus_count,
+    'ec', CASE WHEN ce.edge_count > 25 THEN ce.edge_count END,
+    'edges', ce.edges,
     'v', sc.voltage_pretty,
     'mv', sc.max_voltage,
     'km', NULLIF(sc.length_km, 0.0),
@@ -80,6 +93,90 @@ pub(crate) const SPLIT_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_build
         )
     END
 ))";
+
+/// Build a `SELECT (circuit_id, edge_count, edges)` query aggregating up to
+/// `MAX_SUMMARY_EDGES` connected neighbors per circuit (prioritizing suspicious
+/// link kinds, then higher-voltage neighbors). When `scope_table` is provided
+/// (with column `circuit_id`), restricts aggregation to circuits in that table.
+pub(crate) fn circuit_edges_agg_select_sql(
+    circuit_table: &str,
+    edge_table: &str,
+    scope_table: Option<&str>,
+) -> String {
+    let (filter_a, filter_b) = match scope_table {
+        Some(t) => (
+            format!("WHERE EXISTS (SELECT 1 FROM {t} s WHERE s.circuit_id = e.circuit_a)"),
+            format!("WHERE EXISTS (SELECT 1 FROM {t} s WHERE s.circuit_id = e.circuit_b)"),
+        ),
+        None => (String::new(), String::new()),
+    };
+    format!(
+        "WITH circuit_edges_dir AS (
+             SELECT e.circuit_a AS circuit_id, e.circuit_b AS peer_id,
+                    e.link_kind, e.via_osm_type, e.via_osm_id
+             FROM {edge_table} e
+             {filter_a}
+             UNION ALL
+             SELECT e.circuit_b AS circuit_id, e.circuit_a AS peer_id,
+                    e.link_kind, e.via_osm_type, e.via_osm_id
+             FROM {edge_table} e
+             {filter_b}
+         ),
+         circuit_edges_ranked AS (
+             SELECT
+                 d.circuit_id,
+                 count(*) OVER (PARTITION BY d.circuit_id)::integer AS edge_count,
+                 row_number() OVER (
+                     PARTITION BY d.circuit_id
+                     ORDER BY
+                         (d.link_kind IN ('unmarked_crossing', 'voltage_mismatch')) DESC,
+                         COALESCE(npc.max_voltage, nsc.max_voltage) DESC NULLS LAST,
+                         d.peer_id,
+                         d.link_kind,
+                         d.via_osm_id
+                 ) AS rn,
+                 jsonb_strip_nulls(jsonb_build_object(
+                     'id', nsc.circuit_id,
+                     'k', nsc.kind,
+                     'l', COALESCE(
+                         npc.name,
+                         npc.ref,
+                         CASE
+                             WHEN nsc.substation_names IS NOT NULL AND cardinality(nsc.substation_names) > 0
+                             THEN array_to_string(nsc.substation_names, ' ↔ ')
+                         END
+                     ),
+                     'v', COALESCE(npc.voltage_pretty, nsc.voltage_pretty),
+                     'mv', COALESCE(npc.max_voltage, nsc.max_voltage),
+                     'g', nsc.grid_id,
+                     'bi', CASE WHEN nsc.bus_count > 1 THEN nsc.bus_index END,
+                     'bc', CASE WHEN nsc.bus_count > 1 THEN nsc.bus_count END,
+                     'st', NULLIF(btrim(nsc.substation_osm_type::text), ''),
+                     'sid', nsc.substation_osm_id,
+                     'lk', d.link_kind,
+                     'vt', NULLIF(btrim(d.via_osm_type::text), ''),
+                     'vid', NULLIF(d.via_osm_id, 0),
+                     'bbox', CASE
+                         WHEN nsc.bbox IS NOT NULL AND cardinality(nsc.bbox) = 4
+                         THEN jsonb_build_array(
+                             round(nsc.bbox[1]::numeric, 5), round(nsc.bbox[2]::numeric, 5),
+                             round(nsc.bbox[3]::numeric, 5), round(nsc.bbox[4]::numeric, 5)
+                         )
+                     END
+                 )) AS edge_obj
+             FROM circuit_edges_dir d
+             JOIN {circuit_table} nsc ON nsc.circuit_id = d.peer_id
+             LEFT JOIN power_circuit npc ON NOT nsc.is_synthetic AND npc.osm_id = nsc.circuit_id
+         )
+         SELECT
+             circuit_id,
+             max(edge_count)::integer AS edge_count,
+             jsonb_agg(edge_obj ORDER BY rn) AS edges
+         FROM circuit_edges_ranked
+         WHERE rn <= {MAX_SUMMARY_EDGES}
+         GROUP BY circuit_id"
+    )
+}
 
 pub(crate) fn copy_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -226,6 +323,38 @@ impl TsvBuf {
     }
 }
 
+fn format_anomalies_json(anomalies: &[super::types::CircuitAnomaly]) -> Option<String> {
+    if anomalies.is_empty() {
+        return None;
+    }
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut out = String::from("[");
+    let mut count = 0usize;
+    for a in anomalies {
+        if a.node_id <= 0 || !seen.insert(a.node_id) {
+            continue;
+        }
+        if count > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"nid\":{},\"k\":\"{}\"}}",
+            a.node_id,
+            a.kind.as_str()
+        );
+        count += 1;
+        if count >= MAX_PERSISTED_ANOMALIES {
+            break;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push(']');
+    Some(out)
+}
+
 pub(crate) async fn copy_solved_circuits<'a>(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     table: &str,
@@ -234,12 +363,14 @@ pub(crate) async fn copy_solved_circuits<'a>(
 ) -> Result<()> {
     let mut tsv = TsvBuf::with_capacity(1024);
     for c in circuits {
+        let anoms_json = format_anomalies_json(&c.anomalies);
         tsv.raw(c.circuit_id)
             .raw(c.kind.as_str())
             .bool_col(c.kind.is_synthetic())
             .opt_raw(c.mode_reason.map(|mr| mr.as_str()))
             .bool_col(c.normally_open)
             .opt_raw(c.open_reason.map(|or| or.as_str()))
+            .opt_raw(c.open_via_node_id)
             .opt_str(grid_id_for(c))
             .opt_raw(c.substation_osm_type)
             .opt_raw(c.substation_osm_id)
@@ -253,15 +384,16 @@ pub(crate) async fn copy_solved_circuits<'a>(
             .opt_text_array(Some(c.substation_names.as_slice()))
             .f64_array(&c.bbox)
             .raw(c.anomalies.len())
+            .opt_str(anoms_json.as_deref())
             .end_row();
     }
     tsv.copy_into(
         conn,
         table,
         "circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason, \
-         grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count, \
+         open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count, \
          max_voltage, voltage_pretty, frequency, is_dc, length_km, \
-         substation_names, bbox, anomaly_count",
+         substation_names, bbox, anomaly_count, anomalies",
     )
     .await
 }
@@ -855,11 +987,26 @@ async fn run_secondary_attachments(
 async fn build_full_circuit_summary_stage(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
 ) -> Result<()> {
+    let edges_select = circuit_edges_agg_select_sql(
+        "power_solved_circuit_stage",
+        "power_solved_circuit_edge_stage",
+        None,
+    );
     let sql = format!(
-        "WITH solved_info AS (
+        "DROP TABLE IF EXISTS tmp_circuit_edges_stage;
+         CREATE TEMP TABLE tmp_circuit_edges_stage (
+             circuit_id bigint PRIMARY KEY,
+             edge_count integer NOT NULL,
+             edges jsonb NOT NULL
+         );
+         INSERT INTO tmp_circuit_edges_stage (circuit_id, edge_count, edges)
+         {edges_select};
+
+         WITH solved_info AS (
              SELECT sc.circuit_id, sc.max_voltage, pc.name, {SOLVED_CIRCUIT_JSONB_EXPR} AS info
              FROM power_solved_circuit_stage sc
              LEFT JOIN power_circuit pc ON NOT sc.is_synthetic AND pc.osm_id = sc.circuit_id
+             LEFT JOIN tmp_circuit_edges_stage ce ON ce.circuit_id = sc.circuit_id
          ),
          inactive_direct AS (
              SELECT c.osm_id AS circuit_id, m->>'type' AS mtype, (m->>'id')::bigint AS mid, COALESCE(m->>'role', '') AS role
@@ -941,10 +1088,12 @@ async fn build_full_circuit_summary_stage(
                     jsonb_agg({SPLIT_CIRCUIT_JSONB_EXPR} ORDER BY sc.circuit_id)::text AS circuits
              FROM power_solved_circuit_member_stage m
              JOIN power_solved_circuit_stage sc ON sc.circuit_id = m.circuit_id
+             LEFT JOIN tmp_circuit_edges_stage ce ON ce.circuit_id = sc.circuit_id
              WHERE m.member_kind = 'L' AND m.part_idx >= 0
              GROUP BY m.osm_id, m.part_idx
          ) sub
-         WHERE sp.osm_id = sub.osm_id AND sp.part_idx = sub.part_idx;"
+         WHERE sp.osm_id = sub.osm_id AND sp.part_idx = sub.part_idx;
+         DROP TABLE IF EXISTS tmp_circuit_edges_stage;"
     );
     sqlx::raw_sql(AssertSqlSafe(sql))
         .execute(&mut **conn)
@@ -963,31 +1112,34 @@ async fn commit_full_stage_transaction(
          WHERE NOT EXISTS (SELECT 1 FROM power_solved_circuit_stage s WHERE s.circuit_id = c.circuit_id);
          INSERT INTO power_solved_circuit (
              circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
              max_voltage, voltage_pretty, frequency, is_dc, length_km,
-             substation_names, bbox, anomaly_count
+             substation_names, bbox, anomaly_count, anomalies
          )
          SELECT
              circuit_id, kind, is_synthetic, mode_reason, normally_open, open_reason,
-             grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             open_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
              max_voltage, voltage_pretty, frequency, is_dc, length_km,
-             substation_names, bbox, anomaly_count
+             substation_names, bbox, anomaly_count, anomalies
          FROM power_solved_circuit_stage
          ON CONFLICT (circuit_id) DO UPDATE
          SET kind = EXCLUDED.kind, is_synthetic = EXCLUDED.is_synthetic,
              mode_reason = EXCLUDED.mode_reason, normally_open = EXCLUDED.normally_open,
-             open_reason = EXCLUDED.open_reason, grid_id = EXCLUDED.grid_id,
+             open_reason = EXCLUDED.open_reason, open_via_node_id = EXCLUDED.open_via_node_id,
+             grid_id = EXCLUDED.grid_id,
              substation_osm_type = EXCLUDED.substation_osm_type,
              substation_osm_id = EXCLUDED.substation_osm_id,
              bus_index = EXCLUDED.bus_index, bus_count = EXCLUDED.bus_count,
              max_voltage = EXCLUDED.max_voltage, voltage_pretty = EXCLUDED.voltage_pretty,
              frequency = EXCLUDED.frequency, is_dc = EXCLUDED.is_dc,
              length_km = EXCLUDED.length_km, substation_names = EXCLUDED.substation_names,
-             bbox = EXCLUDED.bbox, anomaly_count = EXCLUDED.anomaly_count
+             bbox = EXCLUDED.bbox, anomaly_count = EXCLUDED.anomaly_count,
+             anomalies = EXCLUDED.anomalies
          WHERE power_solved_circuit.kind IS DISTINCT FROM EXCLUDED.kind
             OR power_solved_circuit.mode_reason IS DISTINCT FROM EXCLUDED.mode_reason
             OR power_solved_circuit.normally_open IS DISTINCT FROM EXCLUDED.normally_open
             OR power_solved_circuit.open_reason IS DISTINCT FROM EXCLUDED.open_reason
+            OR power_solved_circuit.open_via_node_id IS DISTINCT FROM EXCLUDED.open_via_node_id
             OR power_solved_circuit.grid_id IS DISTINCT FROM EXCLUDED.grid_id
             OR power_solved_circuit.bus_index IS DISTINCT FROM EXCLUDED.bus_index
             OR power_solved_circuit.bus_count IS DISTINCT FROM EXCLUDED.bus_count
@@ -995,7 +1147,8 @@ async fn commit_full_stage_transaction(
             OR power_solved_circuit.length_km IS DISTINCT FROM EXCLUDED.length_km
             OR power_solved_circuit.substation_names IS DISTINCT FROM EXCLUDED.substation_names
             OR power_solved_circuit.bbox IS DISTINCT FROM EXCLUDED.bbox
-            OR power_solved_circuit.anomaly_count IS DISTINCT FROM EXCLUDED.anomaly_count;
+            OR power_solved_circuit.anomaly_count IS DISTINCT FROM EXCLUDED.anomaly_count
+            OR power_solved_circuit.anomalies IS DISTINCT FROM EXCLUDED.anomalies;
 
          DELETE FROM power_solved_circuit_member m
          WHERE NOT EXISTS (
