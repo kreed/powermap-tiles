@@ -1252,6 +1252,7 @@ mod tests {
             frequency_raw: Some("60".to_owned()),
             is_dc: false,
             normally_open: false,
+            is_switchable: false,
             line_subtype: None,
             operator: None,
             length_km: 20.0,

@@ -986,6 +986,7 @@ mod tests {
             },
             is_dc: freq == LineFreq::Dc,
             normally_open: false,
+            is_switchable: false,
             line_subtype: None,
             operator: None,
             length_km: 20.0,

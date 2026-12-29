@@ -318,6 +318,19 @@ impl<'a> Stage1Ctx<'a> {
         let mut mapped_sorted: Vec<&MappedCircuitInput> = mapped_circuits.iter().collect();
         mapped_sorted.sort_unstable_by_key(|c| c.osm_id);
 
+        // Count how many mapped circuits share each way so a `normally_open` /
+        // `switchable` way only propagates atomically onto a single-circuit
+        // mapped relation (never opening an unrelated closed circuit sharing a pylon).
+        let mut way_mapped_count: HashMap<i64, usize> = HashMap::new();
+        for mc in &mapped_sorted {
+            let mut seen_ways: HashSet<i64> = HashSet::new();
+            for &wid in &mc.way_ids {
+                if seen_ways.insert(wid) {
+                    *way_mapped_count.entry(wid).or_insert(0) += 1;
+                }
+            }
+        }
+
         for mc in mapped_sorted {
             if !self.used_ids.insert(mc.osm_id) {
                 continue;
@@ -357,15 +370,32 @@ impl<'a> Stage1Ctx<'a> {
             });
 
             let mut open_via_node_id = None;
-            if eligible_bulk_ac && !normally_open {
-                if way_freq_conflict {
+            if (eligible_bulk_ac || eligible_bulk_dc) && !normally_open {
+                if let Some(open_line) =
+                    member_line_indices
+                        .iter()
+                        .map(|&li| &self.lines[li])
+                        .find(|l| {
+                            l.normally_open
+                                && way_mapped_count.get(&l.osm_id).copied().unwrap_or(0) == 1
+                        })
+                {
+                    normally_open = true;
+                    open_reason = Some(if open_line.is_switchable {
+                        OpenReason::TaggedSwitchable
+                    } else {
+                        OpenReason::TaggedOpen
+                    });
+                } else if eligible_bulk_ac && way_freq_conflict {
                     normally_open = true;
                     open_reason = Some(OpenReason::FrequencyConflict);
-                } else if let Some((bkind, nid)) = detect_mapped_circuit_interior_barrier(
-                    &member_line_indices,
-                    self.lines,
-                    self.blocked_nodes,
-                ) {
+                } else if eligible_bulk_ac
+                    && let Some((bkind, nid)) = detect_mapped_circuit_interior_barrier(
+                        &member_line_indices,
+                        self.lines,
+                        self.blocked_nodes,
+                    )
+                {
                     normally_open = true;
                     open_reason = Some(OpenReason::from_barrier(bkind));
                     open_via_node_id = Some(nid);
@@ -1332,6 +1362,7 @@ impl<'a> Stage1Ctx<'a> {
             sub_names.sort();
 
             let (eff_freq, _) = merge_freq(freqs);
+            let any_switchable = llist.iter().any(|&li| self.lines[li].is_switchable);
             let lat = lat_sum / llist.len() as f64;
             let lon = lon_sum / llist.len() as f64;
             let cidx = self.circuits.len();
@@ -1340,7 +1371,11 @@ impl<'a> Stage1Ctx<'a> {
                 kind: SolvedCircuitKind::SyntheticCircuit,
                 mode_reason: None,
                 normally_open: true,
-                open_reason: Some(OpenReason::TaggedOpen),
+                open_reason: Some(if any_switchable {
+                    OpenReason::TaggedSwitchable
+                } else {
+                    OpenReason::TaggedOpen
+                }),
                 open_via_node_id: None,
                 substation_osm_type: None,
                 substation_osm_id: None,
@@ -2379,6 +2414,7 @@ mod tests {
             frequency_raw: Some("60".to_owned()),
             is_dc: false,
             normally_open: false,
+            is_switchable: false,
             line_subtype: None,
             operator: None,
             length_km: 15.0,
@@ -2810,6 +2846,121 @@ mod tests {
         assert!(
             !out.edges.iter().any(|e| e.via_osm_id == 7002),
             "Transition substation must be pass-through only (no spatial DC bridging)"
+        );
+    }
+
+    #[test]
+    fn mapped_circuit_propagates_single_circuit_open_and_switchable_ways_without_opening_shared_pylons()
+     {
+        let mut open_way = make_line(10, Some(69_000), &[1, 2]);
+        open_way.normally_open = true;
+
+        let mut switchable_way = make_line(20, Some(345_000), &[3, 4]);
+        switchable_way.normally_open = true;
+        switchable_way.is_switchable = true;
+
+        // Shared-pylon way referenced by 2 mapped circuits must not open either circuit.
+        let mut shared_open = make_line(30, Some(230_000), &[5, 6]);
+        shared_open.normally_open = true;
+
+        let mapped = vec![
+            MappedCircuitInput {
+                osm_id: 8756002,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: Some(69_000),
+                voltage_pretty: Some("69 kV".to_owned()),
+                freq: LineFreq::Hz60,
+                frequency_raw: Some("60".to_owned()),
+                is_dc: false,
+                way_ids: vec![10],
+                substation_refs: vec![],
+                substation_names: vec![],
+            },
+            MappedCircuitInput {
+                osm_id: 13038634,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: Some(345_000),
+                voltage_pretty: Some("345 kV".to_owned()),
+                freq: LineFreq::Hz60,
+                frequency_raw: Some("60".to_owned()),
+                is_dc: false,
+                way_ids: vec![20],
+                substation_refs: vec![],
+                substation_names: vec![],
+            },
+            MappedCircuitInput {
+                osm_id: 99001,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: Some(230_000),
+                voltage_pretty: Some("230 kV".to_owned()),
+                freq: LineFreq::Hz60,
+                frequency_raw: Some("60".to_owned()),
+                is_dc: false,
+                way_ids: vec![30],
+                substation_refs: vec![],
+                substation_names: vec![],
+            },
+            MappedCircuitInput {
+                osm_id: 99002,
+                rel_kind: MappedRelationKind::Circuit,
+                normally_open: false,
+                open_reason: None,
+                max_voltage: Some(230_000),
+                voltage_pretty: Some("230 kV".to_owned()),
+                freq: LineFreq::Hz60,
+                frequency_raw: Some("60".to_owned()),
+                is_dc: false,
+                way_ids: vec![30],
+                substation_refs: vec![],
+                substation_names: vec![],
+            },
+        ];
+
+        let out = solve_circuits(
+            &[open_way, switchable_way, shared_open],
+            &HashMap::new(),
+            &HashSet::new(),
+            &[],
+            &mapped,
+        );
+
+        let c_open = out
+            .circuits
+            .iter()
+            .find(|c| c.circuit_id == 8756002)
+            .unwrap();
+        assert!(c_open.normally_open);
+        assert_eq!(c_open.open_reason, Some(OpenReason::TaggedOpen));
+        assert!(!c_open.is_active_ac());
+
+        let c_sw = out
+            .circuits
+            .iter()
+            .find(|c| c.circuit_id == 13038634)
+            .unwrap();
+        assert!(c_sw.normally_open);
+        assert_eq!(c_sw.open_reason, Some(OpenReason::TaggedSwitchable));
+        assert!(!c_sw.is_active_ac());
+
+        assert!(
+            out.circuits
+                .iter()
+                .find(|c| c.circuit_id == 99001)
+                .unwrap()
+                .is_active_ac()
+        );
+        assert!(
+            out.circuits
+                .iter()
+                .find(|c| c.circuit_id == 99002)
+                .unwrap()
+                .is_active_ac()
         );
     }
 }
