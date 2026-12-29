@@ -296,9 +296,11 @@
   <node id="1121" version="1" lat="49.6190" lon="6.1380"/>
   <node id="1122" version="1" lat="49.6185" lon="6.1382"/>
   <node id="1123" version="1" lat="49.6185" lon="6.1388"/>
-  <!-- Substation busbar/bay junction dot fixtures (z14): 1125 = busbar T-junction, 1130 = bay T-junction, 1128-1129 = non-connecting crossing -->
+  <!-- Substation busbar/bay junction dot fixtures (z14): 1125 = busbar T-junction (also tagged power=connection to test dedup), 1130 = bay T-junction, 1128-1129 = non-connecting crossing -->
   <node id="1124" version="1" lat="49.6112" lon="6.1318"/>
-  <node id="1125" version="1" lat="49.6112" lon="6.1320"/>
+  <node id="1125" version="1" lat="49.6112" lon="6.1320">
+    <tag k="power" v="connection"/>
+  </node>
   <node id="1126" version="1" lat="49.6112" lon="6.1322"/>
   <node id="1127" version="1" lat="49.6116" lon="6.1320"/>
   <node id="1128" version="1" lat="49.6110" lon="6.1321"/>
@@ -320,6 +322,28 @@
     <tag k="name" v="Test Overhead Switch"/>
   </node>
   <node id="1141" version="1" lat="49.61355" lon="6.1335"/>
+  <!-- Outside-substation power=connection & power=tap fixtures (<40 kV, inside z14 tile) -->
+  <node id="1142" version="1" lat="49.6105" lon="6.1315"/>
+  <node id="1143" version="1" lat="49.6105" lon="6.1318">
+    <tag k="power" v="connection"/>
+  </node>
+  <node id="1144" version="1" lat="49.6105" lon="6.1321"/>
+  <node id="1145" version="1" lat="49.6108" lon="6.1318"/>
+  <node id="1146" version="1" lat="49.6105" lon="6.1324"/>
+  <node id="1147" version="1" lat="49.6105" lon="6.1327">
+    <tag k="power" v="tap"/>
+  </node>
+  <node id="1148" version="1" lat="49.6105" lon="6.1330"/>
+  <node id="1149" version="1" lat="49.6101" lon="6.1315"/>
+  <node id="1150" version="1" lat="49.6101" lon="6.1318">
+    <tag k="power" v="connection"/>
+    <tag k="jumper" v="no"/>
+  </node>
+  <node id="1151" version="1" lat="49.6101" lon="6.1321"/>
+  <node id="1152" version="1" lat="49.6101" lon="6.1324"/>
+  <node id="1153" version="1" lat="49.6101" lon="6.1327"/>
+  <node id="1154" version="1" lat="49.6101" lon="6.1330"/>
+  <node id="1155" version="1" lat="49.6103" lon="6.1327"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -951,6 +975,47 @@
     <nd ref="1138"/><nd ref="1137"/><nd ref="1139"/>
     <tag k="power" v="minor_line"/>
     <tag k="voltage" v="25000"/>
+  </way>
+  <!-- Outside-substation power=connection (33 kV T-tap), power=tap (15 kV overhead-to-cable), jumper=no connection (12 kV), and untagged T-junction (11 kV) -->
+  <way id="2106" version="1">
+    <nd ref="1142"/><nd ref="1143"/><nd ref="1144"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="33000"/>
+  </way>
+  <way id="2107" version="1">
+    <nd ref="1143"/><nd ref="1145"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="33000"/>
+  </way>
+  <way id="2108" version="1">
+    <nd ref="1146"/><nd ref="1147"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="15000"/>
+  </way>
+  <way id="2109" version="1">
+    <nd ref="1147"/><nd ref="1148"/>
+    <tag k="power" v="minor_cable"/>
+    <tag k="voltage" v="15000"/>
+  </way>
+  <way id="2110" version="1">
+    <nd ref="1149"/><nd ref="1150"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="12000"/>
+  </way>
+  <way id="2111" version="1">
+    <nd ref="1150"/><nd ref="1151"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="12000"/>
+  </way>
+  <way id="2112" version="1">
+    <nd ref="1152"/><nd ref="1153"/><nd ref="1154"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="11000"/>
+  </way>
+  <way id="2113" version="1">
+    <nd ref="1153"/><nd ref="1155"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="11000"/>
   </way>
 
   <!-- Relations -->

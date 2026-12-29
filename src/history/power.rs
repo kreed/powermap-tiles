@@ -19,6 +19,8 @@ pub enum PowerKind {
     Transformer,
     Compensator,
     Converter,
+    Connection,
+    Tap,
 }
 
 impl PowerKind {
@@ -39,6 +41,8 @@ impl PowerKind {
             Self::Transformer => "transformer",
             Self::Compensator => "compensator",
             Self::Converter => "converter",
+            Self::Connection => "connection",
+            Self::Tap => "tap",
         }
     }
 
@@ -66,6 +70,8 @@ impl PowerKind {
                 | Self::Transformer
                 | Self::Compensator
                 | Self::Converter
+                | Self::Connection
+                | Self::Tap
         )
     }
 
@@ -154,6 +160,8 @@ fn normalize_kind(raw: Option<&str>) -> Option<PowerKind> {
         "transformer" => Some(PowerKind::Transformer),
         "compensator" => Some(PowerKind::Compensator),
         "converter" => Some(PowerKind::Converter),
+        "connection" => Some(PowerKind::Connection),
+        "tap" => Some(PowerKind::Tap),
         _ => None,
     }
 }
@@ -541,6 +549,8 @@ mod tests {
             "transformer",
             "compensator",
             "converter",
+            "connection",
+            "tap",
         ] {
             let parsed = parse_power_tags([("power", eq)]).unwrap();
             assert!(parsed.kind.is_equipment());

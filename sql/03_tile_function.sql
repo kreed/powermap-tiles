@@ -513,9 +513,11 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
--- Layer 5: power-junction (z14 electrical connection dots inside substations)
+-- Layer 5: power-junction (z14 electrical connection dots)
 -- Emits deg >= 3 shared vertices involving busbars/bays or inside substation
--- polygons, excluding equipment/support/crossing nodes.
+-- polygons (excluding equipment/support/crossing nodes), plus explicit
+-- power=connection and power=tap nodes anywhere on the map (including outside
+-- substations and at cable/overhead transitions).
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION power_tile_junctions(
     z integer,
@@ -558,8 +560,17 @@ BEGIN
         HAVING SUM(CASE WHEN (dp).path[1] IN (1, ST_NPoints(l.geom)) THEN 1 ELSE 2 END) >= 3
            AND COUNT(DISTINCT l.osm_id) >= 2
     ),
-    junctions AS (
-        SELECT j.*
+    substation_junctions AS (
+        SELECT
+            j.gpt,
+            j.way_ids,
+            j.on_busbar,
+            j.min_tier,
+            j.max_tier,
+            j.max_voltage,
+            j.is_dc,
+            j.disused,
+            j.construction
         FROM raw_junctions j
         WHERE (
             j.has_sub_line
@@ -577,10 +588,56 @@ BEGIN
               WHERE p.geom && ST_Expand(j.gpt, 0.6)
                 AND ST_DWithin(p.geom, j.gpt, 0.6)
                 AND (
-                    p.kind IN ('tower', 'pole', 'switch', 'transformer', 'compensator', 'converter')
+                    p.kind IN (
+                        'tower', 'pole', 'switch', 'transformer', 'compensator',
+                        'converter', 'connection', 'tap'
+                    )
                     OR p.line_management = 'cross'
                 )
           )
+    ),
+    explicit_connections AS (
+        SELECT
+            ST_SnapToGrid(p.geom, 0.01) AS gpt,
+            COALESCE(inc.way_ids, ARRAY[]::bigint[]) AS way_ids,
+            COALESCE(inc.on_busbar, false) AS on_busbar,
+            COALESCE(
+                inc.min_tier,
+                CASE WHEN COALESCE(p.location, '') = 'underground' THEN -1 ELSE 1 END
+            ) AS min_tier,
+            COALESCE(
+                inc.max_tier,
+                CASE WHEN COALESCE(p.location, '') = 'underground' THEN -1 ELSE 1 END
+            ) AS max_tier,
+            GREATEST(inc.max_voltage, p.max_voltage) AS max_voltage,
+            (p.is_dc OR COALESCE(inc.is_dc, false)) AS is_dc,
+            (p.disused OR COALESCE(inc.disused, false)) AS disused,
+            (p.construction OR COALESCE(inc.construction, false)) AS construction
+        FROM power_point p
+        LEFT JOIN LATERAL (
+            SELECT
+                array_agg(DISTINCT l.osm_id) AS way_ids,
+                bool_or(l.line_subtype = 'busbar') AS on_busbar,
+                MIN(power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer)) AS min_tier,
+                MAX(power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer)) AS max_tier,
+                MAX(l.max_voltage) AS max_voltage,
+                bool_or(l.is_dc) AS is_dc,
+                bool_and(l.disused) AS disused,
+                bool_and(l.construction) AS construction
+            FROM power_line l
+            WHERE l.geom && ST_Expand(p.geom, 0.01)
+              AND l.kind <> 'portal'
+              AND ST_DWithin(ST_Points(l.geom), p.geom, 0.01)
+        ) inc ON true
+        WHERE p.geom && expanded
+          AND p.kind IN ('connection', 'tap')
+          AND NOT p.normally_open
+          AND COALESCE(p.line_management, '') <> 'cross'
+    ),
+    junctions AS (
+        SELECT * FROM substation_junctions
+        UNION ALL
+        SELECT * FROM explicit_connections
     ),
     way_meta AS MATERIALIZED (
         SELECT
@@ -613,7 +670,7 @@ BEGIN
             string_agg(DISTINCT wm.circuit_ids, '') AS circuit_ids,
             ST_AsMVTGeom(j.gpt, bounds, 8192, 256, true) AS geom
         FROM junctions j
-        CROSS JOIN LATERAL unnest(j.way_ids) AS wid
+        LEFT JOIN LATERAL unnest(j.way_ids) AS wid ON true
         LEFT JOIN way_meta wm
             ON wm.osm_id = wid
         GROUP BY j.gpt, j.on_busbar, j.min_tier, j.max_tier, j.construction, j.disused, j.max_voltage, j.is_dc

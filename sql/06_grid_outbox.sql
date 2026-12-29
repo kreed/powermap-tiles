@@ -112,7 +112,7 @@ BEGIN
        OR (
             r.osm_type = 'N'
             AND r.normally_open
-            AND r.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole')
+            AND r.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap')
           )
        OR (
             r.osm_type = 'N'
@@ -145,8 +145,8 @@ BEGIN
     WHERE (
             n.kind IN ('converter', 'transformer')
             OR o.kind IN ('converter', 'transformer')
-            OR (n.osm_type = 'N' AND n.normally_open AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole'))
-            OR (o.osm_type = 'N' AND o.normally_open AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole'))
+            OR (n.osm_type = 'N' AND n.normally_open AND n.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
+            OR (o.osm_type = 'N' AND o.normally_open AND o.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
             OR (
                 n.osm_type = 'N' AND n.line_management IS NOT NULL
                 AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))

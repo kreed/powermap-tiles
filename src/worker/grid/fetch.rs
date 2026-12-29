@@ -109,12 +109,12 @@ async fn materialize_barriers_and_converters(
                  CASE
                      WHEN kind = 'converter' THEN 'converter'
                      WHEN osm_type = 'N' AND normally_open AND kind = 'switch' THEN 'switch'
-                     WHEN osm_type = 'N' AND normally_open AND kind IN ('insulator', 'portal', 'tower', 'pole') THEN 'jumper_no'
+                     WHEN osm_type = 'N' AND normally_open AND kind IN ('insulator', 'portal', 'tower', 'pole', 'connection', 'tap') THEN 'jumper_no'
                      ELSE NULL
                  END AS barrier_kind,
                  (
                      kind = 'converter'
-                     OR (osm_type = 'N' AND normally_open AND kind IN ('switch', 'insulator', 'portal', 'tower', 'pole'))
+                     OR (osm_type = 'N' AND normally_open AND kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
                  ) AS is_barrier,
                  (
                      osm_type = 'N'
@@ -124,7 +124,7 @@ async fn materialize_barriers_and_converters(
                  geom
              FROM power_point
              WHERE kind = 'converter'
-                OR (osm_type = 'N' AND normally_open AND kind IN ('switch', 'insulator', 'portal', 'tower', 'pole'))
+                OR (osm_type = 'N' AND normally_open AND kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
                 OR (
                     osm_type = 'N'
                     AND line_management IS NOT NULL
@@ -148,12 +148,12 @@ async fn materialize_barriers_and_converters(
                  CASE
                      WHEN p.kind = 'converter' THEN 'converter'
                      WHEN p.osm_type = 'N' AND p.normally_open AND p.kind = 'switch' THEN 'switch'
-                     WHEN p.osm_type = 'N' AND p.normally_open AND p.kind IN ('insulator', 'portal', 'tower', 'pole') THEN 'jumper_no'
+                     WHEN p.osm_type = 'N' AND p.normally_open AND p.kind IN ('insulator', 'portal', 'tower', 'pole', 'connection', 'tap') THEN 'jumper_no'
                      ELSE NULL
                  END AS barrier_kind,
                  (
                      p.kind = 'converter'
-                     OR (p.osm_type = 'N' AND p.normally_open AND p.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole'))
+                     OR (p.osm_type = 'N' AND p.normally_open AND p.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
                  ) AS is_barrier,
                  (
                      p.osm_type = 'N'
@@ -164,7 +164,7 @@ async fn materialize_barriers_and_converters(
              FROM scope_geoms sg
              JOIN power_point p ON ST_DWithin(sg.geom, p.geom, 50)
              WHERE p.kind = 'converter'
-                OR (p.osm_type = 'N' AND p.normally_open AND p.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole'))
+                OR (p.osm_type = 'N' AND p.normally_open AND p.kind IN ('switch', 'insulator', 'portal', 'tower', 'pole', 'connection', 'tap'))
                 OR (
                     p.osm_type = 'N'
                     AND p.line_management IS NOT NULL

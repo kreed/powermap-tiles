@@ -655,6 +655,53 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         }),
         "overhead-only junction 1137 inside substation 2087 should emit min_tier=1, max_tier=1"
     );
+    // Outside-substation power=connection & power=tap connection dots:
+    assert!(
+        !has_str(&pts_z14, "kind", "connection") && !has_str(&pts_z14, "kind", "tap"),
+        "connection and tap nodes should render via power-junction, not power-point"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| {
+                !matches!(f.get("on_busbar"), Some(Value::Bool(true)))
+                    && as_int(f.get("max_voltage")) == Some(33_000)
+                    && as_int(f.get("min_tier")) == Some(1)
+                    && as_int(f.get("max_tier")) == Some(1)
+            })
+            .count(),
+        1,
+        "outside-substation power=connection 1143 should emit an overhead junction dot (33 kV, tier 1)"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| {
+                !matches!(f.get("on_busbar"), Some(Value::Bool(true)))
+                    && as_int(f.get("max_voltage")) == Some(15_000)
+                    && as_int(f.get("min_tier")) == Some(-1)
+                    && as_int(f.get("max_tier")) == Some(1)
+            })
+            .count(),
+        1,
+        "outside-substation power=tap 1147 at overhead-to-cable transition should emit min_tier=-1, max_tier=1"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| as_int(f.get("max_voltage")) == Some(12_000))
+            .count(),
+        0,
+        "power=connection 1150 with jumper=no must not emit a connection dot"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| as_int(f.get("max_voltage")) == Some(11_000))
+            .count(),
+        0,
+        "untagged outside-substation T-junction 1153 must not emit a connection dot"
+    );
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
     assert!(has_str(&pts_z14, "switch", "circuit_breaker"));
