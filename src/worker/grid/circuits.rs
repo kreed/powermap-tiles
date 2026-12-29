@@ -199,6 +199,8 @@ struct Stage1Ctx<'a> {
 
     // Mapped-circuit way coverage
     line_active_mapped: Vec<Vec<i64>>,
+    line_active_dc_mapped: Vec<Vec<i64>>,
+    line_open_ac_mapped: Vec<Vec<i64>>,
     line_has_open_mapped: Vec<bool>,
     line_all_mapped_circuits: Vec<Vec<i64>>,
     line_is_multi_mapped: Vec<bool>,
@@ -258,6 +260,8 @@ impl<'a> Stage1Ctx<'a> {
             edges: Vec::new(),
             seen_edges: HashSet::new(),
             line_active_mapped: vec![Vec::new(); n],
+            line_active_dc_mapped: vec![Vec::new(); n],
+            line_open_ac_mapped: vec![Vec::new(); n],
             line_has_open_mapped: vec![false; n],
             line_all_mapped_circuits: vec![Vec::new(); n],
             line_is_multi_mapped: vec![false; n],
@@ -302,6 +306,7 @@ impl<'a> Stage1Ctx<'a> {
                 via_osm_type: via_type,
                 via_osm_id: via_id,
                 weight,
+                is_intertie: false,
             });
         }
     }
@@ -323,10 +328,12 @@ impl<'a> Stage1Ctx<'a> {
             member_line_indices.sort_unstable();
             member_line_indices.dedup();
 
+            let is_dc_circuit = mc.is_dc || mc.freq == LineFreq::Dc;
             let is_non_ac =
-                mc.is_dc || matches!(mc.freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed);
+                is_dc_circuit || matches!(mc.freq, LineFreq::Traction | LineFreq::Mixed);
             let is_sub_40kv = mc.max_voltage.is_some_and(|v| v < CORE_MIN_VOLTAGE);
             let eligible_bulk_ac = !is_non_ac && !is_sub_40kv && !member_line_indices.is_empty();
+            let eligible_bulk_dc = is_dc_circuit && !is_sub_40kv && !member_line_indices.is_empty();
 
             let (way_freq, way_freq_conflict) = merge_freq(
                 member_line_indices
@@ -469,8 +476,15 @@ impl<'a> Stage1Ctx<'a> {
                 if eligible_bulk_ac {
                     if normally_open {
                         self.line_has_open_mapped[li] = true;
+                        self.line_open_ac_mapped[li].push(mc.osm_id);
                     } else {
                         self.line_active_mapped[li].push(mc.osm_id);
+                    }
+                } else if eligible_bulk_dc {
+                    if normally_open {
+                        self.line_has_open_mapped[li] = true;
+                    } else {
+                        self.line_active_dc_mapped[li].push(mc.osm_id);
                     }
                 }
             }
@@ -505,19 +519,36 @@ impl<'a> Stage1Ctx<'a> {
         }
     }
 
-    /// Pass 2: Split unmapped AC ways at interior blocked nodes into runs and
-    /// index substation terminal nodes.
+    /// Pass 2: Split unmapped AC and DC ways at interior blocked nodes into runs
+    /// and index substation terminal nodes.
     fn split_unmapped_ways(&mut self) {
         for (idx, l) in self.lines.iter().enumerate() {
-            if !self.line_active_mapped[idx].is_empty() || self.line_has_open_mapped[idx] {
+            if !self.line_active_mapped[idx].is_empty()
+                || !self.line_active_dc_mapped[idx].is_empty()
+                || self.line_has_open_mapped[idx]
+            {
                 continue;
             }
-            if l.is_dc || matches!(l.freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed) {
+            if matches!(l.freq, LineFreq::Traction | LineFreq::Mixed) {
                 continue;
             }
-            if l.in_substation.is_none() && l.max_voltage.is_none_or(|v| v < CORE_MIN_VOLTAGE) {
+            if l.is_dc {
+                if l.max_voltage.is_none_or(|v| v < CORE_MIN_VOLTAGE) {
+                    continue;
+                }
+            } else if l.in_substation.is_none()
+                && l.max_voltage.is_none_or(|v| v < CORE_MIN_VOLTAGE)
+            {
                 continue;
             }
+
+            let is_barrier_for_line = |nid: &i64| -> bool {
+                match self.blocked_nodes.get(nid) {
+                    Some(BarrierKind::OpaqueConverterYard) => !l.is_dc,
+                    Some(_) => true,
+                    None => false,
+                }
+            };
 
             let run_range_start = self.line_runs.len();
             let mut raw_runs: Vec<(usize, usize, bool, bool)> = Vec::new();
@@ -526,7 +557,7 @@ impl<'a> Stage1Ctx<'a> {
             } else {
                 let mut run_start: Option<usize> = None;
                 for (pos, &nid) in l.nodes.iter().enumerate() {
-                    if self.blocked_nodes.contains_key(&nid) {
+                    if is_barrier_for_line(&nid) {
                         if let Some(start) = run_start.take() {
                             raw_runs.push((start, pos, start == 0, false));
                         }
@@ -772,6 +803,7 @@ impl<'a> Stage1Ctx<'a> {
         let ext_run_indices: Vec<usize> = (0..self.runs.len())
             .filter(|&ri| {
                 self.runs[ri].circuit_id.is_none()
+                    && !self.lines[self.runs[ri].line_idx].is_dc
                     && self.lines[self.runs[ri].line_idx].in_substation.is_none()
             })
             .collect();
@@ -978,6 +1010,201 @@ impl<'a> Stage1Ctx<'a> {
         }
     }
 
+    /// Pass 4b: Synthesize unmapped bulk DC circuits (`synthetic_circuit`, `is_dc = true`)
+    /// so HVDC corridors are first-class Stage 1 graph nodes.
+    fn synthesize_dc_circuits(&mut self) {
+        let dc_run_indices: Vec<usize> = (0..self.runs.len())
+            .filter(|&ri| {
+                self.runs[ri].circuit_id.is_none() && self.lines[self.runs[ri].line_idx].is_dc
+            })
+            .collect();
+        if dc_run_indices.is_empty() {
+            return;
+        }
+
+        let mut dc_dsu = Dsu::new(dc_run_indices.len());
+        let mut normal_inc: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mut crossing_ends: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (local_i, &ridx) in dc_run_indices.iter().enumerate() {
+            let r = &self.runs[ridx];
+            let nodes = &self.lines[r.line_idx].nodes;
+            let first = nodes.first().copied();
+            let last = nodes.last().copied();
+            for &nid in &nodes[r.start..r.end] {
+                if self.crossing_nodes.contains(&nid) {
+                    if first == Some(nid) || last == Some(nid) {
+                        crossing_ends.entry(nid).or_default().push(local_i);
+                    }
+                    continue;
+                }
+                normal_inc.entry(nid).or_default().push(local_i);
+            }
+        }
+
+        let mut mapped_dc_nodes: HashSet<i64> = HashSet::new();
+        for (li, cids) in self.line_active_dc_mapped.iter().enumerate() {
+            if !cids.is_empty() {
+                for &nid in &self.lines[li].nodes {
+                    if !self.crossing_nodes.contains(&nid) {
+                        mapped_dc_nodes.insert(nid);
+                    }
+                }
+            }
+        }
+
+        for (nid, mut inc) in normal_inc {
+            inc.sort_unstable();
+            inc.dedup();
+            if inc.len() < 2
+                || self.sub_terminal_nodes.contains(&nid)
+                || mapped_dc_nodes.contains(&nid)
+            {
+                continue;
+            }
+            let first = inc[0];
+            for &other in &inc[1..] {
+                dc_dsu.union(first, other);
+            }
+        }
+        for (nid, mut inc) in crossing_ends {
+            inc.sort_unstable();
+            inc.dedup();
+            if inc.len() == 2
+                && !self.sub_terminal_nodes.contains(&nid)
+                && !mapped_dc_nodes.contains(&nid)
+            {
+                dc_dsu.union(inc[0], inc[1]);
+            }
+        }
+
+        let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (local_i, &ridx) in dc_run_indices.iter().enumerate() {
+            comps.entry(dc_dsu.find(local_i)).or_default().push(ridx);
+        }
+
+        let mut comp_list: Vec<Vec<usize>> = comps.into_values().collect();
+        for rlist in &mut comp_list {
+            rlist.sort_unstable_by_key(|&ri| {
+                (
+                    self.lines[self.runs[ri].line_idx].osm_id,
+                    self.runs[ri].run_idx,
+                )
+            });
+        }
+        comp_list.sort_by_key(|rlist| {
+            (
+                self.lines[self.runs[rlist[0]].line_idx].osm_id,
+                self.runs[rlist[0]].run_idx,
+            )
+        });
+
+        for rlist in comp_list {
+            let anchor_line_idx = self.runs[rlist[0]].line_idx;
+            let anchor_way = self.lines[anchor_line_idx].osm_id;
+            let anchor_run = self.runs[rlist[0]].run_idx;
+            let cid = alloc_synthetic_id(&mut self.used_ids, 1, 'W', anchor_way, anchor_run as i64);
+
+            let mut length_km = 0.0;
+            let mut max_voltage: Option<i32> = None;
+            let mut comp_voltages = Vec::new();
+            let mut bbox: Option<[f64; 4]> = None;
+            let mut lat_sum = 0.0;
+            let mut lon_sum = 0.0;
+            let mut way_ids_set = Vec::with_capacity(rlist.len());
+            let mut way_runs_list = Vec::with_capacity(rlist.len());
+            let mut touched_sub_indices = Vec::new();
+
+            for &ridx in &rlist {
+                self.runs[ridx].circuit_id = Some(cid);
+                let li = self.runs[ridx].line_idx;
+                let l = &self.lines[li];
+                let total_runs = self.line_run_range[li].1 - self.line_run_range[li].0;
+                length_km += l.length_km / total_runs.max(1) as f64;
+                max_voltage = match (max_voltage, l.max_voltage) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                push_line_voltages(&mut comp_voltages, l);
+                merge_bbox(&mut bbox, l.bbox);
+                lat_sum += l.lat;
+                lon_sum += l.lon;
+                way_ids_set.push(l.osm_id);
+                way_runs_list.push((li, self.runs[ridx].run_idx));
+
+                if self.runs[ridx].is_start
+                    && let Some(slist) = self.way_end_subs.get(&(li, true))
+                {
+                    touched_sub_indices.extend(slist.iter().copied());
+                }
+                if self.runs[ridx].is_end
+                    && let Some(slist) = self.way_end_subs.get(&(li, false))
+                {
+                    touched_sub_indices.extend(slist.iter().copied());
+                }
+            }
+            way_ids_set.sort_unstable();
+            way_ids_set.dedup();
+            touched_sub_indices.sort_unstable();
+            touched_sub_indices.dedup();
+
+            let mut sub_names = Vec::new();
+            for sidx in &touched_sub_indices {
+                let s = &self.substations[*sidx];
+                if let Some(ref name) = s.name
+                    && !name.is_empty()
+                    && !sub_names.contains(name)
+                {
+                    sub_names.push(name.clone());
+                }
+                self.members.push(SolvedCircuitMember {
+                    circuit_id: cid,
+                    member_kind: 'S',
+                    osm_type: s.osm_type,
+                    osm_id: s.osm_id,
+                    part_idx: -1,
+                });
+            }
+            sub_names.sort();
+
+            let lat = lat_sum / rlist.len() as f64;
+            let lon = lon_sum / rlist.len() as f64;
+            let anchor_is_split = (self.line_run_range[anchor_line_idx].1
+                - self.line_run_range[anchor_line_idx].0)
+                > 1;
+
+            let cidx = self.circuits.len();
+            self.circuits.push(SolvedCircuit {
+                circuit_id: cid,
+                kind: SolvedCircuitKind::SyntheticCircuit,
+                mode_reason: None,
+                normally_open: false,
+                open_reason: None,
+                open_via_node_id: None,
+                substation_osm_type: None,
+                substation_osm_id: None,
+                bus_index: None,
+                bus_count: None,
+                max_voltage,
+                voltage_pretty: format_voltages_pretty(comp_voltages)
+                    .or_else(|| max_voltage.map(format_voltage_pretty)),
+                freq: LineFreq::Dc,
+                frequency_raw: Some("0".to_owned()),
+                is_dc: true,
+                length_km: (length_km * 10.0).round() / 10.0,
+                lat,
+                lon,
+                bbox: bbox.unwrap_or([lon, lat, lon, lat]),
+                substation_names: sub_names,
+                anchor_osm_id: anchor_way,
+                anchor_is_split,
+                way_ids: way_ids_set,
+                way_runs: way_runs_list,
+                anomalies: Vec::new(),
+            });
+            self.circuit_id_to_idx.insert(cid, cidx);
+        }
+    }
+
     fn detect_synthetic_node_anomaly(
         &self,
         nid: i64,
@@ -1047,6 +1274,9 @@ impl<'a> Stage1Ctx<'a> {
         if !self.line_active_mapped[line_idx].is_empty() {
             return self.line_active_mapped[line_idx].clone();
         }
+        if !self.line_active_dc_mapped[line_idx].is_empty() {
+            return self.line_active_dc_mapped[line_idx].clone();
+        }
         if self.line_has_open_mapped[line_idx] {
             return Vec::new();
         }
@@ -1065,7 +1295,51 @@ impl<'a> Stage1Ctx<'a> {
         out
     }
 
-    /// Pass 5: Synthesize coarse substation buses (`synthetic_bus_coarse`) + endpoint edges.
+    /// Like `circuits_at_way_end`, but when an unmapped AC way terminates inside an
+    /// opaque converter yard (so its end node(s) were clipped by `OpaqueConverterYard`
+    /// or `Converter`), falls back to the adjacent run reaching that converter boundary.
+    fn circuits_at_converter_way_end(&self, line_idx: usize, is_start: Option<bool>) -> Vec<i64> {
+        let direct = self.circuits_at_way_end(line_idx, is_start);
+        if !direct.is_empty() || self.lines[line_idx].is_dc {
+            return direct;
+        }
+        let (rs, re) = self.line_run_range[line_idx];
+        if rs == re {
+            return Vec::new();
+        }
+        let nodes = &self.lines[line_idx].nodes;
+        let is_conv_barrier = |nid: &i64| {
+            matches!(
+                self.blocked_nodes.get(nid),
+                Some(BarrierKind::OpaqueConverterYard | BarrierKind::Converter)
+            )
+        };
+        let mut out = Vec::new();
+        if matches!(is_start, Some(true) | None) {
+            let first_run = &self.runs[rs];
+            if first_run.start > 0
+                && nodes[..first_run.start].iter().all(is_conv_barrier)
+                && let Some(cid) = first_run.circuit_id
+            {
+                out.push(cid);
+            }
+        }
+        if matches!(is_start, Some(false) | None) {
+            let last_run = &self.runs[re - 1];
+            if last_run.end < nodes.len()
+                && nodes[last_run.end..].iter().all(is_conv_barrier)
+                && let Some(cid) = last_run.circuit_id
+            {
+                out.push(cid);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Pass 5: Synthesize coarse substation buses (`synthetic_bus_coarse`) +
+    /// endpoint edges (and bridge DC segments across `substation=transition`).
     fn synthesize_coarse_substation_buses(&mut self) {
         for sub in self.substations {
             let mut incident_cids: Vec<i64> = Vec::new();
@@ -1089,10 +1363,56 @@ impl<'a> Stage1Ctx<'a> {
                 continue;
             }
 
+            // Transition substations bridge DC overhead ↔ cable segments, never AC.
+            if sub.role == SubstationRole::Transition {
+                let dc_cids: Vec<i64> = incident_cids
+                    .iter()
+                    .copied()
+                    .filter(|cid| {
+                        self.circuit_id_to_idx.get(cid).is_some_and(|&ci| {
+                            self.circuits[ci].is_dc && !self.circuits[ci].normally_open
+                        })
+                    })
+                    .collect();
+                if dc_cids.len() >= 2 {
+                    let hub = dc_cids[0];
+                    for &other in &dc_cids[1..] {
+                        self.push_edge(
+                            hub,
+                            other,
+                            CircuitLinkKind::SubstationEndpoint,
+                            Some(sub.osm_type),
+                            sub.osm_id,
+                            5,
+                        );
+                    }
+                }
+                continue;
+            }
+
+            // Opaque converter substations never form AC buses or AC memberships;
+            // their AC↔DC and back-to-back AC↔AC boundary edges are emitted in Pass 7.
+            if matches!(sub.role, SubstationRole::Converter { opaque: true }) {
+                continue;
+            }
+
+            let mut ac_incident_cids: Vec<i64> = incident_cids
+                .iter()
+                .copied()
+                .filter(|cid| {
+                    self.circuit_id_to_idx
+                        .get(cid)
+                        .is_some_and(|&ci| self.circuits[ci].is_active_ac())
+                })
+                .collect();
+            if ac_incident_cids.is_empty() {
+                continue;
+            }
+
             if sub.mode == SubstationMode::Coarse {
-                if incident_cids.len() >= 2
+                if ac_incident_cids.len() >= 2
                     && has_freq_conflict_iter(
-                        incident_cids
+                        ac_incident_cids
                             .iter()
                             .filter_map(|cid| self.circuit_id_to_idx.get(cid))
                             .map(|&ci| self.circuits[ci].freq),
@@ -1105,13 +1425,13 @@ impl<'a> Stage1Ctx<'a> {
                 let bus_cid =
                     alloc_synthetic_id(&mut self.used_ids, 3, sub.osm_type, sub.osm_id, 0);
                 let (eff_freq, _) = merge_freq(
-                    incident_cids
+                    ac_incident_cids
                         .iter()
                         .filter_map(|cid| self.circuit_id_to_idx.get(cid))
                         .map(|&ci| self.circuits[ci].freq),
                 );
                 let max_voltage = sub.max_voltage.or_else(|| {
-                    incident_cids
+                    ac_incident_cids
                         .iter()
                         .filter_map(|cid| self.circuit_id_to_idx.get(cid))
                         .filter_map(|&ci| self.circuits[ci].max_voltage)
@@ -1122,7 +1442,7 @@ impl<'a> Stage1Ctx<'a> {
                     .clone()
                     .or_else(|| {
                         format_voltages_pretty(
-                            incident_cids
+                            ac_incident_cids
                                 .iter()
                                 .filter_map(|cid| self.circuit_id_to_idx.get(cid))
                                 .filter_map(|&ci| self.circuits[ci].max_voltage),
@@ -1167,7 +1487,7 @@ impl<'a> Stage1Ctx<'a> {
                     part_idx: -1,
                 });
 
-                for &other_cid in &incident_cids {
+                for &other_cid in &ac_incident_cids {
                     self.push_edge(
                         bus_cid,
                         other_cid,
@@ -1178,9 +1498,12 @@ impl<'a> Stage1Ctx<'a> {
                     );
                 }
                 self.coarse_bus_members
-                    .insert(bus_cid, incident_cids.iter().copied().collect());
+                    .insert(bus_cid, ac_incident_cids.iter().copied().collect());
                 for &(wid, is_start) in &sub.way_ends {
                     if let Some(&li) = self.way_to_idx.get(&wid) {
+                        if self.lines[li].is_dc {
+                            continue;
+                        }
                         let nodes = &self.lines[li].nodes;
                         let push_end = |at_start: bool, map: &mut HashMap<i64, Vec<i64>>| {
                             let end_node = if at_start {
@@ -1202,17 +1525,20 @@ impl<'a> Stage1Ctx<'a> {
                         }
                     }
                 }
-                incident_cids.push(bus_cid);
+                ac_incident_cids.push(bus_cid);
             }
 
             self.substation_incident_circuits
-                .insert((sub.osm_type, sub.osm_id), incident_cids);
+                .insert((sub.osm_type, sub.osm_id), ac_incident_cids);
         }
     }
 
-    /// Pass 6: Emit weighted shared-node edges between distinct active AC circuits.
+    /// Pass 6: Emit weighted shared-node edges between distinct active AC circuits,
+    /// and between distinct active DC circuits (never AC↔DC).
     fn emit_shared_node_edges(&mut self) {
-        let mut node_incidents: HashMap<i64, Vec<(i64, usize, bool)>> = HashMap::new();
+        let mut ac_node_incidents: HashMap<i64, Vec<(i64, usize, bool)>> = HashMap::new();
+        let mut dc_node_incidents: HashMap<i64, Vec<i64>> = HashMap::new();
+
         for (li, l) in self.lines.iter().enumerate() {
             if !self.line_active_mapped[li].is_empty() {
                 let is_multi = self.line_is_multi_mapped[li];
@@ -1220,9 +1546,23 @@ impl<'a> Stage1Ctx<'a> {
                     if self.blocked_nodes.contains_key(&nid) || self.crossing_nodes.contains(&nid) {
                         continue;
                     }
-                    let entry = node_incidents.entry(nid).or_default();
+                    let entry = ac_node_incidents.entry(nid).or_default();
                     for &cid in &self.line_active_mapped[li] {
                         entry.push((cid, li, is_multi));
+                    }
+                }
+            } else if !self.line_active_dc_mapped[li].is_empty() {
+                for &nid in &l.nodes {
+                    let is_dc_blocked = self
+                        .blocked_nodes
+                        .get(&nid)
+                        .is_some_and(|bk| !matches!(bk, BarrierKind::OpaqueConverterYard));
+                    if is_dc_blocked || self.crossing_nodes.contains(&nid) {
+                        continue;
+                    }
+                    let entry = dc_node_incidents.entry(nid).or_default();
+                    for &cid in &self.line_active_dc_mapped[li] {
+                        entry.push(cid);
                     }
                 }
             } else {
@@ -1231,19 +1571,27 @@ impl<'a> Stage1Ctx<'a> {
                     let Some(cid) = r.circuit_id else {
                         continue;
                     };
-                    for &nid in &l.nodes[r.start..r.end] {
-                        if !self.crossing_nodes.contains(&nid) {
-                            node_incidents
-                                .entry(nid)
-                                .or_default()
-                                .push((cid, li, false));
+                    if l.is_dc {
+                        for &nid in &l.nodes[r.start..r.end] {
+                            if !self.crossing_nodes.contains(&nid) {
+                                dc_node_incidents.entry(nid).or_default().push(cid);
+                            }
+                        }
+                    } else {
+                        for &nid in &l.nodes[r.start..r.end] {
+                            if !self.crossing_nodes.contains(&nid) {
+                                ac_node_incidents
+                                    .entry(nid)
+                                    .or_default()
+                                    .push((cid, li, false));
+                            }
                         }
                     }
                 }
             }
         }
 
-        let mut node_list: Vec<_> = node_incidents.into_iter().collect();
+        let mut node_list: Vec<_> = ac_node_incidents.into_iter().collect();
         node_list.sort_unstable_by_key(|(nid, _)| *nid);
 
         for (nid, mut inc) in node_list {
@@ -1306,6 +1654,245 @@ impl<'a> Stage1Ctx<'a> {
             let hub = distinct_cids[0];
             for &other in &distinct_cids[1..] {
                 self.push_edge(hub, other, link_kind, Some('N'), nid, weight);
+            }
+        }
+
+        // DC-to-DC shared nodes (never mix with AC).
+        let mut dc_node_list: Vec<_> = dc_node_incidents.into_iter().collect();
+        dc_node_list.sort_unstable_by_key(|(nid, _)| *nid);
+        for (nid, mut cids) in dc_node_list {
+            cids.sort_unstable();
+            cids.dedup();
+            if cids.len() < 2 {
+                continue;
+            }
+            let hub = cids[0];
+            for &other in &cids[1..] {
+                self.push_edge(hub, other, CircuitLinkKind::SharedNode, Some('N'), nid, 5);
+            }
+        }
+    }
+
+    /// Pass 7: Emit non-synchronous boundary edges (`dc_converter` and `tie`)
+    /// across converter nodes, converter substations, open switches, and
+    /// normally-open AC tie circuits so Stage 2 can resolve intra-grid DC and
+    /// mark true interties while keeping AC grids strictly isolated.
+    fn emit_converter_and_tie_edges(&mut self) {
+        // Map every node touched by an active AC/DC circuit or open AC mapped circuit.
+        let mut node_ac: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut node_dc: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut node_open_ac: HashMap<i64, Vec<i64>> = HashMap::new();
+
+        for (li, l) in self.lines.iter().enumerate() {
+            if !self.line_active_mapped[li].is_empty() {
+                for &nid in &l.nodes {
+                    if self.crossing_nodes.contains(&nid) {
+                        continue;
+                    }
+                    node_ac
+                        .entry(nid)
+                        .or_default()
+                        .extend(self.line_active_mapped[li].iter().copied());
+                }
+            } else if !self.line_active_dc_mapped[li].is_empty() {
+                for &nid in &l.nodes {
+                    if self.crossing_nodes.contains(&nid) {
+                        continue;
+                    }
+                    node_dc
+                        .entry(nid)
+                        .or_default()
+                        .extend(self.line_active_dc_mapped[li].iter().copied());
+                }
+            } else if !self.line_open_ac_mapped[li].is_empty() {
+                for &nid in &l.nodes {
+                    if self.crossing_nodes.contains(&nid) {
+                        continue;
+                    }
+                    node_open_ac
+                        .entry(nid)
+                        .or_default()
+                        .extend(self.line_open_ac_mapped[li].iter().copied());
+                }
+            } else {
+                // For unmapped ways split at a barrier node `pos`, the adjacent runs
+                // `[..pos)` and `[pos+1..)` both terminate at `nodes[pos]`.
+                let (rs, re) = self.line_run_range[li];
+                for r in &self.runs[rs..re] {
+                    let Some(cid) = r.circuit_id else {
+                        continue;
+                    };
+                    let target = if l.is_dc { &mut node_dc } else { &mut node_ac };
+                    for &nid in &l.nodes[r.start..r.end] {
+                        if !self.crossing_nodes.contains(&nid) {
+                            target.entry(nid).or_default().push(cid);
+                        }
+                    }
+                    if r.start > 0
+                        && let Some(&bnid) = l.nodes.get(r.start - 1)
+                        && self.blocked_nodes.contains_key(&bnid)
+                    {
+                        target.entry(bnid).or_default().push(cid);
+                    }
+                    if r.end < l.nodes.len()
+                        && let Some(&bnid) = l.nodes.get(r.end)
+                        && self.blocked_nodes.contains_key(&bnid)
+                    {
+                        target.entry(bnid).or_default().push(cid);
+                    }
+                }
+            }
+        }
+
+        // 1. Explicit barrier nodes (`power=converter`, open `switch`, `jumper=no`).
+        let mut barrier_nodes: Vec<(i64, BarrierKind)> = self
+            .blocked_nodes
+            .iter()
+            .filter(|(_, bk)| !matches!(bk, BarrierKind::OpaqueConverterYard))
+            .map(|(&nid, &bk)| (nid, bk))
+            .collect();
+        barrier_nodes.sort_unstable_by_key(|(nid, _)| *nid);
+
+        for (nid, bkind) in barrier_nodes {
+            let mut ac = node_ac.get(&nid).cloned().unwrap_or_default();
+            ac.sort_unstable();
+            ac.dedup();
+            let mut dc = node_dc.get(&nid).cloned().unwrap_or_default();
+            dc.sort_unstable();
+            dc.dedup();
+
+            match bkind {
+                BarrierKind::Converter => {
+                    if !dc.is_empty() && !ac.is_empty() {
+                        for &d_cid in &dc {
+                            for &a_cid in &ac {
+                                self.push_edge(
+                                    d_cid,
+                                    a_cid,
+                                    CircuitLinkKind::DcConverter,
+                                    Some('N'),
+                                    nid,
+                                    0,
+                                );
+                            }
+                        }
+                    } else if dc.is_empty() && ac.len() >= 2 && ac.len() <= 12 {
+                        // Back-to-back HVDC converter or VFT node between AC circuits/buses.
+                        for i in 0..ac.len() {
+                            for j in (i + 1)..ac.len() {
+                                self.push_edge(
+                                    ac[i],
+                                    ac[j],
+                                    CircuitLinkKind::Tie,
+                                    Some('N'),
+                                    nid,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
+                BarrierKind::Switch | BarrierKind::JumperNo => {
+                    if ac.len() >= 2 && ac.len() <= 8 {
+                        for i in 0..ac.len() {
+                            for j in (i + 1)..ac.len() {
+                                self.push_edge(
+                                    ac[i],
+                                    ac[j],
+                                    CircuitLinkKind::Tie,
+                                    Some('N'),
+                                    nid,
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                }
+                BarrierKind::OpaqueConverterYard => {}
+            }
+        }
+
+        // 2. Converter substations (`SubstationRole::Converter`): link touching DC
+        //    circuits to touching AC circuits/buses (`dc_converter`), or emit `tie`
+        //    edges across opaque back-to-back converter stations with no DC lines.
+        for sub in self.substations {
+            let SubstationRole::Converter { opaque } = sub.role else {
+                continue;
+            };
+            let mut ac = Vec::new();
+            let mut dc = Vec::new();
+            for &(wid, is_start) in &sub.way_ends {
+                if let Some(&li) = self.way_to_idx.get(&wid) {
+                    for cid in self.circuits_at_converter_way_end(li, is_start) {
+                        if let Some(&ci) = self.circuit_id_to_idx.get(&cid) {
+                            let c = &self.circuits[ci];
+                            if c.is_dc && !c.normally_open {
+                                dc.push(cid);
+                            } else if c.is_active_ac() {
+                                ac.push(cid);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(sub_runs) = self.fine_sub_runs.get(&(sub.osm_type, sub.osm_id)) {
+                for &ri in sub_runs {
+                    if let Some(cid) = self.runs[ri].circuit_id {
+                        ac.push(cid);
+                    }
+                }
+            }
+            ac.sort_unstable();
+            ac.dedup();
+            dc.sort_unstable();
+            dc.dedup();
+
+            if !dc.is_empty() && !ac.is_empty() {
+                for &d_cid in &dc {
+                    for &a_cid in &ac {
+                        self.push_edge(
+                            d_cid,
+                            a_cid,
+                            CircuitLinkKind::DcConverter,
+                            Some(sub.osm_type),
+                            sub.osm_id,
+                            0,
+                        );
+                    }
+                }
+            } else if opaque && dc.is_empty() && ac.len() >= 2 && ac.len() <= 12 {
+                for i in 0..ac.len() {
+                    for j in (i + 1)..ac.len() {
+                        self.push_edge(
+                            ac[i],
+                            ac[j],
+                            CircuitLinkKind::Tie,
+                            Some(sub.osm_type),
+                            sub.osm_id,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Normally-open AC mapped circuits touching active AC circuits/buses:
+        //    emit `tie` edges so open cross-border AC ties are visible in the graph.
+        let mut open_nodes: Vec<(i64, Vec<i64>)> = node_open_ac.into_iter().collect();
+        open_nodes.sort_unstable_by_key(|(nid, _)| *nid);
+        for (nid, mut open_cids) in open_nodes {
+            let Some(ac_list) = node_ac.get(&nid) else {
+                continue;
+            };
+            open_cids.sort_unstable();
+            open_cids.dedup();
+            let mut ac = ac_list.clone();
+            ac.sort_unstable();
+            ac.dedup();
+            for &open_cid in &open_cids {
+                for &a_cid in &ac {
+                    self.push_edge(open_cid, a_cid, CircuitLinkKind::Tie, Some('N'), nid, 0);
+                }
             }
         }
     }
@@ -1442,8 +2029,10 @@ pub fn solve_circuits(
     ctx.split_unmapped_ways();
     ctx.synthesize_fine_substation_buses();
     ctx.synthesize_inter_substation_circuits();
+    ctx.synthesize_dc_circuits();
     ctx.synthesize_coarse_substation_buses();
     ctx.emit_shared_node_edges();
+    ctx.emit_converter_and_tie_edges();
     ctx.finish()
 }
 
@@ -1538,7 +2127,16 @@ mod tests {
         assert!(!c1002.normally_open);
         assert_eq!(c1002.open_reason, None);
         assert!(c1002.is_active_ac());
-        assert!(out.edges.is_empty());
+        assert!(
+            out.edges.iter().all(|e| !e.link_kind.is_synchronous_ac()),
+            "endpoint switch must block synchronous AC edges"
+        );
+        assert!(
+            out.edges
+                .iter()
+                .any(|e| e.link_kind == CircuitLinkKind::Tie && e.via_osm_id == 901),
+            "open switch 901 should emit a non-synchronous Tie edge"
+        );
     }
 
     #[test]
@@ -1567,6 +2165,7 @@ mod tests {
                 lon: -97.70,
                 bbox: [-97.71, 30.64, -97.69, 30.66],
                 mode: SubstationMode::Fine { has_barriers: true },
+                role: SubstationRole::Regular,
                 way_ends: vec![(101, Some(false)), (102, Some(true))],
             },
             SubstationInput {
@@ -1579,6 +2178,7 @@ mod tests {
                 lon: -97.60,
                 bbox: [-97.61, 30.69, -97.59, 30.71],
                 mode: SubstationMode::Coarse,
+                role: SubstationRole::Regular,
                 way_ends: vec![(201, Some(false)), (202, Some(true))],
             },
         ];
@@ -1639,6 +2239,7 @@ mod tests {
             lon: -97.70,
             bbox: [-97.71, 30.64, -97.69, 30.66],
             mode: SubstationMode::Coarse,
+            role: SubstationRole::Regular,
             way_ends: vec![(1, Some(false)), (2, Some(true))],
         }];
 
@@ -1714,6 +2315,7 @@ mod tests {
             mode: SubstationMode::Fine {
                 has_barriers: false,
             },
+            role: SubstationRole::Regular,
             way_ends: vec![],
         }];
 

@@ -2,15 +2,11 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::AssertSqlSafe;
 
 use super::circuits::{CircuitSolveOutput, SolvedCircuit, SolvedCircuitEdge, SolvedCircuitMember};
-use super::fetch::CircuitGraphData;
 use super::seeds::CORE_MIN_VOLTAGE;
-use super::solve::{
-    GridMembership, GridStatRow, HvdcLine, LineSplitPart, PersistedSeamRow, Stage2Output,
-    resolve_intra_grid_hvdc,
-};
+use super::solve::{GridMembership, GridStatRow, LineSplitPart, PersistedSeamRow, Stage2Output};
 
 /// Maximum number of connected neighbor edges projected per circuit into
 /// `power_circuit_summary.circuits` / `power_grid_line_split.circuits` MVT JSON.
@@ -113,12 +109,12 @@ pub(crate) fn circuit_edges_agg_select_sql(
     format!(
         "WITH circuit_edges_dir AS (
              SELECT e.circuit_a AS circuit_id, e.circuit_b AS peer_id,
-                    e.link_kind, e.via_osm_type, e.via_osm_id
+                    e.link_kind, e.via_osm_type, e.via_osm_id, e.is_intertie
              FROM {edge_table} e
              {filter_a}
              UNION ALL
              SELECT e.circuit_b AS circuit_id, e.circuit_a AS peer_id,
-                    e.link_kind, e.via_osm_type, e.via_osm_id
+                    e.link_kind, e.via_osm_type, e.via_osm_id, e.is_intertie
              FROM {edge_table} e
              {filter_b}
          ),
@@ -129,7 +125,7 @@ pub(crate) fn circuit_edges_agg_select_sql(
                  row_number() OVER (
                      PARTITION BY d.circuit_id
                      ORDER BY
-                         (d.link_kind IN ('unmarked_crossing', 'voltage_mismatch')) DESC,
+                         (d.link_kind IN ('unmarked_crossing', 'voltage_mismatch') OR d.is_intertie) DESC,
                          COALESCE(npc.max_voltage, nsc.max_voltage) DESC NULLS LAST,
                          d.peer_id,
                          d.link_kind,
@@ -154,6 +150,7 @@ pub(crate) fn circuit_edges_agg_select_sql(
                      'st', NULLIF(btrim(nsc.substation_osm_type::text), ''),
                      'sid', nsc.substation_osm_id,
                      'lk', d.link_kind,
+                     'it', NULLIF(d.is_intertie, false),
                      'vt', NULLIF(btrim(d.via_osm_type::text), ''),
                      'vid', NULLIF(d.via_osm_id, 0),
                      'bbox', CASE
@@ -433,6 +430,7 @@ pub(crate) async fn copy_solved_circuit_edges<'a>(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     table: &str,
     edges: impl IntoIterator<Item = &'a SolvedCircuitEdge>,
+    mut is_intertie_for: impl FnMut(&SolvedCircuitEdge) -> bool,
 ) -> Result<()> {
     let mut tsv = TsvBuf::with_capacity(1024);
     for e in edges {
@@ -442,12 +440,13 @@ pub(crate) async fn copy_solved_circuit_edges<'a>(
             .opt_raw(e.via_osm_type)
             .raw(e.via_osm_id)
             .raw(e.weight)
+            .bool_col(is_intertie_for(e))
             .end_row();
     }
     tsv.copy_into(
         conn,
         table,
-        "circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight",
+        "circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie",
     )
     .await
 }
@@ -604,16 +603,14 @@ pub(crate) struct FullCommitCounts {
     pub staged_multi_grid_members: i64,
     pub staged_split_ways: i64,
     pub staged_split_parts: i64,
-    pub hvdc_tagged: usize,
 }
 
-/// Stage all Stage 1 + Stage 2 tables, run secondary attachments (<40 kV,
-/// plants, transition substations, points, intra-grid HVDC), build
+/// Stage all Stage 1 + Stage 2 tables, run secondary spatial child-feature
+/// attachments (<40 kV stubs, plants, transition substations, points), build
 /// `power_circuit_summary_stage`, and atomically diff-upsert into production tables.
 pub(crate) async fn stage_and_commit_full_solve(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     solve_started_at: &str,
-    graph: &CircuitGraphData,
     circuit_out: &CircuitSolveOutput,
     stage2: &Stage2Output,
 ) -> Result<FullCommitCounts> {
@@ -693,7 +690,17 @@ pub(crate) async fn stage_and_commit_full_solve(
             .chain(stage2.split_members.iter()),
     )
     .await?;
-    copy_solved_circuit_edges(conn, "power_solved_circuit_edge_stage", &circuit_out.edges).await?;
+    copy_solved_circuit_edges(
+        conn,
+        "power_solved_circuit_edge_stage",
+        &circuit_out.edges,
+        |e| {
+            stage2
+                .intertie_edges
+                .contains(&(e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id))
+        },
+    )
+    .await?;
     copy_grid_memberships(conn, "power_grid_membership_stage", &stage2.memberships).await?;
     copy_and_materialize_split_lines(
         conn,
@@ -719,7 +726,7 @@ pub(crate) async fn stage_and_commit_full_solve(
             .context("materializing power_grid_seams_stage geometries")?;
     }
 
-    let hvdc_tagged = run_secondary_attachments(conn, graph).await?;
+    run_secondary_attachments(conn).await?;
     build_full_circuit_summary_stage(conn).await?;
 
     let staged_members: i64 =
@@ -747,14 +754,12 @@ pub(crate) async fn stage_and_commit_full_solve(
         staged_multi_grid_members,
         staged_split_ways,
         staged_split_parts,
-        hvdc_tagged,
     })
 }
 
 async fn run_secondary_attachments(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
-    graph: &CircuitGraphData,
-) -> Result<usize> {
+) -> Result<()> {
     sqlx::raw_sql(
         "ANALYZE power_solved_circuit_stage;
          ANALYZE power_solved_circuit_member_stage;
@@ -857,131 +862,7 @@ async fn run_secondary_attachments(
     .await
     .context("attaching secondary plants, transition substations, and point features")?;
 
-    // Post-solve intra-grid HVDC tagging
-    let (nodes_expr, slim_join) = if graph.has_slim_ways {
-        (
-            "w.nodes AS nodes",
-            "LEFT JOIN planet_osm_ways w ON w.id = l.osm_id",
-        )
-    } else {
-        (
-            "ARRAY[
-                 ((round(ST_X(ST_StartPoint(l.geom)) / 5.0)::bigint) << 32)
-                     | (round(ST_Y(ST_StartPoint(l.geom)) / 5.0)::bigint & x'ffffffff'::bigint),
-                 ((round(ST_X(ST_EndPoint(l.geom)) / 5.0)::bigint) << 32)
-                     | (round(ST_Y(ST_EndPoint(l.geom)) / 5.0)::bigint & x'ffffffff'::bigint)
-             ] AS nodes",
-            "",
-        )
-    };
-    let hvdc_sql = format!(
-        "WITH dc_lines AS MATERIALIZED (
-             SELECT l.osm_id, ST_StartPoint(l.geom) AS start_pt, ST_EndPoint(l.geom) AS end_pt, {nodes_expr}
-             FROM power_line l
-             {slim_join}
-             WHERE l.kind IN ('line', 'cable') AND l.is_dc
-               AND NOT l.disused AND NOT l.construction AND NOT l.normally_open
-               AND l.max_voltage >= $1
-         ),
-         dc_pts AS MATERIALIZED (
-             SELECT osm_id, true AS is_start, start_pt AS pt FROM dc_lines
-             UNION ALL
-             SELECT osm_id, false AS is_start, end_pt AS pt FROM dc_lines
-         ),
-         dc_subs AS MATERIALIZED (
-             SELECT DISTINCT d.osm_id, d.is_start, poly.osm_type AS sub_type, poly.osm_id AS sub_id, poly.geom AS sub_geom
-             FROM dc_pts d
-             JOIN power_polygon poly
-               ON poly.kind = 'substation' AND NOT poly.disused AND NOT poly.construction
-              AND NOT power_substation_has_any(poly.substation, ARRAY['traction', 'transition'])
-              AND ST_DWithin(poly.geom, d.pt, 30)
-         ),
-         sub_grids AS MATERIALIZED (
-             SELECT s.sub_type, s.sub_id, array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
-             FROM (SELECT DISTINCT sub_type, sub_id, sub_geom FROM dc_subs) s
-             JOIN tmp_labeled_line_endpoints e ON ST_DWithin(s.sub_geom, e.pt, 30)
-             GROUP BY s.sub_type, s.sub_id
-         ),
-         pt_sub_grids AS MATERIALIZED (
-             SELECT ds.osm_id, ds.is_start, array_agg(DISTINCT g ORDER BY g) AS grids
-             FROM dc_subs ds
-             JOIN sub_grids sg ON sg.sub_type = ds.sub_type AND sg.sub_id = ds.sub_id
-             CROSS JOIN LATERAL unnest(sg.grids) AS g
-             GROUP BY ds.osm_id, ds.is_start
-         ),
-         pt_direct_grids AS (
-             SELECT d.osm_id, d.is_start, array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
-             FROM dc_pts d
-             JOIN tmp_labeled_line_endpoints e ON ST_DWithin(d.pt, e.pt, 50)
-             WHERE NOT EXISTS (SELECT 1 FROM pt_sub_grids psg WHERE psg.osm_id = d.osm_id AND psg.is_start = d.is_start)
-             GROUP BY d.osm_id, d.is_start
-         ),
-         pt_grids AS (
-             SELECT osm_id, is_start, grids FROM pt_sub_grids
-             UNION ALL
-             SELECT osm_id, is_start, grids FROM pt_direct_grids
-         ),
-         pt_transitions AS (
-             SELECT DISTINCT ON (d.osm_id, d.is_start)
-                 d.osm_id, d.is_start, poly.osm_type::text AS trans_type, poly.osm_id AS trans_id
-             FROM dc_pts d
-             JOIN power_polygon poly
-               ON poly.kind = 'substation' AND NOT poly.disused AND NOT poly.construction
-              AND power_substation_has_any(poly.substation, ARRAY['transition'])
-              AND ST_DWithin(poly.geom, d.pt, 30)
-             ORDER BY d.osm_id, d.is_start, ST_Distance(poly.geom, d.pt)
-         )
-         SELECT
-             dl.osm_id, dl.nodes,
-             COALESCE(sg.grids, ARRAY[]::text[]) AS start_grids,
-             COALESCE(eg.grids, ARRAY[]::text[]) AS end_grids,
-             st.trans_type AS start_trans_type, st.trans_id AS start_trans_id,
-             et.trans_type AS end_trans_type, et.trans_id AS end_trans_id
-         FROM dc_lines dl
-         LEFT JOIN pt_grids sg ON sg.osm_id = dl.osm_id AND sg.is_start
-         LEFT JOIN pt_grids eg ON eg.osm_id = dl.osm_id AND NOT eg.is_start
-         LEFT JOIN pt_transitions st ON st.osm_id = dl.osm_id AND st.is_start
-         LEFT JOIN pt_transitions et ON et.osm_id = dl.osm_id AND NOT et.is_start"
-    );
-
-    let hvdc_rows = sqlx::query(AssertSqlSafe(hvdc_sql))
-        .bind(CORE_MIN_VOLTAGE)
-        .fetch_all(&mut **conn)
-        .await
-        .context("fetching HVDC corridors for post-solve grid tagging")?;
-
-    let parse_tr = |t: Option<String>, id: Option<i64>| Some((t?.chars().next()?, id?));
-    let hvdc_lines: Vec<HvdcLine> = hvdc_rows
-        .into_iter()
-        .map(|r| HvdcLine {
-            osm_id: r.get("osm_id"),
-            nodes: r.get::<Option<Vec<i64>>, _>("nodes").unwrap_or_default(),
-            start_grids: r.get("start_grids"),
-            end_grids: r.get("end_grids"),
-            start_transition: parse_tr(r.get("start_trans_type"), r.get("start_trans_id")),
-            end_transition: parse_tr(r.get("end_trans_type"), r.get("end_trans_id")),
-        })
-        .collect();
-
-    let hvdc_assignments =
-        resolve_intra_grid_hvdc(&hvdc_lines, &graph.dc_blocked_nodes, &graph.crossing_nodes);
-    let hvdc_tagged = hvdc_assignments.len();
-    if !hvdc_assignments.is_empty() {
-        let hvdc_ids: Vec<i64> = hvdc_assignments.iter().map(|(id, _)| *id).collect();
-        let hvdc_grids: Vec<String> = hvdc_assignments.into_iter().map(|(_, g)| g).collect();
-        sqlx::query(
-            "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
-             SELECT 'W', u.osm_id, u.grid_id
-             FROM unnest($1::bigint[], $2::text[]) AS u(osm_id, grid_id)
-             ON CONFLICT (osm_type, osm_id) DO NOTHING",
-        )
-        .bind(&hvdc_ids)
-        .bind(&hvdc_grids)
-        .execute(&mut **conn)
-        .await
-        .context("staging intra-grid HVDC line memberships")?;
-    }
-    Ok(hvdc_tagged)
+    Ok(())
 }
 
 async fn build_full_circuit_summary_stage(
@@ -1167,13 +1048,18 @@ async fn commit_full_stage_transaction(
              WHERE s.circuit_a = e.circuit_a AND s.circuit_b = e.circuit_b
                AND s.link_kind = e.link_kind AND s.via_osm_id = e.via_osm_id
          );
-         INSERT INTO power_solved_circuit_edge (circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight)
-         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight
+         INSERT INTO power_solved_circuit_edge (
+             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie
+         )
+         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie
          FROM power_solved_circuit_edge_stage
          ON CONFLICT (circuit_a, circuit_b, link_kind, via_osm_id) DO UPDATE
-         SET via_osm_type = EXCLUDED.via_osm_type, weight = EXCLUDED.weight
+         SET via_osm_type = EXCLUDED.via_osm_type,
+             weight = EXCLUDED.weight,
+             is_intertie = EXCLUDED.is_intertie
          WHERE power_solved_circuit_edge.via_osm_type IS DISTINCT FROM EXCLUDED.via_osm_type
-            OR power_solved_circuit_edge.weight IS DISTINCT FROM EXCLUDED.weight;
+            OR power_solved_circuit_edge.weight IS DISTINCT FROM EXCLUDED.weight
+            OR power_solved_circuit_edge.is_intertie IS DISTINCT FROM EXCLUDED.is_intertie;
 
          DELETE FROM power_grid_membership m
          WHERE NOT EXISTS (
@@ -1269,7 +1155,7 @@ async fn commit_full_stage_transaction(
 
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
-                              tmp_conv_polys, tmp_dc_subs, tmp_fine_subs,
+                              tmp_conv_polys, tmp_dc_subs, tmp_fine_subs, tmp_mapped_dc_ways,
                               tmp_labeled_line_endpoints,
                               power_solved_circuit_stage, power_solved_circuit_member_stage,
                               power_solved_circuit_edge_stage, power_grid_membership_stage,
