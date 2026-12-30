@@ -16,6 +16,7 @@ const STATUS_TABLES: &[&str] = &[
     "power_solved_circuit",
     "power_solved_circuit_member",
     "power_solved_circuit_edge",
+    "power_solved_substation",
     "power_circuit_summary",
     "power_line_lowzoom",
     "power_grid_membership",
