@@ -238,6 +238,18 @@ pub struct SolvedSubstation {
     pub note: Option<SubstationSolverNote>,
 }
 
+/// Contiguous 0-based inclusive vertex span `[start_idx..=end_idx]` of a
+/// partially-inside bulk AC way that lies inside a `Detailed` substation polygon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubstationBoundarySpan {
+    pub sub_key: (char, i64),
+    pub start_idx: usize,
+    pub end_idx: usize,
+    /// True when at least one interior vertex of the way within `[start_idx..=end_idx]`
+    /// is a mapped `switch`, `transformer`, or `compensator` node.
+    pub has_interior_equip: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LineInput {
     pub osm_id: i64,
@@ -259,6 +271,9 @@ pub struct LineInput {
     /// Set when this way is an internal way (busbar/bay or covered >=40 kV way)
     /// belonging to a finely mapped substation.
     pub in_substation: Option<(char, i64)>,
+    /// Spans where an otherwise external bulk AC way enters a `Detailed` substation
+    /// polygon for 2+ consecutive vertices (candidate unsplit internal wiring).
+    pub sub_spans: Vec<SubstationBoundarySpan>,
 }
 
 impl LineInput {
@@ -321,6 +336,7 @@ pub enum AnomalyKind {
     UnmarkedCrossing,
     VoltageMismatch,
     OperatorMismatch,
+    UnsplitSubstationLine,
 }
 
 impl AnomalyKind {
@@ -329,6 +345,7 @@ impl AnomalyKind {
             Self::UnmarkedCrossing => "unmarked_crossing",
             Self::VoltageMismatch => "voltage_mismatch",
             Self::OperatorMismatch => "operator_mismatch",
+            Self::UnsplitSubstationLine => "unsplit_substation_line",
         }
     }
 }
@@ -419,15 +436,20 @@ impl SolvedCircuit {
     }
 }
 
-/// One unblocked contiguous vertex slice `[start..end)` along a `LineInput`.
+/// One unblocked contiguous vertex slice `[start..end)` along a `LineInput`,
+/// with exact 0-based inclusive geometry slice `[geom_start..=geom_end]` for
+/// `power_grid_line_split` materialization.
 #[derive(Debug, Clone)]
 pub struct WayRun {
     pub line_idx: usize,
     pub run_idx: usize,
     pub start: usize,
     pub end: usize,
+    pub geom_start: usize,
+    pub geom_end: usize,
     pub is_start: bool,
     pub is_end: bool,
+    pub in_substation: Option<(char, i64)>,
     pub circuit_id: Option<i64>,
 }
 

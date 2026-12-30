@@ -1530,6 +1530,7 @@ mod tests {
                 bbox: [-97.8, 30.6, -97.6, 30.7],
                 nodes: vec![1, 2],
                 in_substation: None,
+                sub_spans: Vec::new(),
             },
             LineInput {
                 osm_id: 20,
@@ -1549,6 +1550,7 @@ mod tests {
                 bbox: [-97.8, 30.7, -97.6, 30.8],
                 nodes: vec![2, 3],
                 in_substation: None,
+                sub_spans: Vec::new(),
             },
         ];
         let subs = vec![SubstationInput {

@@ -74,6 +74,11 @@ pub(crate) const SPLIT_CIRCUIT_JSONB_EXPR: &str = "jsonb_strip_nulls(jsonb_build
     'mr', sc.mode_reason,
     'bi', sc.bus_index,
     'bc', sc.bus_count,
+    'nb', NULLIF(sc.non_bridging, false),
+    'nbr', sc.non_bridging_reason,
+    'nbnid', sc.non_bridging_via_node_id,
+    'anom', NULLIF(sc.anomaly_count, 0),
+    'anoms', sc.anomalies,
     'ec', CASE WHEN ce.edge_count > 25 THEN ce.edge_count END,
     'edges', ce.edges,
     'v', sc.voltage_pretty,
@@ -120,6 +125,18 @@ pub(crate) fn circuit_edges_agg_select_sql(
              FROM {edge_table} e
              {filter_b}
          ),
+         circuit_edges_dedup AS (
+             SELECT
+                 circuit_id,
+                 peer_id,
+                 link_kind,
+                 bool_or(is_intertie) AS is_intertie,
+                 count(*)::integer AS link_count,
+                 (array_agg(via_osm_type ORDER BY via_osm_id))[1] AS via_osm_type,
+                 min(via_osm_id) AS via_osm_id
+             FROM circuit_edges_dir
+             GROUP BY circuit_id, peer_id, link_kind
+         ),
          circuit_edges_ranked AS (
              SELECT
                  d.circuit_id,
@@ -152,6 +169,7 @@ pub(crate) fn circuit_edges_agg_select_sql(
                      'st', NULLIF(btrim(nsc.substation_osm_type::text), ''),
                      'sid', nsc.substation_osm_id,
                      'lk', d.link_kind,
+                     'n', CASE WHEN d.link_count > 1 THEN d.link_count END,
                      'it', NULLIF(d.is_intertie, false),
                      'vt', NULLIF(btrim(d.via_osm_type::text), ''),
                      'vid', NULLIF(d.via_osm_id, 0),
@@ -163,7 +181,7 @@ pub(crate) fn circuit_edges_agg_select_sql(
                          )
                      END
                  )) AS edge_obj
-             FROM circuit_edges_dir d
+             FROM circuit_edges_dedup d
              JOIN {circuit_table} nsc ON nsc.circuit_id = d.peer_id
              LEFT JOIN power_circuit npc ON NOT nsc.is_synthetic AND npc.osm_id = nsc.circuit_id
          )
