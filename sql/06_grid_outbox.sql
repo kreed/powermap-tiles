@@ -78,8 +78,10 @@ BEGIN
             n.kind IS DISTINCT FROM o.kind
             OR n.line_subtype IS DISTINCT FROM o.line_subtype
             OR n.max_voltage IS DISTINCT FROM o.max_voltage
+            OR n.voltages IS DISTINCT FROM o.voltages
             OR n.frequency IS DISTINCT FROM o.frequency
             OR n.is_dc IS DISTINCT FROM o.is_dc
+            OR n.operator IS DISTINCT FROM o.operator
             OR n.disused IS DISTINCT FROM o.disused
             OR n.construction IS DISTINCT FROM o.construction
             OR n.normally_open IS DISTINCT FROM o.normally_open
@@ -108,14 +110,8 @@ BEGIN
     INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
     SELECT 'P', r.osm_type, r.osm_id, ST_Collect(r.geom), now()
     FROM changed_rows r
-    WHERE r.kind IN ('converter', 'transformer')
-       OR (
-            r.osm_type = 'N'
-            AND (
-                (r.normally_open AND r.kind = 'switch')
-                OR lower(trim(COALESCE(r.jumper, ''))) = 'no'
-            )
-          )
+    WHERE r.kind IN ('converter', 'transformer', 'switch', 'compensator')
+       OR (r.osm_type = 'N' AND lower(trim(COALESCE(r.jumper, ''))) = 'no')
        OR (
             r.osm_type = 'N'
             AND r.line_management IS NOT NULL
@@ -145,10 +141,10 @@ BEGIN
     FROM new_rows n
     JOIN old_rows o ON o.osm_type = n.osm_type AND o.osm_id = n.osm_id
     WHERE (
-            n.kind IN ('converter', 'transformer')
-            OR o.kind IN ('converter', 'transformer')
-            OR (n.osm_type = 'N' AND ((n.normally_open AND n.kind = 'switch') OR lower(trim(COALESCE(n.jumper, ''))) = 'no'))
-            OR (o.osm_type = 'N' AND ((o.normally_open AND o.kind = 'switch') OR lower(trim(COALESCE(o.jumper, ''))) = 'no'))
+            n.kind IN ('converter', 'transformer', 'switch', 'compensator')
+            OR o.kind IN ('converter', 'transformer', 'switch', 'compensator')
+            OR (n.osm_type = 'N' AND lower(trim(COALESCE(n.jumper, ''))) = 'no')
+            OR (o.osm_type = 'N' AND lower(trim(COALESCE(o.jumper, ''))) = 'no')
             OR (
                 n.osm_type = 'N' AND n.line_management IS NOT NULL
                 AND 'cross' = ANY(string_to_array(lower(replace(n.line_management, ' ', '')), ';'))
