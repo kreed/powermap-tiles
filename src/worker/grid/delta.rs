@@ -137,6 +137,7 @@ const DROP_DELTA_TEMP_TABLES_SQL: &str = "\
     DROP TABLE IF EXISTS tmp_delta_params, tmp_delta_dirty, tmp_delta_seed_ways, tmp_delta_seed_subs, \
                          tmp_delta_owned_ways, tmp_delta_owned_subs, tmp_delta_owned_mapped, \
                          tmp_delta_old_owned, tmp_delta_halo_cids, \
+                         tmp_delta_walk_frontier, tmp_delta_walk_next, \
                          tmp_delta_scope_ways, tmp_delta_scope_subs, tmp_delta_scope_mapped, \
                          tmp_delta_new_circuit, tmp_delta_new_member, tmp_delta_new_edge, \
                          tmp_delta_new_substation, tmp_delta_split_raw, tmp_delta_split_stage;";
@@ -213,12 +214,15 @@ async fn expand_delta_scope(
          FROM tmp_delta_dirty d
          JOIN power_polygon poly
            ON d.table_kind IN ('L', 'P') AND d.geom IS NOT NULL
-          AND poly.kind = 'substation' AND ST_DWithin(poly.geom, d.geom, 30)
+          AND poly.kind = 'substation' AND NOT poly.disused AND NOT poly.construction
+          AND ST_DWithin(poly.geom, d.geom, 30)
          UNION
          SELECT poly.osm_type, poly.osm_id
          FROM tmp_delta_seed_ways sw
          JOIN power_line l ON l.osm_id = sw.osm_id
-         JOIN power_polygon poly ON poly.kind = 'substation' AND ST_DWithin(poly.geom, l.geom, 30)
+         JOIN power_polygon poly
+           ON poly.kind = 'substation' AND NOT poly.disused AND NOT poly.construction
+          AND ST_DWithin(poly.geom, l.geom, 30)
          ON CONFLICT DO NOTHING;
 
          CREATE TEMP TABLE tmp_delta_old_owned (circuit_id bigint PRIMARY KEY);
@@ -257,45 +261,79 @@ async fn expand_delta_scope(
         return Ok(pre_walk_ways);
     }
 
-    sqlx::raw_sql(
-        "-- Bounded transitive closure across shared-node unmapped ways (stopping at mapped circuits).
-         WITH RECURSIVE unmapped_walk(osm_id, depth) AS (
-             SELECT ow.osm_id, 0 FROM tmp_delta_owned_ways ow
-             UNION ALL
-             SELECT l2.osm_id, uw.depth + 1
-             FROM unmapped_walk uw
-             JOIN power_line l1 ON l1.osm_id = uw.osm_id
-             JOIN planet_osm_ways w1 ON w1.id = uw.osm_id
-             JOIN power_line l2
-               ON l2.osm_id <> uw.osm_id AND ST_Intersects(l2.geom, l1.geom)
-              AND (
-                  (l2.kind IN ('line', 'cable') AND NOT l2.disused AND NOT l2.construction
-                   AND (l2.max_voltage >= (SELECT min_v FROM tmp_delta_params) OR l2.is_dc))
-                  OR COALESCE(l2.line_subtype, '') IN ('busbar', 'bay')
-              )
-             JOIN planet_osm_ways w2 ON w2.id = l2.osm_id AND w2.nodes && w1.nodes
-             WHERE uw.depth < 16
-               AND NOT EXISTS (
-                   SELECT 1 FROM power_solved_circuit_member m
-                   JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
-                   WHERE m.member_kind = 'L' AND m.osm_type = 'W' AND m.osm_id = l2.osm_id AND NOT sc.is_synthetic
-               )
-         ) CYCLE osm_id SET is_cycle USING path
-         INSERT INTO tmp_delta_owned_ways (osm_id)
-         SELECT DISTINCT osm_id FROM unmapped_walk
-         WHERE NOT is_cycle
-         LIMIT (SELECT max_ways + 1 FROM tmp_delta_params)
-         ON CONFLICT DO NOTHING;",
-    )
-    .execute(&mut **conn)
-    .await
-    .context("walking unmapped delta neighborhood")?;
+    // Bounded visited-set BFS across shared-node unmapped ways (stopping at mapped circuits).
+    // Using an explicit frontier visits each way at most once (linear in visited ways),
+    // avoiding the exponential simple-path blowup of `WITH RECURSIVE ... UNION ALL ... CYCLE`
+    // in dense substation busbar/bay meshes.
+    if pre_walk_ways > 0 {
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE tmp_delta_walk_frontier (osm_id bigint PRIMARY KEY);
+             CREATE TEMP TABLE tmp_delta_walk_next (osm_id bigint PRIMARY KEY);
+             INSERT INTO tmp_delta_walk_frontier (osm_id)
+             SELECT osm_id FROM tmp_delta_owned_ways;",
+        )
+        .execute(&mut **conn)
+        .await
+        .context("initializing unmapped delta BFS frontier")?;
 
-    let post_walk_ways: i64 = sqlx::query_scalar("SELECT count(*) FROM tmp_delta_owned_ways")
-        .fetch_one(&mut **conn)
-        .await?;
-    if post_walk_ways as usize > MAX_DELTA_WAYS {
-        return Ok(post_walk_ways);
+        let mut total_ways = pre_walk_ways;
+        let max_ways_limit = (MAX_DELTA_WAYS + 1) as i64;
+        for _depth in 0..16 {
+            let res = sqlx::query(
+                "INSERT INTO tmp_delta_walk_next (osm_id)
+                 SELECT DISTINCT l2.osm_id
+                 FROM tmp_delta_walk_frontier f
+                 JOIN power_line l1 ON l1.osm_id = f.osm_id
+                 JOIN planet_osm_ways w1 ON w1.id = f.osm_id
+                 JOIN power_line l2
+                   ON l2.osm_id <> f.osm_id
+                  AND ST_Intersects(l2.geom, l1.geom)
+                  AND (
+                      (l2.kind IN ('line', 'cable') AND NOT l2.disused AND NOT l2.construction
+                       AND (l2.max_voltage >= $1 OR l2.is_dc))
+                      OR COALESCE(l2.line_subtype, '') IN ('busbar', 'bay')
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM tmp_delta_owned_ways ex WHERE ex.osm_id = l2.osm_id
+                  )
+                 JOIN planet_osm_ways w2 ON w2.id = l2.osm_id AND w2.nodes && w1.nodes
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM power_solved_circuit_member m
+                     JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
+                     WHERE m.member_kind = 'L' AND m.osm_type = 'W'
+                       AND m.osm_id = l2.osm_id AND NOT sc.is_synthetic
+                 )
+                 LIMIT $2
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(CORE_MIN_VOLTAGE)
+            .bind(max_ways_limit)
+            .execute(&mut **conn)
+            .await
+            .context("walking unmapped delta neighborhood")?;
+
+            let added = res.rows_affected() as i64;
+            if added == 0 {
+                break;
+            }
+            total_ways += added;
+            if total_ways as usize > MAX_DELTA_WAYS {
+                return Ok(total_ways);
+            }
+
+            sqlx::raw_sql(
+                "INSERT INTO tmp_delta_owned_ways (osm_id)
+                 SELECT osm_id FROM tmp_delta_walk_next
+                 ON CONFLICT DO NOTHING;
+                 TRUNCATE tmp_delta_walk_frontier;
+                 INSERT INTO tmp_delta_walk_frontier (osm_id)
+                 SELECT osm_id FROM tmp_delta_walk_next;
+                 TRUNCATE tmp_delta_walk_next;",
+            )
+            .execute(&mut **conn)
+            .await
+            .context("advancing unmapped delta BFS frontier")?;
+        }
     }
 
     sqlx::raw_sql(
@@ -326,7 +364,9 @@ async fn expand_delta_scope(
          SELECT poly.osm_type, poly.osm_id
          FROM tmp_delta_owned_ways ow
          JOIN power_line l ON l.osm_id = ow.osm_id
-         JOIN power_polygon poly ON poly.kind = 'substation' AND ST_DWithin(poly.geom, l.geom, 30)
+         JOIN power_polygon poly
+           ON poly.kind = 'substation' AND NOT poly.disused AND NOT poly.construction
+          AND ST_DWithin(poly.geom, l.geom, 30)
          ON CONFLICT DO NOTHING;
 
          INSERT INTO tmp_delta_old_owned (circuit_id)
