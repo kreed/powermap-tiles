@@ -6,7 +6,7 @@ use super::circuits::{
     CircuitLinkKind, CircuitSolveOutput, LineInput, SolvedCircuitKind, SolvedCircuitMember,
 };
 use super::seams::{
-    SeamAnchor, SeamCut, SeamElement, circuit_min_dist_to_point, find_weighted_circuit_seams,
+    SeamAnchor, SeamCut, SeamElement, find_weighted_circuit_seams, match_anchor_circuit,
 };
 use super::seeds::{Dsu, GridSeed, MAX_PERSISTED_SEAM_CORRIDORS, MIN_UNNAMED_KM, haversine_km};
 
@@ -96,6 +96,8 @@ pub(crate) struct Stage2Topology<'a> {
     pub dsu: Dsu,
     pub comps: HashMap<usize, CompAcc>,
     pub root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>>,
+    pub cid_to_idx: HashMap<i64, usize>,
+    pub way_to_idx: HashMap<i64, usize>,
 }
 
 /// Build the pure-circuit-graph Stage 2 connected components and seed anchors.
@@ -141,40 +143,10 @@ pub(crate) fn build_stage2_topology<'a>(
 
     let mut root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>> = HashMap::new();
     for seed in seeds {
-        let mut best: Option<(usize, f64, i32, f64)> = None;
-        for (cidx, c) in circuit_out.circuits.iter().enumerate() {
-            if !c.is_active_ac() || c.freq.conflicts_with(seed.freq) {
-                continue;
-            }
-            let dist = if !lines.is_empty() {
-                circuit_min_dist_to_point(c, lines, &way_to_idx, seed.lat, seed.lon)
-            } else {
-                if c.bbox == [0.0, 0.0, 0.0, 0.0] {
-                    continue;
-                }
-                let clamped_lon = seed.lon.clamp(c.bbox[0], c.bbox[2]);
-                let clamped_lat = seed.lat.clamp(c.bbox[1], c.bbox[3]);
-                haversine_km(seed.lat, seed.lon, clamped_lat, clamped_lon)
-            };
-            if dist > seed.radius_km {
-                continue;
-            }
-            let root = dsu.find(cidx);
-            let comp_km = comps.get(&root).map_or(0.0, |acc| acc.approx_km);
-            let v = c.max_voltage.unwrap_or(0);
-            let better = match best {
-                None => true,
-                Some((_, best_km, best_v, best_d)) => {
-                    comp_km > best_km
-                        || (comp_km == best_km && (v > best_v || (v == best_v && dist < best_d)))
-                }
-            };
-            if better {
-                best = Some((cidx, comp_km, v, dist));
-            }
-        }
-        if let Some((cidx, _, _, _)) = best {
-            let root = dsu.find(cidx);
+        let anchor = SeamAnchor::from_seed(seed);
+        if let Some((root, cidx)) =
+            match_anchor_circuit(circuit_out, lines, &way_to_idx, &mut dsu, &comps, &anchor)
+        {
             root_seeds.entry(root).or_default().push((seed, cidx));
         }
     }
@@ -183,6 +155,8 @@ pub(crate) fn build_stage2_topology<'a>(
         dsu,
         comps,
         root_seeds,
+        cid_to_idx,
+        way_to_idx,
     }
 }
 
@@ -210,10 +184,7 @@ fn accumulate_components(
             anchor_osm_id: i64::MAX,
         });
         acc.approx_km += c.effective_km;
-        acc.max_voltage = match (acc.max_voltage, c.max_voltage) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        acc.max_voltage = acc.max_voltage.max(c.max_voltage);
         let seen = comp_ways_seen.entry(root).or_default();
         for &wid in &c.way_ids {
             if seen.insert(wid) {
@@ -339,6 +310,35 @@ pub(crate) fn partition_split_way(
         .collect()
 }
 
+/// Build `LineSplitPart`s and their corresponding `'L'` `SolvedCircuitMember`s
+/// for a split unmapped way from its Stage 1 runs and resolved circuit grid map.
+pub(crate) fn build_split_way_parts(
+    osm_id: i64,
+    node_count: usize,
+    runs: &[(usize, usize)],
+    run_cids: &[Option<i64>],
+    circuit_grid_ids: &HashMap<i64, String>,
+) -> (Vec<LineSplitPart>, Vec<SolvedCircuitMember>) {
+    let run_grids: Vec<Vec<String>> = run_cids
+        .iter()
+        .map(|&cid| resolve_circuit_grid_set(cid, circuit_grid_ids))
+        .collect();
+    let parts = partition_split_way(osm_id, node_count, runs, &run_grids, run_cids);
+    let members = parts
+        .iter()
+        .filter_map(|p| {
+            p.circuit_id.map(|cid| SolvedCircuitMember {
+                circuit_id: cid,
+                member_kind: 'L',
+                osm_type: 'W',
+                osm_id: p.osm_id,
+                part_idx: p.part_idx,
+            })
+        })
+        .collect();
+    (parts, members)
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -408,7 +408,11 @@ pub(crate) fn format_seams_summary_json(seams: &[PersistedSeamRow]) -> Option<St
     Some(out)
 }
 
-fn seam_element_label(elem: &SeamElement, circuit_out: &CircuitSolveOutput) -> Option<String> {
+fn seam_element_label(
+    elem: &SeamElement,
+    circuit_out: &CircuitSolveOutput,
+    cid_to_idx: &HashMap<i64, usize>,
+) -> Option<String> {
     match elem {
         SeamElement::Circuit {
             circuit_id,
@@ -416,11 +420,8 @@ fn seam_element_label(elem: &SeamElement, circuit_out: &CircuitSolveOutput) -> O
             substation,
             ..
         } => {
-            if let Some(c) = circuit_out
-                .circuits
-                .iter()
-                .find(|c| c.circuit_id == *circuit_id)
-                && let Some(first_sub) = c.substation_names.first()
+            if let Some(&cidx) = cid_to_idx.get(circuit_id)
+                && let Some(first_sub) = circuit_out.circuits[cidx].substation_names.first()
             {
                 return Some(first_sub.clone());
             }
@@ -461,7 +462,6 @@ pub fn solve_grids_from_circuits(
 
     for root in colliding_roots {
         let list = topo.root_seeds[&root].clone();
-        let primary = list[0].0;
         let mut pairs: Vec<(&GridSeed, &GridSeed, f64)> = Vec::new();
         for i in 0..list.len() {
             for j in (i + 1)..list.len() {
@@ -511,7 +511,7 @@ pub fn solve_grids_from_circuits(
                                 osm_type,
                                 osm_id,
                                 reason: elem.reason().to_owned(),
-                                label: seam_element_label(elem, circuit_out),
+                                label: seam_element_label(elem, circuit_out, &topo.cid_to_idx),
                                 lat,
                                 lon,
                                 bbox: elem.bbox(),
@@ -523,7 +523,7 @@ pub fn solve_grids_from_circuits(
                 }
                 other => {
                     warn!(
-                        seed_a = primary.grid_id,
+                        seed_a = seed_a.grid_id,
                         seed_b = seed_b.grid_id,
                         cut = ?other,
                         "synchronous grid seed collision detected"
@@ -620,9 +620,13 @@ pub fn solve_grids_from_circuits(
 
     // 3b. Resolve intra-grid DC circuits from Stage 1 `dc_converter` edges, include
     //     tagged intra-grid DC corridors in `power_grid_stats`, and mark true
-    //     interties on `tie` and inter-grid `dc_converter` edges.
-    let (hvdc_circuits_tagged, intertie_edges) =
-        resolve_dc_grids_and_interties(circuit_out, &mut circuit_grid_ids, &mut stats);
+    //     interties on boundary and inter-grid `dc_converter` edges.
+    let (hvdc_circuits_tagged, intertie_edges) = resolve_dc_grids_and_interties(
+        circuit_out,
+        &topo.cid_to_idx,
+        &mut circuit_grid_ids,
+        &mut stats,
+    );
 
     // 4. Project child feature memberships & split-way parts from solved circuits.
     let (memberships, line_splits, split_members) =
@@ -653,14 +657,11 @@ pub fn solve_grids_from_circuits(
 ///   AC grids (directly or through a normally-open AC tie circuit).
 fn resolve_dc_grids_and_interties(
     circuit_out: &CircuitSolveOutput,
+    cid_to_idx: &HashMap<i64, usize>,
     circuit_grid_ids: &mut HashMap<i64, String>,
     stats: &mut [GridStatRow],
 ) -> (usize, HashSet<(i64, i64, CircuitLinkKind, i64)>) {
     let nc = circuit_out.circuits.len();
-    let mut cid_to_idx: HashMap<i64, usize> = HashMap::with_capacity(nc);
-    for (idx, c) in circuit_out.circuits.iter().enumerate() {
-        cid_to_idx.insert(c.circuit_id, idx);
-    }
 
     let is_active_dc = |idx: usize| -> bool {
         let c = &circuit_out.circuits[idx];
@@ -726,6 +727,8 @@ fn resolve_dc_grids_and_interties(
     let mut hvdc_circuits_tagged = 0usize;
     let mut intertie_edges: HashSet<EdgeKey> = HashSet::new();
     let mut dc_grid_ways_seen: HashMap<usize, HashSet<i64>> = HashMap::new();
+    // Accumulate unrounded DC km per stats row and round once after the loop for order-independence.
+    let mut dc_added_km: Vec<f64> = vec![0.0; stats.len()];
 
     for (root, cidxs) in dc_corridors {
         let Some(conv_list) = corridor_conv_edges.get(&root) else {
@@ -771,17 +774,20 @@ fn resolve_dc_grids_and_interties(
                         }
                     }
                     row.way_count = row.way_count.saturating_add(added_ways);
-                    row.approx_km = ((row.approx_km + c.effective_km) * 10.0).round() / 10.0;
-                    row.max_voltage = match (row.max_voltage, c.max_voltage) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
-                    };
+                    dc_added_km[sidx] += c.effective_km;
+                    row.max_voltage = row.max_voltage.max(c.max_voltage);
                 }
             }
         } else if all_grids.len() >= 2 {
             for &(_, _, _, edge_key) in conv_list {
                 intertie_edges.insert(edge_key);
             }
+        }
+    }
+
+    for (sidx, added_km) in dc_added_km.into_iter().enumerate() {
+        if added_km > 0.0 {
+            stats[sidx].approx_km = ((stats[sidx].approx_km + added_km) * 10.0).round() / 10.0;
         }
     }
 
@@ -890,16 +896,10 @@ fn project_child_memberships(
             continue;
         }
 
-        let run_cids: Vec<Option<i64>> = circuit_out.run_circuits[rs..re].to_vec();
-        let run_grids: Vec<Vec<String>> = run_cids
-            .iter()
-            .map(|&cid| resolve_circuit_grid_set(cid, circuit_grid_ids))
-            .collect();
-
-        if run_grids.iter().all(|g| g == &run_grids[0])
-            && run_cids.iter().all(|c| c == &run_cids[0])
-        {
-            if let (Some(grid_id), grid_ids) = split_grid_fields(run_grids[0].clone()) {
+        let run_cids = &circuit_out.run_circuits[rs..re];
+        if run_cids.iter().all(|c| c == &run_cids[0]) {
+            let grids = resolve_circuit_grid_set(run_cids[0], circuit_grid_ids);
+            if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
                 memberships.push(GridMembership {
                     osm_type: 'W',
                     osm_id: l.osm_id,
@@ -910,24 +910,14 @@ fn project_child_memberships(
             continue;
         }
 
-        let parts = partition_split_way(
+        let (parts, members) = build_split_way_parts(
             l.osm_id,
             l.nodes.len(),
             &circuit_out.line_runs[rs..re],
-            &run_grids,
-            &run_cids,
+            run_cids,
+            circuit_grid_ids,
         );
-        for p in &parts {
-            if let Some(cid) = p.circuit_id {
-                split_members.push(SolvedCircuitMember {
-                    circuit_id: cid,
-                    member_kind: 'L',
-                    osm_type: 'W',
-                    osm_id: p.osm_id,
-                    part_idx: p.part_idx,
-                });
-            }
-        }
+        split_members.extend(members);
         line_splits.extend(parts);
     }
 
@@ -959,8 +949,8 @@ fn project_child_memberships(
 #[cfg(test)]
 mod tests {
     use super::super::circuits::{
-        BarrierKind, MappedCircuitInput, MappedRelationKind, NonBridgingReason, SubstationDetail,
-        SubstationInput, SubstationRole, format_voltage_pretty, solve_circuits,
+        BarrierKind, MappedCircuitInput, NonBridgingReason, SubstationDetail, SubstationInput,
+        SubstationRole, SubstationSolverNote, format_voltage_pretty, solve_circuits,
     };
     use super::super::seeds::{GRID_SEEDS, LineFreq};
     use super::*;
@@ -1017,16 +1007,14 @@ mod tests {
             bbox: [-97.71, 30.64, -97.69, 30.66],
             role,
             detail,
-            has_internal_wiring: detail == SubstationDetail::Detailed,
-            has_barriers: false,
-            inferred_converter: false,
+            note: (detail == SubstationDetail::Detailed)
+                .then_some(SubstationSolverNote::InternalWiring),
             way_ends,
         }
     }
 
     fn make_mapped(
         osm_id: i64,
-        rel_kind: MappedRelationKind,
         non_bridging: bool,
         max_voltage: Option<i32>,
         freq: LineFreq,
@@ -1034,7 +1022,6 @@ mod tests {
     ) -> MappedCircuitInput {
         MappedCircuitInput {
             osm_id,
-            rel_kind,
             non_bridging,
             non_bridging_reason: non_bridging.then_some(NonBridgingReason::TaggedOpen),
             max_voltage,
@@ -1077,7 +1064,7 @@ mod tests {
             SubstationDetail::Detailed,
             vec![(2, None), (3, None)],
         );
-        detailed_yard.has_barriers = true;
+        detailed_yard.note = Some(SubstationSolverNote::InternalWiringWithBarriers);
         let subs = vec![
             make_sub(
                 'W',
@@ -1293,7 +1280,6 @@ mod tests {
         let mapped = vec![
             make_mapped(
                 9001,
-                MappedRelationKind::Circuit,
                 false,
                 Some(345_000),
                 LineFreq::Hz60,
@@ -1301,7 +1287,6 @@ mod tests {
             ),
             make_mapped(
                 9002,
-                MappedRelationKind::Circuit,
                 false,
                 Some(230_000),
                 LineFreq::Hz60,
@@ -1369,7 +1354,6 @@ mod tests {
         let blocked = HashMap::from([(999, BarrierKind::Switch)]);
         let mapped = vec![make_mapped(
             9405,
-            MappedRelationKind::Circuit,
             false,
             Some(230_000),
             LineFreq::Hz60,
@@ -1427,7 +1411,6 @@ mod tests {
         let crossing = HashSet::from([777]);
         let mapped = vec![make_mapped(
             9501,
-            MappedRelationKind::Circuit,
             false,
             Some(115_000),
             LineFreq::Hz60,
@@ -1564,38 +1547,10 @@ mod tests {
             ),
         ];
         let mapped = vec![
-            make_mapped(
-                9101,
-                MappedRelationKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[30],
-            ),
-            make_mapped(
-                9102,
-                MappedRelationKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[30],
-            ),
-            make_mapped(
-                9302,
-                MappedRelationKind::Circuit,
-                false,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[60],
-            ),
-            make_mapped(
-                9303,
-                MappedRelationKind::Circuit,
-                true,
-                Some(345_000),
-                LineFreq::Hz60,
-                &[60, 61],
-            ),
+            make_mapped(9101, false, Some(345_000), LineFreq::Hz60, &[30]),
+            make_mapped(9102, false, Some(345_000), LineFreq::Hz60, &[30]),
+            make_mapped(9302, false, Some(345_000), LineFreq::Hz60, &[60]),
+            make_mapped(9303, true, Some(345_000), LineFreq::Hz60, &[60, 61]),
         ];
 
         let (s1, s2) = run_two_stage(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
@@ -1693,7 +1648,6 @@ mod tests {
         let subs = vec![conv_ercot_a, conv_ercot_b, conv_eastern, trans_sub];
         let mapped = vec![make_mapped(
             9501,
-            MappedRelationKind::Circuit,
             false,
             Some(500_000),
             LineFreq::Dc,
@@ -1771,22 +1725,8 @@ mod tests {
         coarse_sub.max_voltage = Some(500_000);
         let subs = vec![coarse_sub];
         let circuits = vec![
-            make_mapped(
-                9001,
-                MappedRelationKind::Circuit,
-                false,
-                Some(230_000),
-                LineFreq::Hz60,
-                &[500],
-            ),
-            make_mapped(
-                9002,
-                MappedRelationKind::Circuit,
-                false,
-                Some(230_000),
-                LineFreq::Hz60,
-                &[500],
-            ),
+            make_mapped(9001, false, Some(230_000), LineFreq::Hz60, &[500]),
+            make_mapped(9002, false, Some(230_000), LineFreq::Hz60, &[500]),
         ];
 
         let s1 = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &subs, &circuits);
@@ -1841,22 +1781,8 @@ mod tests {
             ),
         ];
         let mapped = vec![
-            make_mapped(
-                9601,
-                MappedRelationKind::Circuit,
-                false,
-                Some(500_000),
-                LineFreq::Dc,
-                &[101],
-            ),
-            make_mapped(
-                9602,
-                MappedRelationKind::Circuit,
-                false,
-                Some(500_000),
-                LineFreq::Dc,
-                &[101],
-            ),
+            make_mapped(9601, false, Some(500_000), LineFreq::Dc, &[101]),
+            make_mapped(9602, false, Some(500_000), LineFreq::Dc, &[101]),
         ];
 
         let (s1, s2) = run_two_stage(

@@ -84,30 +84,10 @@ impl NonBridgingReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SubstationModeReason {
-    InternalWiring,
-    BarriersPresent,
-    InternalWiringWithBarriers,
-    NoInternalWiring,
-}
-
-impl SubstationModeReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::InternalWiring => "internal_wiring",
-            Self::BarriersPresent => "barriers_present",
-            Self::InternalWiringWithBarriers => "internal_wiring_with_barriers",
-            Self::NoInternalWiring => "no_internal_wiring",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CircuitLinkKind {
     // Conducting edges (couple same-domain circuits in Stage 2)
     SharedNode,
     SubstationEndpoint,
-    UnmarkedCrossing,
     VoltageMismatch,
     // Boundary / non-conducting edges (provenance & intertie classification)
     /// Asynchronous AC↔DC link across a converter node or converter substation.
@@ -127,7 +107,6 @@ impl CircuitLinkKind {
         match self {
             Self::SharedNode => "shared_node",
             Self::SubstationEndpoint => "substation_endpoint",
-            Self::UnmarkedCrossing => "unmarked_crossing",
             Self::VoltageMismatch => "voltage_mismatch",
             Self::DcConverter => "dc_converter",
             Self::AsyncTie => "async_tie",
@@ -139,11 +118,10 @@ impl CircuitLinkKind {
     pub fn from_db_str(s: &str) -> Self {
         match s {
             "substation_endpoint" => Self::SubstationEndpoint,
-            "unmarked_crossing" => Self::UnmarkedCrossing,
             "voltage_mismatch" => Self::VoltageMismatch,
             "dc_converter" => Self::DcConverter,
             "async_tie" => Self::AsyncTie,
-            "open_tie" | "tie" => Self::OpenTie,
+            "open_tie" => Self::OpenTie,
             "frequency_barrier" => Self::FrequencyBarrier,
             _ => Self::SharedNode,
         }
@@ -154,10 +132,7 @@ impl CircuitLinkKind {
     pub fn is_conducting(self) -> bool {
         matches!(
             self,
-            Self::SharedNode
-                | Self::SubstationEndpoint
-                | Self::UnmarkedCrossing
-                | Self::VoltageMismatch
+            Self::SharedNode | Self::SubstationEndpoint | Self::VoltageMismatch
         )
     }
 
@@ -296,24 +271,15 @@ pub struct SubstationInput {
     pub bbox: [f64; 4],
     pub role: SubstationRole,
     pub detail: SubstationDetail,
-    pub has_internal_wiring: bool,
-    pub has_barriers: bool,
-    pub inferred_converter: bool,
+    pub note: Option<SubstationSolverNote>,
     /// `(way_osm_id, is_start)` for bulk AC/DC line endpoints touching this substation
     /// (`None` matches all runs of a way in unit tests).
     pub way_ends: Vec<(i64, Option<bool>)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MappedRelationKind {
-    Circuit,
-    Route,
-}
-
 #[derive(Debug, Clone)]
 pub struct MappedCircuitInput {
     pub osm_id: i64,
-    pub rel_kind: MappedRelationKind,
     pub non_bridging: bool,
     pub non_bridging_reason: Option<NonBridgingReason>,
     pub max_voltage: Option<i32>,
@@ -333,7 +299,6 @@ pub struct MappedCircuitInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnomalyKind {
-    UnmarkedCrossing,
     VoltageMismatch,
     OperatorMismatch,
     UnsplitSubstationLine,
@@ -342,10 +307,18 @@ pub enum AnomalyKind {
 impl AnomalyKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::UnmarkedCrossing => "unmarked_crossing",
             Self::VoltageMismatch => "voltage_mismatch",
             Self::OperatorMismatch => "operator_mismatch",
             Self::UnsplitSubstationLine => "unsplit_substation_line",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "voltage_mismatch" => Some(Self::VoltageMismatch),
+            "operator_mismatch" => Some(Self::OperatorMismatch),
+            "unsplit_substation_line" => Some(Self::UnsplitSubstationLine),
+            _ => None,
         }
     }
 }
@@ -383,7 +356,6 @@ pub struct SolvedCircuitEdge {
 pub struct SolvedCircuit {
     pub circuit_id: i64,
     pub kind: SolvedCircuitKind,
-    pub mode_reason: Option<SubstationModeReason>,
     pub non_bridging: bool,
     pub non_bridging_reason: Option<NonBridgingReason>,
     /// Interior barrier OSM node ID that marked a mapped circuit non-bridging (if any).
@@ -409,9 +381,6 @@ pub struct SolvedCircuit {
     pub anchor_is_split: bool,
     /// Distinct way OSM IDs owned by this circuit (used for grid stats & projection).
     pub way_ids: Vec<i64>,
-    /// Way-run indices (`(line_idx, run_idx)`) belonging to this circuit (populated for
-    /// synthetic circuits & fine substation buses to enable local anomaly pinpointing).
-    pub way_runs: Vec<(usize, usize)>,
     pub anomalies: Vec<CircuitAnomaly>,
 }
 
