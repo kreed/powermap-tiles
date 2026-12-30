@@ -209,6 +209,7 @@ BEGIN
                 p.osm_type, p.osm_id, p.kind, p.substation, p.compensator,
                 p.switch, p.transformer, p.rating,
                 ctx.angle, ctx.min_tier, ctx.max_tier,
+                ctx.line_max_voltage, ctx.line_is_dc,
                 p.location, p.construction, p.disused,
                 p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
                 CASE
@@ -224,7 +225,9 @@ BEGIN
             LEFT JOIN LATERAL (
                 WITH candidates AS (
                     SELECT
-                        l.geom,
+                        l.osm_id,
+                        l.max_voltage,
+                        l.is_dc,
                         power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer) AS z_tier,
                         ST_DWithin(ST_Points(l.geom), p.geom, 0.001) AS is_vertex,
                         (COALESCE(l.location, '') = 'underground') AS is_ug,
@@ -233,7 +236,11 @@ BEGIN
                             WHEN 'busbar' THEN 1
                             ELSE 2
                         END AS subtype_rank,
-                        ST_Distance(l.geom, p.geom) AS dist
+                        ST_Distance(l.geom, p.geom) AS dist,
+                        CASE
+                            WHEN p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
+                            THEN power_line_azimuth_at(l.geom, p.geom)
+                        END AS az
                     FROM power_line_history l
                     WHERE z >= 13
                       AND p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator', 'converter')
@@ -245,19 +252,41 @@ BEGIN
                 )
                 SELECT
                     (
-                        SELECT power_line_azimuth_at(c.geom, p.geom)
+                        SELECT c.az
                         FROM candidates c
                         WHERE p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
+                          AND c.az IS NOT NULL
                           AND (c.is_vertex OR c.is_ug = (COALESCE(p.location, '') = 'underground'))
                         ORDER BY
                             (NOT c.is_vertex) ASC,
                             (c.is_ug <> (COALESCE(p.location, '') = 'underground')) ASC,
+                            CASE WHEN c.is_vertex THEN (
+                                SELECT COUNT(DISTINCT o.osm_id)
+                                FROM candidates o
+                                WHERE o.is_vertex
+                                  AND o.is_ug = c.is_ug
+                                  AND o.az IS NOT NULL
+                                  AND LEAST(abs(o.az - c.az), 180 - abs(o.az - c.az)) <= 10
+                            ) ELSE 0 END DESC,
+                            CASE WHEN c.is_vertex THEN (
+                                SELECT round(SUM(cos(radians(2.0 * (o.az - c.az))))::numeric, 2)
+                                FROM (
+                                    SELECT DISTINCT ON (osm_id) osm_id, az
+                                    FROM candidates
+                                    WHERE is_vertex
+                                      AND is_ug = c.is_ug
+                                      AND az IS NOT NULL
+                                ) o
+                            ) ELSE 0 END DESC,
                             c.subtype_rank ASC,
-                            c.dist ASC
+                            c.dist ASC,
+                            c.osm_id ASC
                         LIMIT 1
                     ) AS angle,
                     MIN(c.z_tier) FILTER (WHERE c.is_vertex) AS min_tier,
-                    MAX(c.z_tier) FILTER (WHERE c.is_vertex) AS max_tier
+                    MAX(c.z_tier) FILTER (WHERE c.is_vertex) AS max_tier,
+                    MAX(c.max_voltage) FILTER (WHERE c.is_vertex) AS line_max_voltage,
+                    bool_or(c.is_dc) FILTER (WHERE c.is_vertex) AS line_is_dc
                 FROM candidates c
             ) ctx ON true
             ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
@@ -275,6 +304,8 @@ BEGIN
             NULL::integer AS angle,
             NULL::integer AS min_tier,
             NULL::integer AS max_tier,
+            NULL::integer AS line_max_voltage,
+            NULL::boolean AS line_is_dc,
             l.location,
             l.construction,
             l.disused,

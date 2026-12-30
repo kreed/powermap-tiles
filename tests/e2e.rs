@@ -710,6 +710,62 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         0,
         "busbar T-junction at power=portal node 1157 must not emit a connection dot"
     );
+    // Mixed-tier support transitions emit riser_only=true in power-junction (no dot in top-down,
+    // voltage-colored vertical jumper in 3D) and min_tier<=0..max_tier>=1 on power-point (including poles):
+    assert!(
+        junction_pts.iter().any(|f| {
+            matches!(f.get("riser_only"), Some(Value::Bool(true)))
+                && matches!(f.get("on_busbar"), Some(Value::Bool(true)))
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(1)
+        }),
+        "mixed-tier portal 1112 (busbar 2090 + overhead line 2092) should emit riser_only=true in power-junction"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| {
+                matches!(f.get("riser_only"), Some(Value::Bool(true)))
+                    && as_int(f.get("max_voltage")) == Some(18_000)
+                    && as_int(f.get("min_tier")) == Some(-1)
+                    && as_int(f.get("max_tier")) == Some(1)
+            })
+            .count(),
+        1,
+        "riser pole 1161 (18 kV overhead-to-cable) should emit a riser_only=true mixed-tier junction"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| {
+                matches!(f.get("riser_only"), Some(Value::Bool(true)))
+                    && as_int(f.get("max_voltage")) == Some(19_000)
+                    && as_int(f.get("min_tier")) == Some(0)
+                    && as_int(f.get("max_tier")) == Some(1)
+            })
+            .count(),
+        1,
+        "riser tower 1164 (19 kV overhead-to-bay) should emit a riser_only=true mixed-tier junction"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "pole")
+                && matches!(f.get("name"), Some(Value::String(s)) if s == "Test Riser Pole")
+                && matches!(f.get("has_riser"), Some(Value::Bool(true)))
+        }),
+        "riser pole 1161 should emit has_riser=true on power-point so web replaces support_mast with jumper"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "tower")
+                && matches!(f.get("name"), Some(Value::String(s)) if s == "Test Riser Tower")
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(1)
+                && as_int(f.get("line_max_voltage")) == Some(19_000)
+                && matches!(f.get("has_riser"), Some(Value::Bool(true)))
+        }),
+        "riser tower 1164 should emit min_tier=0, max_tier=1, line_max_voltage=19000, and has_riser=true on power-point"
+    );
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
     assert!(has_str(&pts_z14, "switch", "circuit_breaker"));
@@ -731,6 +787,14 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
                 && as_int(f.get("max_tier")) == Some(1)
         }),
         "overhead line-mounted switch 1140 on way 2104 should emit min_tier=1, max_tier=1"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "switch")
+                && matches!(f.get("name"), Some(Value::String(s)) if s == "Test Collinear Switch")
+                && as_int(f.get("angle")) == Some(90)
+        }),
+        "4-way switch 1166 should orient along its collinear E-W pair (angle=90) rather than an angled bay leg"
     );
     assert!(
         !pts_z14.iter().any(|f| {
@@ -757,8 +821,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
                 && as_int(f.get("angle")) == Some(90)
                 && as_int(f.get("min_tier")) == Some(0)
                 && as_int(f.get("max_tier")) == Some(1)
+                && matches!(f.get("has_riser"), Some(Value::Bool(true)))
         }),
-        "z14 power-point should align portal 1112 to busbar 2090 (angle=90) and span min_tier=0..max_tier=1"
+        "z14 power-point should align portal 1112 to busbar 2090 (angle=90), span min_tier=0..max_tier=1, and emit has_riser=true"
     );
     let (px14, py14) = tile_coords(49.702, 6.260, 14);
     let portal_pts = layer_features(&fetch_tile(&pool, 14, px14, py14).await, "power-point");
@@ -1978,5 +2043,55 @@ async fn tiles_use_8192_extent_and_simplify_collinear_polygon_edges() {
     assert_eq!(
         simp_pts, 5,
         "collinear edge nodes should simplify to 4 corners (5 ring pts)"
+    );
+
+    // z11-z13 lines keep 5 cm collinear simplification; z14 preserves vertices verbatim
+    // so shared junction dots never drift off simplified busbars on the 8192 MVT grid.
+    let (tol13, tol14): (f64, f64) = sqlx::query_as(
+        "SELECT power_line_simplify_tol(13, power_mvt_unit(13)),
+                power_line_simplify_tol(14, power_mvt_unit(14))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query power_line_simplify_tol");
+    assert!(
+        (tol13 - 0.05).abs() < 1e-9,
+        "expected z13 tol=0.05, got {tol13}"
+    );
+    assert_eq!(
+        tol14, 0.0,
+        "expected z14 tol=0.0 to preserve shared vertices"
+    );
+
+    // Verify a diagonal collinear busbar (Maple Valley 1106940387) drops its middle
+    // vertex under z13's 5 cm simplify tolerance, while z14 (tol=0.0) keeps exact
+    // 0.0 MVT-unit alignment with the quantized junction dot at node 10128981495.
+    let (z13_pts, z14_dist): (i32, f64) = sqlx::query_as(
+        "WITH src AS (
+            SELECT
+                ST_Transform(ST_GeomFromText(
+                    'LINESTRING(-122.1892198 47.4698599, -122.1889391 47.4695980, -122.1887925 47.4694613)',
+                    4326), 3857) AS line_g,
+                ST_Transform(ST_GeomFromText('POINT(-122.1889391 47.4695980)', 4326), 3857) AS pt_g,
+                ST_TileEnvelope(14, 2631, 5731) AS env
+        )
+        SELECT
+            ST_NPoints(ST_Simplify(line_g, power_line_simplify_tol(13, power_mvt_unit(13)))),
+            ST_Distance(
+                ST_AsMVTGeom(line_g, env, 8192, 128, true),
+                ST_AsMVTGeom(pt_g, env, 8192, 256, true)
+            )
+        FROM src",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query diagonal busbar MVT alignment");
+    assert_eq!(
+        z13_pts, 2,
+        "z13 5 cm simplify should collapse collinear mid-vertex"
+    );
+    assert_eq!(
+        z14_dist, 0.0,
+        "z14 unsimplified diagonal busbar must pass directly through quantized junction dot"
     );
 }
