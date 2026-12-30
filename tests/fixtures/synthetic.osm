@@ -351,6 +351,29 @@
   </node>
   <node id="1158" version="1" lat="49.6108" lon="6.1330"/>
   <node id="1159" version="1" lat="49.6110" lon="6.1327"/>
+  <!-- Mixed-tier riser pole 1161 (18 kV overhead-to-cable) and riser tower 1164 (19 kV overhead-to-bay) -->
+  <node id="1160" version="1" lat="49.6097" lon="6.1315"/>
+  <node id="1161" version="1" lat="49.6097" lon="6.1318">
+    <tag k="power" v="pole"/>
+    <tag k="name" v="Test Riser Pole"/>
+  </node>
+  <node id="1162" version="1" lat="49.6097" lon="6.1321"/>
+  <node id="1163" version="1" lat="49.6097" lon="6.1324"/>
+  <node id="1164" version="1" lat="49.6097" lon="6.1327">
+    <tag k="power" v="tower"/>
+    <tag k="name" v="Test Riser Tower"/>
+  </node>
+  <node id="1165" version="1" lat="49.6097" lon="6.1330"/>
+  <!-- 4-way switch 1166 with 2 angled bays (2120/2121) + 2 collinear E-W legs (bay 2122 + busbar 2123): must orient to 90 -->
+  <node id="1166" version="1" lat="49.6093" lon="6.1318">
+    <tag k="power" v="switch"/>
+    <tag k="switch" v="disconnector"/>
+    <tag k="name" v="Test Collinear Switch"/>
+  </node>
+  <node id="1167" version="1" lat="49.6094" lon="6.1316"/>
+  <node id="1168" version="1" lat="49.6092" lon="6.1316"/>
+  <node id="1169" version="1" lat="49.6093" lon="6.1315"/>
+  <node id="1170" version="1" lat="49.6093" lon="6.1321"/>
 
   <!-- Ways -->
   <way id="2001" version="1">
@@ -1036,6 +1059,54 @@
     <tag k="power" v="minor_line"/>
     <tag k="line" v="bay"/>
     <tag k="voltage" v="22000"/>
+  </way>
+  <!-- Mixed-tier riser pole 1161 (18 kV overhead line -> underground cable) -->
+  <way id="2116" version="1">
+    <nd ref="1160"/><nd ref="1161"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="18000"/>
+  </way>
+  <way id="2117" version="1">
+    <nd ref="1161"/><nd ref="1162"/>
+    <tag k="power" v="minor_cable"/>
+    <tag k="voltage" v="18000"/>
+  </way>
+  <!-- Mixed-tier riser tower 1164 (19 kV overhead line -> substation bay) -->
+  <way id="2118" version="1">
+    <nd ref="1163"/><nd ref="1164"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="voltage" v="19000"/>
+  </way>
+  <way id="2119" version="1">
+    <nd ref="1164"/><nd ref="1165"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="bay"/>
+    <tag k="voltage" v="19000"/>
+  </way>
+  <!-- 4-way switch 1166: lower-id angled bays 2120/2121 plus collinear E-W bay 2122 & busbar 2123 -->
+  <way id="2120" version="1">
+    <nd ref="1166"/><nd ref="1167"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="bay"/>
+    <tag k="voltage" v="19600"/>
+  </way>
+  <way id="2121" version="1">
+    <nd ref="1166"/><nd ref="1168"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="bay"/>
+    <tag k="voltage" v="19600"/>
+  </way>
+  <way id="2122" version="1">
+    <nd ref="1166"/><nd ref="1169"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="bay"/>
+    <tag k="voltage" v="19600"/>
+  </way>
+  <way id="2123" version="1">
+    <nd ref="1166"/><nd ref="1170"/>
+    <tag k="power" v="minor_line"/>
+    <tag k="line" v="busbar"/>
+    <tag k="voltage" v="19600"/>
   </way>
 
   <!-- Relations -->

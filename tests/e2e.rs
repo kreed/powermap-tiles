@@ -710,6 +710,62 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         0,
         "busbar T-junction at power=portal node 1157 must not emit a connection dot"
     );
+    // Mixed-tier support transitions emit riser_only=true in power-junction (no dot in top-down,
+    // voltage-colored vertical jumper in 3D) and min_tier<=0..max_tier>=1 on power-point (including poles):
+    assert!(
+        junction_pts.iter().any(|f| {
+            matches!(f.get("riser_only"), Some(Value::Bool(true)))
+                && matches!(f.get("on_busbar"), Some(Value::Bool(true)))
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(1)
+        }),
+        "mixed-tier portal 1112 (busbar 2090 + overhead line 2092) should emit riser_only=true in power-junction"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| {
+                matches!(f.get("riser_only"), Some(Value::Bool(true)))
+                    && as_int(f.get("max_voltage")) == Some(18_000)
+                    && as_int(f.get("min_tier")) == Some(-1)
+                    && as_int(f.get("max_tier")) == Some(1)
+            })
+            .count(),
+        1,
+        "riser pole 1161 (18 kV overhead-to-cable) should emit a riser_only=true mixed-tier junction"
+    );
+    assert_eq!(
+        junction_pts
+            .iter()
+            .filter(|f| {
+                matches!(f.get("riser_only"), Some(Value::Bool(true)))
+                    && as_int(f.get("max_voltage")) == Some(19_000)
+                    && as_int(f.get("min_tier")) == Some(0)
+                    && as_int(f.get("max_tier")) == Some(1)
+            })
+            .count(),
+        1,
+        "riser tower 1164 (19 kV overhead-to-bay) should emit a riser_only=true mixed-tier junction"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "pole")
+                && matches!(f.get("name"), Some(Value::String(s)) if s == "Test Riser Pole")
+                && as_int(f.get("min_tier")) == Some(-1)
+                && as_int(f.get("max_tier")) == Some(1)
+        }),
+        "riser pole 1161 should emit min_tier=-1, max_tier=1 on power-point so web replaces support_mast with jumper"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "tower")
+                && matches!(f.get("name"), Some(Value::String(s)) if s == "Test Riser Tower")
+                && as_int(f.get("min_tier")) == Some(0)
+                && as_int(f.get("max_tier")) == Some(1)
+                && as_int(f.get("line_max_voltage")) == Some(19_000)
+        }),
+        "riser tower 1164 should emit min_tier=0, max_tier=1 and line_max_voltage=19000 on power-point"
+    );
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
     assert!(has_str(&pts_z14, "switch", "circuit_breaker"));
@@ -731,6 +787,14 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
                 && as_int(f.get("max_tier")) == Some(1)
         }),
         "overhead line-mounted switch 1140 on way 2104 should emit min_tier=1, max_tier=1"
+    );
+    assert!(
+        pts_z14.iter().any(|f| {
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "switch")
+                && matches!(f.get("name"), Some(Value::String(s)) if s == "Test Collinear Switch")
+                && as_int(f.get("angle")) == Some(90)
+        }),
+        "4-way switch 1166 should orient along its collinear E-W pair (angle=90) rather than an angled bay leg"
     );
     assert!(
         !pts_z14.iter().any(|f| {
@@ -1978,5 +2042,74 @@ async fn tiles_use_8192_extent_and_simplify_collinear_polygon_edges() {
     assert_eq!(
         simp_pts, 5,
         "collinear edge nodes should simplify to 4 corners (5 ring pts)"
+    );
+
+    // z11-z13 lines keep 5 cm collinear simplification; z14 preserves vertices verbatim
+    // so shared junction dots never drift off simplified busbars on the 8192 MVT grid.
+    let (tol13, tol14): (f64, f64) = sqlx::query_as(
+        "SELECT power_line_simplify_tol(13, power_mvt_unit(13)),
+                power_line_simplify_tol(14, power_mvt_unit(14))",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query power_line_simplify_tol");
+    assert!(
+        (tol13 - 0.05).abs() < 1e-9,
+        "expected z13 tol=0.05, got {tol13}"
+    );
+    assert_eq!(
+        tol14, 0.0,
+        "expected z14 tol=0.0 to preserve shared vertices"
+    );
+
+    // Verify 3-node collinear busbar 2098 (1124 -> 1125 -> 1126) keeps its middle T-junction
+    // vertex at z14 so it matches the exact quantized coordinate of junction dot 1125.
+    let (bx, by) = tile_coords(49.6112, 6.1320, 14);
+    let bus_mvt = fetch_tile(&pool, 14, bx, by).await;
+    let bus_reader = Reader::new(bus_mvt).expect("valid z14 busbar MVT");
+    let bus_meta = bus_reader.get_layer_metadata().unwrap();
+    let line_idx = bus_meta
+        .iter()
+        .find(|l| l.name == "power-line")
+        .expect("power-line layer")
+        .layer_index;
+    let junc_idx = bus_meta
+        .iter()
+        .find(|l| l.name == "power-junction")
+        .expect("power-junction layer")
+        .layer_index;
+    let bus_2098 = bus_reader
+        .get_features(line_idx)
+        .unwrap()
+        .into_iter()
+        .find(|f| f.properties.as_ref().and_then(|p| as_int(p.get("osm_id"))) == Some(2098))
+        .expect("busbar 2098 in z14 power-line");
+    let bus_geom_dbg = format!("{:?}", bus_2098.geometry);
+    assert_eq!(
+        bus_geom_dbg.matches("Coord {").count(),
+        3,
+        "z14 busbar 2098 must preserve all 3 vertices (including collinear T-junction 1125): {bus_geom_dbg}"
+    );
+    let junc_1125 = bus_reader
+        .get_features(junc_idx)
+        .unwrap()
+        .into_iter()
+        .find(|f| {
+            f.properties.as_ref().is_some_and(|p| {
+                as_int(p.get("max_voltage")) == Some(20_000)
+                    && matches!(p.get("on_busbar"), Some(Value::Bool(true)))
+            })
+        })
+        .expect("busbar T-junction dot 1125 in z14 power-junction");
+    let junc_geom_dbg = format!("{:?}", junc_1125.geometry);
+    let junc_coord = junc_geom_dbg
+        .split("Coord {")
+        .nth(1)
+        .and_then(|s| s.split('}').next())
+        .map(|s| format!("Coord {{{s}}}"))
+        .expect("expected Coord in junction geometry");
+    assert!(
+        bus_geom_dbg.contains(&junc_coord),
+        "z14 busbar 2098 geometry {bus_geom_dbg} must contain exact junction dot vertex {junc_coord}"
     );
 }

@@ -17,8 +17,10 @@ AS $$
 $$;
 
 -- Line simplification tolerance (Web Mercator meters) by zoom tier.
--- At z11+, a 5 cm tolerance drops collinear intermediate vertices along straight
--- spans/busbars so MVT grid quantization cannot introduce staircase kinks.
+-- At z11-z13, a 5 cm tolerance drops collinear intermediate vertices along straight
+-- spans/busbars. At z14 (maxzoom, where power-junction dots and substation equipment
+-- render), vertices are preserved verbatim so shared junction dots, inline switches,
+-- and branching bays always quantize to the exact same MVT grid coordinate.
 CREATE OR REPLACE FUNCTION power_line_simplify_tol(
     z integer,
     mvt_unit double precision
@@ -32,7 +34,8 @@ AS $$
         WHEN z <= 4  THEN 2.0 * mvt_unit
         WHEN z <= 7  THEN 1.5 * mvt_unit
         WHEN z <= 10 THEN mvt_unit
-        ELSE 0.05
+        WHEN z <= 13 THEN 0.05
+        ELSE 0.0
     END;
 $$;
 
