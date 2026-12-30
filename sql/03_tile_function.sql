@@ -654,6 +654,7 @@ BEGIN
     way_meta AS MATERIALIZED (
         SELECT
             w.osm_id,
+            sp.geom AS split_geom,
             COALESCE(sp.grid_id, g.grid_id) AS grid_id,
             COALESCE(sp.circuit_ids, cs.circuit_ids) AS circuit_ids
         FROM (SELECT DISTINCT unnest(way_ids) AS osm_id FROM junctions) w
@@ -662,7 +663,7 @@ BEGIN
         LEFT JOIN power_grid_membership g
             ON g.osm_type = 'W' AND g.osm_id = w.osm_id AND sp.osm_id IS NULL
         LEFT JOIN power_circuit_summary cs
-            ON cs.member_kind = 'L' AND cs.osm_type = 'W' AND cs.osm_id = w.osm_id
+            ON cs.member_kind = 'L' AND cs.osm_type = 'W' AND cs.osm_id = w.osm_id AND sp.osm_id IS NULL
     )
     SELECT ST_AsMVT(q, 'power-junction', 8192, 'geom') INTO mvt
     FROM (
@@ -685,6 +686,7 @@ BEGIN
         LEFT JOIN LATERAL unnest(j.way_ids) AS wid ON true
         LEFT JOIN way_meta wm
             ON wm.osm_id = wid
+           AND (wm.split_geom IS NULL OR ST_DWithin(wm.split_geom, j.gpt, 0.1))
         GROUP BY j.gpt, j.on_busbar, j.min_tier, j.max_tier, j.construction, j.disused, j.max_voltage, j.is_dc
     ) q
     WHERE q.geom IS NOT NULL;

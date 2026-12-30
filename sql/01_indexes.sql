@@ -89,6 +89,8 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit_edge (
     link_kind    text NOT NULL,
     via_osm_type char(1),
     via_osm_id   bigint NOT NULL DEFAULT 0,
+    via_lon      double precision,
+    via_lat      double precision,
     weight       integer NOT NULL,
     is_intertie  boolean NOT NULL DEFAULT false,
     PRIMARY KEY (circuit_a, circuit_b, link_kind, via_osm_id)
