@@ -463,7 +463,9 @@ async fn run_delta_circuit_pass_locked(
         });
     }
 
+    let t_expand = Instant::now();
     let scope_way_count = expand_delta_scope(conn, &delta_started_at).await?;
+    let expand_ms = t_expand.elapsed().as_millis() as u64;
     if scope_way_count as usize > MAX_DELTA_WAYS {
         let _ = sqlx::raw_sql(DROP_DELTA_TEMP_TABLES_SQL)
             .execute(&mut **conn)
@@ -472,6 +474,8 @@ async fn run_delta_circuit_pass_locked(
             reason: "delta_scope_exceeded_limit",
         });
     }
+
+    let t_load_old = Instant::now();
 
     let owned_ways: HashSet<i64> = sqlx::query_scalar("SELECT osm_id FROM tmp_delta_owned_ways")
         .fetch_all(&mut **conn)
@@ -567,8 +571,14 @@ async fn run_delta_circuit_pass_locked(
         });
     }
 
+    let load_old_ms = t_load_old.elapsed().as_millis() as u64;
+
     // Reuse the single shared Stage 1 loader scoped to the delta neighborhood + halo.
+    let t_fetch = Instant::now();
     let graph = fetch_circuit_graph_scoped(conn, FetchScope::Delta).await?;
+    let fetch_ms = t_fetch.elapsed().as_millis() as u64;
+
+    let t_stage1 = Instant::now();
     let circuit_out = solve_circuits(
         &graph.lines,
         &graph.blocked_nodes,
@@ -576,6 +586,7 @@ async fn run_delta_circuit_pass_locked(
         &graph.substations,
         &graph.mapped_circuits,
     );
+    let stage1_ms = t_stage1.elapsed().as_millis() as u64;
 
     let new_owned_ids =
         classify_owned_circuits(&circuit_out, &owned_ways, &owned_subs, &owned_mapped);
@@ -638,6 +649,7 @@ async fn run_delta_circuit_pass_locked(
     }
 
     // Stage and commit scoped Stage 1 diff-upsert using shared COPY helpers.
+    let t_stage_copy = Instant::now();
     sqlx::raw_sql(
         "CREATE TEMP TABLE tmp_delta_new_circuit (LIKE power_solved_circuit);
          CREATE TEMP TABLE tmp_delta_new_member (LIKE power_solved_circuit_member);
@@ -692,6 +704,7 @@ async fn run_delta_circuit_pass_locked(
         },
     )
     .await?;
+    let t_enrich = Instant::now();
     enrich_stage1_coordinates(
         conn,
         "tmp_delta_new_circuit",
@@ -701,6 +714,7 @@ async fn run_delta_circuit_pass_locked(
         new_owned_edges.iter().copied(),
     )
     .await?;
+    let enrich_ms = t_enrich.elapsed().as_millis() as u64;
     copy_solved_substations(
         conn,
         "tmp_delta_new_substation",
@@ -717,6 +731,9 @@ async fn run_delta_circuit_pass_locked(
         &split_parts,
     )
     .await?;
+    let stage_copy_ms = (t_stage_copy.elapsed().as_millis() as u64).saturating_sub(enrich_ms);
+
+    let t_commit = Instant::now();
 
     let delta_edges_select = circuit_edges_agg_select_sql(
         "power_solved_circuit",
@@ -887,6 +904,7 @@ async fn run_delta_circuit_pass_locked(
         .execute(&mut **conn)
         .await
         .context("applying scoped Stage 1 delta diff-upsert")?;
+    let commit_ms = t_commit.elapsed().as_millis() as u64;
 
     sqlx::raw_sql(DROP_DELTA_TEMP_TABLES_SQL)
         .execute(&mut **conn)
@@ -909,6 +927,13 @@ async fn run_delta_circuit_pass_locked(
         owned_before = summary.owned_circuits_before,
         owned_after = summary.owned_circuits_after,
         topology_changed = summary.topology_changed,
+        expand_ms,
+        load_old_ms,
+        fetch_ms,
+        stage1_ms,
+        stage_copy_ms,
+        enrich_ms,
+        commit_ms,
         elapsed_ms = summary.elapsed_ms,
         "real-time Stage 1 circuit delta pass complete"
     );
@@ -1124,6 +1149,8 @@ async fn run_fast_stage2_locked(
         .collect();
 
     // 2. Run the SINGLE shared Stage 2 solver in circuit-only mode (`lines = &[]`).
+    let load_ms = start.elapsed().as_millis() as u64;
+    let t_solve = Instant::now();
     let circuit_count = circuits.len();
     let circuit_out_view = CircuitSolveOutput {
         circuits,
@@ -1142,6 +1169,7 @@ async fn run_fast_stage2_locked(
         circuit_partitioned_nodes: 0,
     };
     let stage2 = solve_grids_from_circuits(&circuit_out_view, &[], GRID_SEEDS);
+    let solve_ms = t_solve.elapsed().as_millis() as u64;
 
     // Track `is_intertie` edge updates so fast Stage 2 keeps boundary edges in sync.
     let mut intertie_ca = Vec::new();
@@ -1252,6 +1280,7 @@ async fn run_fast_stage2_locked(
     }
 
     // 3. Stage & commit minimal diff-upsert transaction using shared COPY helpers.
+    let t_stage_copy = Instant::now();
     sqlx::raw_sql(DROP_FAST_STAGE2_TEMP_TABLES_SQL)
         .execute(&mut **conn)
         .await?;
@@ -1365,6 +1394,9 @@ async fn run_fast_stage2_locked(
         .await?;
     }
 
+    let stage_copy_ms = t_stage_copy.elapsed().as_millis() as u64;
+    let t_commit = Instant::now();
+
     let fast_edges_select = circuit_edges_agg_select_sql(
         "power_solved_circuit",
         "power_solved_circuit_edge",
@@ -1475,6 +1507,7 @@ async fn run_fast_stage2_locked(
         .execute(&mut **conn)
         .await
         .context("committing fast Stage 2 circuit-graph solve")?;
+    let commit_ms = t_commit.elapsed().as_millis() as u64;
 
     sqlx::raw_sql(DROP_FAST_STAGE2_TEMP_TABLES_SQL)
         .execute(&mut **conn)
@@ -1493,6 +1526,10 @@ async fn run_fast_stage2_locked(
         circuits_changed = summary.circuits_changed,
         grids = summary.grids,
         collisions = summary.collisions,
+        load_ms,
+        solve_ms,
+        stage_copy_ms,
+        commit_ms,
         elapsed_ms = summary.elapsed_ms,
         "fast non-spatial Stage 2 circuit-graph solve complete"
     );

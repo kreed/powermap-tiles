@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sqlx::AssertSqlSafe;
+use tracing::info;
 
 use super::circuits::{
     CircuitSolveOutput, LineInput, SolvedCircuit, SolvedCircuitEdge, SolvedCircuitKind,
@@ -646,7 +648,9 @@ pub(crate) async fn copy_solved_circuit_members<'a>(
 
 /// Resolve exact WGS84 coordinates for edge junctions (`via_lon`, `via_lat`)
 /// and circuit QA anomalies (`anomalies[*].pt`) via PK lookups against
-/// `power_point`, `power_polygon`, and `(power_line, planet_osm_ways)`.
+/// `power_line` (using exact 1-based vertex positions already known in Rust
+/// memory, avoiding `planet_osm_ways` and `power_point` lookups for >99.9% of
+/// nodes), falling back to `power_point` / `power_polygon` only when needed.
 pub(crate) async fn enrich_stage1_coordinates<'a>(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     circuit_table: &str,
@@ -655,7 +659,8 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
     circuits: impl IntoIterator<Item = &'a SolvedCircuit>,
     edges: impl IntoIterator<Item = &'a SolvedCircuitEdge>,
 ) -> Result<()> {
-    let mut wanted_nodes: HashMap<i64, Option<i64>> = HashMap::new();
+    // Map each wanted node ID -> optional `(way_id, pt_idx_1based, expected_npoints)`.
+    let mut wanted_nodes: HashMap<i64, Option<(i64, i32, i32)>> = HashMap::new();
     for e in edges {
         if e.via_osm_type == Some('N') && e.via_osm_id > 0 {
             wanted_nodes.entry(e.via_osm_id).or_insert(None);
@@ -665,10 +670,7 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
         let mut seen_in_circuit: HashSet<i64> = HashSet::new();
         for a in &c.anomalies {
             if a.node_id > 0 && seen_in_circuit.insert(a.node_id) {
-                let entry = wanted_nodes.entry(a.node_id).or_insert(None);
-                if entry.is_none() {
-                    *entry = a.incident_ways.iter().copied().find(|&w| w > 0);
-                }
+                wanted_nodes.entry(a.node_id).or_insert(None);
                 if seen_in_circuit.len() >= MAX_PERSISTED_ANOMALIES {
                     break;
                 }
@@ -676,14 +678,17 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
         }
     }
 
-    let mut missing = wanted_nodes.values().filter(|v| v.is_none()).count();
+    let mut missing = wanted_nodes.len();
     if missing > 0 {
         'lines_loop: for l in lines {
-            for &nid in &l.nodes {
+            let Ok(npts) = i32::try_from(l.nodes.len()) else {
+                continue;
+            };
+            for (pos, &nid) in l.nodes.iter().enumerate() {
                 if let Some(slot) = wanted_nodes.get_mut(&nid)
                     && slot.is_none()
                 {
-                    *slot = Some(l.osm_id);
+                    *slot = Some((l.osm_id, (pos + 1) as i32, npts));
                     missing -= 1;
                     if missing == 0 {
                         break 'lines_loop;
@@ -703,7 +708,9 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
         "DROP TABLE IF EXISTS tmp_node_way_hints, tmp_node_coords;
          CREATE TEMP TABLE tmp_node_way_hints (
              nid bigint PRIMARY KEY,
-             way_id bigint
+             way_id bigint,
+             pt_idx integer,
+             expected_npoints integer
          );
          CREATE TEMP TABLE tmp_node_coords (
              nid bigint PRIMARY KEY,
@@ -716,12 +723,24 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
     .context("creating node coordinate enrichment temp tables")?;
 
     if !wanted_nodes.is_empty() {
-        let mut tsv = TsvBuf::with_capacity(wanted_nodes.len() * 24);
-        for (nid, way_id) in &wanted_nodes {
-            tsv.raw(nid).opt_raw(*way_id).end_row();
+        let mut tsv = TsvBuf::with_capacity(wanted_nodes.len() * 32);
+        for (nid, hint) in &wanted_nodes {
+            let (way_id, pt_idx, expected_npts) = match *hint {
+                Some((w, p, n)) => (Some(w), Some(p), Some(n)),
+                None => (None, None, None),
+            };
+            tsv.raw(nid)
+                .opt_raw(way_id)
+                .opt_raw(pt_idx)
+                .opt_raw(expected_npts)
+                .end_row();
         }
-        tsv.copy_into(conn, "tmp_node_way_hints", "nid, way_id")
-            .await?;
+        tsv.copy_into(
+            conn,
+            "tmp_node_way_hints",
+            "nid, way_id, pt_idx, expected_npoints",
+        )
+        .await?;
 
         let resolve_nodes_sql = if has_slim_ways {
             "INSERT INTO tmp_node_coords (nid, lon, lat)
@@ -731,18 +750,17 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
              FROM (
                  SELECT DISTINCT ON (h.nid)
                         h.nid,
-                        COALESCE(
-                            pt.geom,
-                            CASE
-                                WHEN w.nodes IS NOT NULL AND l.geom IS NOT NULL
-                                 AND ST_NPoints(l.geom) = cardinality(w.nodes)
-                                THEN ST_PointN(l.geom, array_position(w.nodes, h.nid))
-                            END
-                        ) AS geom_3857
+                        CASE
+                            WHEN l.geom IS NOT NULL AND h.pt_idx IS NOT NULL
+                             AND ST_NPoints(l.geom) = h.expected_npoints
+                            THEN ST_PointN(l.geom, h.pt_idx)
+                            ELSE pt.geom
+                        END AS geom_3857
                  FROM tmp_node_way_hints h
-                 LEFT JOIN power_point pt ON pt.osm_type = 'N' AND pt.osm_id = h.nid
-                 LEFT JOIN power_line l ON pt.geom IS NULL AND h.way_id IS NOT NULL AND l.osm_id = h.way_id
-                 LEFT JOIN planet_osm_ways w ON pt.geom IS NULL AND h.way_id IS NOT NULL AND w.id = h.way_id
+                 LEFT JOIN power_line l ON h.way_id IS NOT NULL AND l.osm_id = h.way_id
+                 LEFT JOIN power_point pt
+                   ON (l.geom IS NULL OR h.pt_idx IS NULL OR ST_NPoints(l.geom) <> h.expected_npoints)
+                  AND pt.osm_type = 'N' AND pt.osm_id = h.nid
                  ORDER BY h.nid
              ) q
              WHERE geom_3857 IS NOT NULL
@@ -1023,6 +1041,7 @@ pub(crate) async fn stage_and_commit_full_solve(
     circuit_out: &CircuitSolveOutput,
     stage2: &Stage2Output,
 ) -> Result<FullCommitCounts> {
+    let total_start = Instant::now();
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS power_solved_circuit_stage, power_solved_circuit_member_stage,
                               power_solved_circuit_edge_stage, power_solved_substation_stage,
@@ -1081,6 +1100,7 @@ pub(crate) async fn stage_and_commit_full_solve(
     .await
     .context("creating temp staging tables")?;
 
+    let t = Instant::now();
     copy_solved_circuits(
         conn,
         "power_solved_circuit_stage",
@@ -1114,6 +1134,15 @@ pub(crate) async fn stage_and_commit_full_solve(
         },
     )
     .await?;
+    copy_solved_substations(
+        conn,
+        "power_solved_substation_stage",
+        &circuit_out.substations,
+    )
+    .await?;
+    let copy_stage1_ms = t.elapsed().as_millis();
+
+    let t = Instant::now();
     enrich_stage1_coordinates(
         conn,
         "power_solved_circuit_stage",
@@ -1123,12 +1152,9 @@ pub(crate) async fn stage_and_commit_full_solve(
         &circuit_out.edges,
     )
     .await?;
-    copy_solved_substations(
-        conn,
-        "power_solved_substation_stage",
-        &circuit_out.substations,
-    )
-    .await?;
+    let enrich_coords_ms = t.elapsed().as_millis();
+
+    let t = Instant::now();
     copy_grid_memberships(conn, "power_grid_membership_stage", &stage2.memberships).await?;
     copy_and_materialize_split_lines(
         conn,
@@ -1153,9 +1179,10 @@ pub(crate) async fn stage_and_commit_full_solve(
             .await
             .context("materializing power_grid_seams_stage geometries")?;
     }
+    let copy_stage2_ms = t.elapsed().as_millis();
 
-    run_stage3_feature_inheritance(conn).await?;
-    build_full_circuit_summary_stage(conn).await?;
+    let s3 = run_stage3_feature_inheritance(conn).await?;
+    let sum = build_full_circuit_summary_stage(conn).await?;
 
     let staged_members: i64 =
         sqlx::query_scalar("SELECT count(*) FROM power_grid_membership_stage")
@@ -1175,7 +1202,26 @@ pub(crate) async fn stage_and_commit_full_solve(
             .fetch_one(&mut **conn)
             .await?;
 
-    commit_full_stage_transaction(conn, solve_started_at).await?;
+    let (commit_swap_ms, analyze_ms) =
+        commit_full_stage_transaction(conn, solve_started_at).await?;
+
+    info!(
+        copy_stage1_ms,
+        enrich_coords_ms,
+        copy_stage2_ms,
+        stage3_lowv_ms = s3.lowv_ms,
+        stage3_endpoints_ms = s3.endpoints_ms,
+        stage3_plants_ms = s3.plants_ms,
+        stage3_trans_ms = s3.trans_ms,
+        stage3_points_ms = s3.points_ms,
+        edges_agg_ms = sum.edges_agg_ms,
+        summary_build_ms = sum.summary_build_ms,
+        split_json_ms = sum.split_json_ms,
+        commit_swap_ms,
+        analyze_ms,
+        total_ms = total_start.elapsed().as_millis(),
+        "Full solve persist phase breakdown"
+    );
 
     Ok(FullCommitCounts {
         staged_members,
@@ -1185,13 +1231,27 @@ pub(crate) async fn stage_and_commit_full_solve(
     })
 }
 
+struct Stage3Timings {
+    lowv_ms: u128,
+    endpoints_ms: u128,
+    plants_ms: u128,
+    trans_ms: u128,
+    points_ms: u128,
+}
+
+struct SummaryTimings {
+    edges_agg_ms: u128,
+    summary_build_ms: u128,
+    split_json_ms: u128,
+}
+
 /// Stage 3: Feature Inheritance (UX convenience for the Grid Filter).
 /// Projects `grid_id` from gridded Stage 2 lines & substations onto nearby
 /// non-circuit features (`<40 kV` distribution stubs, `plant` polygons,
 /// `transition` substations, and `substation`/`plant`/`generator` point features).
 async fn run_stage3_feature_inheritance(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
-) -> Result<()> {
+) -> Result<Stage3Timings> {
     sqlx::raw_sql(
         "ANALYZE power_solved_circuit_stage;
          ANALYZE power_solved_circuit_member_stage;
@@ -1203,6 +1263,7 @@ async fn run_stage3_feature_inheritance(
     .await
     .context("analyzing grid staging tables")?;
 
+    let t = Instant::now();
     sqlx::query(
         "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id)
          SELECT 'W', l.osm_id, min(m.grid_id)
@@ -1228,7 +1289,9 @@ async fn run_stage3_feature_inheritance(
     .execute(&mut **conn)
     .await
     .context("attaching secondary <40 kV lines to grids")?;
+    let lowv_ms = t.elapsed().as_millis();
 
+    let t = Instant::now();
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_labeled_line_endpoints;
          CREATE TEMP TABLE tmp_labeled_line_endpoints AS
@@ -1248,9 +1311,16 @@ async fn run_stage3_feature_inheritance(
          UNION ALL
          SELECT grid_id, ST_EndPoint(geom) AS pt FROM labeled_geoms;
          CREATE INDEX ON tmp_labeled_line_endpoints USING gist (pt);
-         ANALYZE tmp_labeled_line_endpoints;
+         ANALYZE tmp_labeled_line_endpoints;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("materializing tmp_labeled_line_endpoints")?;
+    let endpoints_ms = t.elapsed().as_millis();
 
-         INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
+    let t = Instant::now();
+    sqlx::raw_sql(
+        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
          SELECT osm_type, osm_id, grids[1], CASE WHEN cardinality(grids) > 1 THEN grids END
          FROM (
              SELECT p.osm_type, p.osm_id, array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
@@ -1259,9 +1329,16 @@ async fn run_stage3_feature_inheritance(
                ON p.kind = 'plant' AND NOT p.disused AND NOT p.construction AND ST_DWithin(p.geom, e.pt, 50)
              GROUP BY p.osm_type, p.osm_id
          ) q
-         ON CONFLICT (osm_type, osm_id) DO NOTHING;
+         ON CONFLICT (osm_type, osm_id) DO NOTHING;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("attaching secondary plant polygons")?;
+    let plants_ms = t.elapsed().as_millis();
 
-         INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
+    let t = Instant::now();
+    sqlx::raw_sql(
+        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
          SELECT osm_type, osm_id, grids[1], CASE WHEN cardinality(grids) > 1 THEN grids END
          FROM (
              SELECT p.osm_type, p.osm_id, array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
@@ -1272,9 +1349,16 @@ async fn run_stage3_feature_inheritance(
               AND NOT p.disused AND NOT p.construction AND ST_DWithin(p.geom, e.pt, 15)
              GROUP BY p.osm_type, p.osm_id
          ) q
-         ON CONFLICT (osm_type, osm_id) DO NOTHING;
+         ON CONFLICT (osm_type, osm_id) DO NOTHING;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("attaching secondary transition substations")?;
+    let trans_ms = t.elapsed().as_millis();
 
-         INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
+    let t = Instant::now();
+    sqlx::raw_sql(
+        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
          SELECT osm_type, osm_id, grids[1], CASE WHEN cardinality(grids) > 1 THEN grids END
          FROM (
              SELECT pt.osm_type, pt.osm_id, array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
@@ -1299,9 +1383,16 @@ async fn run_stage3_feature_inheritance(
     )
     .execute(&mut **conn)
     .await
-    .context("attaching secondary plants, transition substations, and point features")?;
+    .context("attaching secondary point features")?;
+    let points_ms = t.elapsed().as_millis();
 
-    Ok(())
+    Ok(Stage3Timings {
+        lowv_ms,
+        endpoints_ms,
+        plants_ms,
+        trans_ms,
+        points_ms,
+    })
 }
 
 /// Shared SQL builder for `power_circuit_summary` rows (including both solved
@@ -1472,7 +1563,7 @@ pub(crate) fn circuit_summary_insert_sql(
 
 async fn build_full_circuit_summary_stage(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
-) -> Result<()> {
+) -> Result<SummaryTimings> {
     let edges_select = circuit_edges_agg_select_sql(
         "power_solved_circuit_stage",
         "power_solved_circuit_edge_stage",
@@ -1487,7 +1578,9 @@ async fn build_full_circuit_summary_stage(
         false,
     );
     let split_jsonb_expr = split_circuit_jsonb_expr();
-    let sql = format!(
+
+    let t = Instant::now();
+    let edges_sql = format!(
         "DROP TABLE IF EXISTS tmp_circuit_edges_stage;
          CREATE TEMP TABLE tmp_circuit_edges_stage (
              circuit_id bigint PRIMARY KEY,
@@ -1495,11 +1588,24 @@ async fn build_full_circuit_summary_stage(
              edges jsonb NOT NULL
          );
          INSERT INTO tmp_circuit_edges_stage (circuit_id, edge_count, edges)
-         {edges_select};
+         {edges_select};"
+    );
+    sqlx::raw_sql(AssertSqlSafe(edges_sql))
+        .execute(&mut **conn)
+        .await
+        .context("aggregating circuit neighbor edges for summary")?;
+    let edges_agg_ms = t.elapsed().as_millis();
 
-         {summary_insert};
+    let t = Instant::now();
+    sqlx::raw_sql(AssertSqlSafe(summary_insert))
+        .execute(&mut **conn)
+        .await
+        .context("building power_circuit_summary_stage")?;
+    let summary_build_ms = t.elapsed().as_millis();
 
-         UPDATE power_grid_line_split_stage sp
+    let t = Instant::now();
+    let split_sql = format!(
+        "UPDATE power_grid_line_split_stage sp
          SET circuits = sub.circuits
          FROM (
              SELECT m.osm_id, m.part_idx,
@@ -1513,17 +1619,24 @@ async fn build_full_circuit_summary_stage(
          WHERE sp.osm_id = sub.osm_id AND sp.part_idx = sub.part_idx;
          DROP TABLE IF EXISTS tmp_circuit_edges_stage;"
     );
-    sqlx::raw_sql(AssertSqlSafe(sql))
+    sqlx::raw_sql(AssertSqlSafe(split_sql))
         .execute(&mut **conn)
         .await
-        .context("building power_circuit_summary_stage and split-part circuit metadata")?;
-    Ok(())
+        .context("populating split-part circuit metadata")?;
+    let split_json_ms = t.elapsed().as_millis();
+
+    Ok(SummaryTimings {
+        edges_agg_ms,
+        summary_build_ms,
+        split_json_ms,
+    })
 }
 
 async fn commit_full_stage_transaction(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     solve_started_at: &str,
-) -> Result<()> {
+) -> Result<(u128, u128)> {
+    let swap_start = Instant::now();
     let has_dirty_table: bool =
         sqlx::query_scalar("SELECT to_regclass('public.power_grid_dirty') IS NOT NULL")
             .fetch_one(&mut **conn)
@@ -1658,7 +1771,9 @@ async fn commit_full_stage_transaction(
         .execute(&mut **conn)
         .await
         .context("committing full grid solve transaction")?;
+    let commit_swap_ms = swap_start.elapsed().as_millis();
 
+    let analyze_start = Instant::now();
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_labeled_line_endpoints,
                               power_solved_circuit_stage, power_solved_circuit_member_stage,
@@ -1680,8 +1795,9 @@ async fn commit_full_stage_transaction(
     .execute(&mut **conn)
     .await
     .context("cleaning up temp tables and analyzing grid tables")?;
+    let analyze_ms = analyze_start.elapsed().as_millis();
 
-    Ok(())
+    Ok((commit_swap_ms, analyze_ms))
 }
 
 #[cfg(test)]

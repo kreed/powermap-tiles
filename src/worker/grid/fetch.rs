@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sqlx::{AssertSqlSafe, Row};
+use tracing::{debug, info};
 
 use super::circuits::{
     BarrierKind, LineInput, MappedCircuitInput, NonBridgingReason, SubstationBoundarySpan,
@@ -63,6 +65,28 @@ pub(crate) async fn fetch_circuit_graph_scoped(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     scope: FetchScope,
 ) -> Result<CircuitGraphData> {
+    let total_start = Instant::now();
+
+    if scope == FetchScope::Delta {
+        let has_any_scope: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tmp_delta_scope_ways LIMIT 1)
+                 OR EXISTS (SELECT 1 FROM tmp_delta_scope_subs LIMIT 1)
+                 OR EXISTS (SELECT 1 FROM tmp_delta_scope_mapped LIMIT 1)",
+        )
+        .fetch_one(&mut **conn)
+        .await
+        .context("checking whether delta scope is empty")?;
+        if !has_any_scope {
+            return Ok(CircuitGraphData {
+                lines: Vec::new(),
+                blocked_nodes: HashMap::new(),
+                crossing_nodes: HashSet::new(),
+                substations: Vec::new(),
+                mapped_circuits: Vec::new(),
+            });
+        }
+    }
+
     let has_slim_ways: bool =
         sqlx::query_scalar("SELECT to_regclass('public.planet_osm_ways') IS NOT NULL")
             .fetch_one(&mut **conn)
@@ -76,17 +100,68 @@ pub(crate) async fn fetch_circuit_graph_scoped(
 
     drop_fetch_temp_tables(conn).await?;
 
-    materialize_mapped_circuit_ways(conn, has_circuits).await?;
-    materialize_barriers(conn, scope, has_slim_ways).await?;
-    materialize_substation_classification(conn, scope, has_slim_ways).await?;
+    let t = Instant::now();
+    materialize_mapped_circuit_ways(conn, scope, has_circuits).await?;
+    let mapped_ways_ms = t.elapsed().as_millis();
 
+    let t = Instant::now();
+    materialize_barriers(conn, scope, has_slim_ways).await?;
+    let barriers_ms = t.elapsed().as_millis();
+
+    let t = Instant::now();
+    materialize_substation_classification(conn, scope, has_slim_ways).await?;
+    let sub_class_ms = t.elapsed().as_millis();
+
+    let t = Instant::now();
     let (blocked_nodes, crossing_nodes) =
         fetch_barrier_and_crossing_nodes(conn, has_slim_ways).await?;
+    let barrier_nodes_ms = t.elapsed().as_millis();
+
+    let t = Instant::now();
     let substations = fetch_substations(conn).await?;
-    let lines = fetch_lines(conn, scope, has_slim_ways).await?;
+    let subs_ms = t.elapsed().as_millis();
+
+    let (lines, lines_ms, spans_ms) = fetch_lines(conn, scope, has_slim_ways).await?;
+
+    let t = Instant::now();
     let mapped_circuits = fetch_mapped_circuits(conn, scope, has_circuits).await?;
+    let mapped_ms = t.elapsed().as_millis();
 
     drop_fetch_temp_tables(conn).await?;
+
+    let total_ms = total_start.elapsed().as_millis();
+    if scope == FetchScope::Full {
+        info!(
+            mapped_ways_ms,
+            barriers_ms,
+            sub_class_ms,
+            barrier_nodes_ms,
+            subs_ms,
+            lines_ms,
+            spans_ms,
+            mapped_ms,
+            total_ms,
+            lines = lines.len(),
+            substations = substations.len(),
+            mapped_circuits = mapped_circuits.len(),
+            blocked_nodes = blocked_nodes.len(),
+            crossing_nodes = crossing_nodes.len(),
+            "Stage 1 fetch phase breakdown"
+        );
+    } else {
+        debug!(
+            mapped_ways_ms,
+            barriers_ms,
+            sub_class_ms,
+            barrier_nodes_ms,
+            subs_ms,
+            lines_ms,
+            spans_ms,
+            mapped_ms,
+            total_ms,
+            "Stage 1 delta fetch phase breakdown"
+        );
+    }
 
     Ok(CircuitGraphData {
         lines,
@@ -116,6 +191,7 @@ async fn drop_fetch_temp_tables(
 /// included consistently and mapped AC ways are never dropped inside opaque converter yards.
 async fn materialize_mapped_circuit_ways(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    scope: FetchScope,
     has_circuits: bool,
 ) -> Result<()> {
     sqlx::raw_sql(
@@ -132,6 +208,11 @@ async fn materialize_mapped_circuit_ways(
         return Ok(());
     }
 
+    let circuit_scope_join = match scope {
+        FetchScope::Full => "",
+        FetchScope::Delta => "JOIN tmp_delta_scope_mapped sm ON sm.osm_id = c.osm_id",
+    };
+
     let sql = format!(
         "WITH direct_members AS (
              SELECT
@@ -141,6 +222,7 @@ async fn materialize_mapped_circuit_ways(
                  (m->>'id')::bigint AS mid,
                  COALESCE(lower(trim(m->>'role')), '') AS role
              FROM power_circuit c
+             {circuit_scope_join}
              CROSS JOIN LATERAL jsonb_array_elements(COALESCE(c.members, '[]'::jsonb)) AS m
              WHERE c.kind IN ('circuit', 'route')
                AND NOT c.disused AND NOT c.construction
@@ -162,6 +244,7 @@ async fn materialize_mapped_circuit_ways(
              UNION ALL
              SELECT unnest(c.way_ids) AS way_id, c.is_dc
              FROM power_circuit c
+             {circuit_scope_join}
              WHERE c.kind IN ('circuit', 'route')
                AND NOT c.disused AND NOT c.construction
                AND COALESCE(jsonb_array_length(c.members), 0) = 0
@@ -181,29 +264,44 @@ async fn materialize_mapped_circuit_ways(
     Ok(())
 }
 
+/// Exact barrier + crossing point predicate matching the partial GiST index
+/// `power_point_barriers_idx` (`0036_create_power_point_barriers_idx.sql`).
+const BARRIER_POINT_PREDICATE: &str = "\
+    p.kind = 'converter' \
+    OR (p.osm_type = 'N' AND ((p.normally_open AND p.kind = 'switch') \
+        OR lower(trim(COALESCE(p.jumper, ''))) = 'no')) \
+    OR ( \
+        p.osm_type = 'N' \
+        AND p.line_management IS NOT NULL \
+        AND 'cross' = ANY(string_to_array(lower(replace(p.line_management, ' ', '')), ';')) \
+    )";
+
 async fn materialize_barriers(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     scope: FetchScope,
     has_slim_ways: bool,
 ) -> Result<()> {
-    let source_cte = match scope {
-        FetchScope::Full => "SELECT * FROM power_point".to_string(),
+    let from_clause = match scope {
+        FetchScope::Full => format!("FROM power_point p WHERE {BARRIER_POINT_PREDICATE}"),
         FetchScope::Delta => format!(
-            "WITH scope_geoms AS (
-                 SELECT l.geom FROM power_line l JOIN tmp_delta_scope_ways sw ON sw.osm_id = l.osm_id
-                 UNION ALL
-                 SELECT p.geom FROM power_polygon p
-                 JOIN tmp_delta_scope_subs ss ON ss.osm_type = p.osm_type AND ss.osm_id = p.osm_id
-             )
-             SELECT DISTINCT ON (p.osm_type, p.osm_id) p.*
-             FROM scope_geoms sg
-             JOIN power_point p ON ST_DWithin(sg.geom, p.geom, {BARRIER_SCOPE_BUFFER_M})"
+            "FROM (
+                 WITH scope_geoms AS (
+                     SELECT l.geom FROM power_line l JOIN tmp_delta_scope_ways sw ON sw.osm_id = l.osm_id
+                     UNION ALL
+                     SELECT p.geom FROM power_polygon p
+                     JOIN tmp_delta_scope_subs ss ON ss.osm_type = p.osm_type AND ss.osm_id = p.osm_id
+                 )
+                 SELECT DISTINCT ON (p.osm_type, p.osm_id) p.*
+                 FROM scope_geoms sg
+                 JOIN power_point p
+                   ON ST_DWithin(sg.geom, p.geom, {BARRIER_SCOPE_BUFFER_M})
+                  AND ({BARRIER_POINT_PREDICATE})
+             ) p"
         ),
     };
 
     let barrier_sql = format!(
         "CREATE TEMP TABLE tmp_barrier_pts AS
-         WITH src AS ({source_cte})
          SELECT
              p.osm_type,
              p.osm_id,
@@ -225,15 +323,7 @@ async fn materialize_barriers(
                  AND 'cross' = ANY(string_to_array(lower(replace(p.line_management, ' ', '')), ';'))
              ) AS is_crossing,
              p.geom
-         FROM src p
-         WHERE p.kind = 'converter'
-            OR (p.osm_type = 'N' AND ((p.normally_open AND p.kind = 'switch')
-                OR lower(trim(COALESCE(p.jumper, ''))) = 'no'))
-            OR (
-                p.osm_type = 'N'
-                AND p.line_management IS NOT NULL
-                AND 'cross' = ANY(string_to_array(lower(replace(p.line_management, ' ', '')), ';'))
-            );
+         {from_clause};
          CREATE INDEX ON tmp_barrier_pts USING gist (geom);
          ANALYZE tmp_barrier_pts;"
     );
@@ -296,6 +386,73 @@ async fn materialize_substation_classification(
         "false"
     };
 
+    let dc_sub_candidates_cte = match scope {
+        FetchScope::Full => format!(
+            "all_dc_endpoints AS MATERIALIZED (
+                 SELECT ST_StartPoint(l.geom) AS pt
+                 FROM power_line l
+                 WHERE l.kind IN ('line', 'cable')
+                   AND l.is_dc AND NOT l.disused AND NOT l.construction
+                   AND (
+                       l.max_voltage >= $1
+                       OR EXISTS (
+                           SELECT 1 FROM tmp_mapped_circuit_ways mcw
+                           WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
+                       )
+                   )
+                 UNION ALL
+                 SELECT ST_EndPoint(l.geom) AS pt
+                 FROM power_line l
+                 WHERE l.kind IN ('line', 'cable')
+                   AND l.is_dc AND NOT l.disused AND NOT l.construction
+                   AND (
+                       l.max_voltage >= $1
+                       OR EXISTS (
+                           SELECT 1 FROM tmp_mapped_circuit_ways mcw
+                           WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
+                       )
+                   )
+             ),
+             dc_sub_candidates AS MATERIALIZED (
+                 SELECT DISTINCT poly.osm_type, poly.osm_id
+                 FROM all_dc_endpoints dc
+                 JOIN power_polygon poly
+                   ON poly.kind = 'substation'
+                  AND NOT poly.disused AND NOT poly.construction
+                  AND NOT power_substation_has_any(poly.substation, ARRAY['transition', 'traction', 'converter'])
+                  AND ST_DWithin(poly.geom, dc.pt, {SUB_WIDE_TOL_M})
+             )"
+        ),
+        FetchScope::Delta => format!(
+            "dc_sub_candidates AS MATERIALIZED (
+                 SELECT DISTINCT poly.osm_type, poly.osm_id
+                 FROM power_polygon poly
+                 JOIN tmp_delta_scope_subs ss
+                   ON ss.osm_type = poly.osm_type AND ss.osm_id = poly.osm_id
+                 WHERE poly.kind = 'substation'
+                   AND NOT poly.disused AND NOT poly.construction
+                   AND NOT power_substation_has_any(poly.substation, ARRAY['transition', 'traction', 'converter'])
+                   AND EXISTS (
+                       SELECT 1 FROM power_line l
+                       WHERE l.kind IN ('line', 'cable')
+                         AND l.is_dc AND NOT l.disused AND NOT l.construction
+                         AND (
+                             l.max_voltage >= $1
+                             OR EXISTS (
+                                 SELECT 1 FROM tmp_mapped_circuit_ways mcw
+                                 WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
+                             )
+                         )
+                         AND ST_DWithin(poly.geom, l.geom, {SUB_WIDE_TOL_M})
+                         AND (
+                             ST_DWithin(poly.geom, ST_StartPoint(l.geom), {SUB_WIDE_TOL_M})
+                             OR ST_DWithin(poly.geom, ST_EndPoint(l.geom), {SUB_WIDE_TOL_M})
+                         )
+                   )
+             )"
+        ),
+    };
+
     let sql = format!(
         "CREATE TEMP TABLE tmp_substation_class AS
          WITH scoped_bulk_lines AS (
@@ -317,41 +474,7 @@ async fn materialize_substation_classification(
              UNION ALL
              SELECT osm_id, is_dc, false AS is_start, ST_EndPoint(geom) AS pt FROM scoped_bulk_lines
          ),
-         all_dc_endpoints AS MATERIALIZED (
-             SELECT ST_StartPoint(l.geom) AS pt
-             FROM power_line l
-             WHERE l.kind IN ('line', 'cable')
-               AND l.is_dc AND NOT l.disused AND NOT l.construction
-               AND (
-                   l.max_voltage >= $1
-                   OR EXISTS (
-                       SELECT 1 FROM tmp_mapped_circuit_ways mcw
-                       WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
-                   )
-               )
-             UNION ALL
-             SELECT ST_EndPoint(l.geom) AS pt
-             FROM power_line l
-             WHERE l.kind IN ('line', 'cable')
-               AND l.is_dc AND NOT l.disused AND NOT l.construction
-               AND (
-                   l.max_voltage >= $1
-                   OR EXISTS (
-                       SELECT 1 FROM tmp_mapped_circuit_ways mcw
-                       WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
-                   )
-               )
-         ),
-         dc_sub_candidates AS MATERIALIZED (
-             SELECT DISTINCT poly.osm_type, poly.osm_id
-             FROM all_dc_endpoints dc
-             JOIN power_polygon poly
-               ON poly.kind = 'substation'
-              AND NOT poly.disused AND NOT poly.construction
-              AND NOT power_substation_has_any(poly.substation, ARRAY['transition', 'traction', 'converter'])
-              AND ST_DWithin(poly.geom, dc.pt, {SUB_WIDE_TOL_M})
-             {sub_scope_join}
-         ),
+         {dc_sub_candidates_cte},
          sub_base AS (
              SELECT
                  poly.osm_type,
@@ -396,13 +519,11 @@ async fn materialize_substation_classification(
                      FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_is_start
              FROM sub_base poly
              JOIN bulk_endpoints e
-               ON (
-                   ((poly.is_transition OR poly.is_explicit_converter OR poly.has_dc_nearby OR e.is_dc)
-                    AND ST_DWithin(poly.geom, e.pt, {SUB_WIDE_TOL_M}))
-                   OR (NOT poly.is_transition AND NOT poly.is_explicit_converter
-                       AND NOT poly.has_dc_nearby AND NOT e.is_dc
-                       AND ST_DWithin(poly.geom, e.pt, {SUB_AC_TOL_M}))
-               )
+               ON ST_DWithin(poly.geom, e.pt, {SUB_WIDE_TOL_M})
+              AND (
+                  poly.is_transition OR poly.is_explicit_converter OR poly.has_dc_nearby OR e.is_dc
+                  OR ST_DWithin(poly.geom, e.pt, {SUB_AC_TOL_M})
+              )
              GROUP BY poly.osm_type, poly.osm_id, poly.geom,
                       poly.is_transition, poly.is_explicit_converter, poly.has_dc_nearby
          ),
@@ -768,7 +889,8 @@ async fn fetch_lines(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     scope: FetchScope,
     has_slim_ways: bool,
-) -> Result<Vec<LineInput>> {
+) -> Result<(Vec<LineInput>, u128, u128)> {
+    let lines_start = Instant::now();
     let way_scope_join = match scope {
         FetchScope::Full => "",
         FetchScope::Delta => "JOIN tmp_delta_scope_ways sw ON sw.osm_id = l.osm_id",
@@ -776,95 +898,129 @@ async fn fetch_lines(
     let (nodes_expr, slim_join) = if has_slim_ways {
         (
             "w.nodes".to_string(),
-            "LEFT JOIN planet_osm_ways w ON w.id = l.osm_id",
+            "LEFT JOIN planet_osm_ways w ON w.id = fl.osm_id",
         )
     } else {
         (
             format!(
                 "ARRAY[{}, {}] AS nodes",
-                coord_hash_sql("ST_StartPoint(l.geom)"),
-                coord_hash_sql("ST_EndPoint(l.geom)"),
+                coord_hash_sql("ST_StartPoint(fl.geom)"),
+                coord_hash_sql("ST_EndPoint(fl.geom)"),
             ),
             "",
         )
     };
 
+    // Pre-filter candidate lines before spatial joins and defer `planet_osm_ways`
+    // lookups to the exact surviving lines.
     let sql = format!(
-        "SELECT
-             l.osm_id,
-             l.voltages,
-             l.max_voltage,
-             l.voltage_pretty,
-             l.frequency,
-             l.is_dc,
-             l.normally_open,
-             (lower(trim(COALESCE(l.transmission_system, ''))) = 'switchable') AS is_switchable,
-             l.line_subtype,
-             l.operator,
-             ST_Length(l.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(l.geom), 4326)))) / 1000.0 AS length_km,
-             ST_X(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lon,
-             ST_Y(ST_Transform(ST_PointOnSurface(l.geom), 4326)) AS lat,
-             ST_XMin(ST_Transform(ST_Envelope(l.geom), 4326)) AS west,
-             ST_YMin(ST_Transform(ST_Envelope(l.geom), 4326)) AS south,
-             ST_XMax(ST_Transform(ST_Envelope(l.geom), 4326)) AS east,
-             ST_YMax(ST_Transform(ST_Envelope(l.geom), 4326)) AS north,
-             {nodes_expr},
-             COALESCE(fs.sub_type, cs.sub_type) AS sub_type,
-             COALESCE(fs.sub_id, cs.sub_id) AS sub_id
-         FROM power_line l
-         {way_scope_join}
-         {slim_join}
-         LEFT JOIN LATERAL (
-             SELECT f.osm_type::text AS sub_type, f.osm_id AS sub_id
-             FROM tmp_substation_class f
-             WHERE NOT l.is_dc
-               AND f.detail = 'detailed' AND f.role <> 'transition'
-               AND ST_Intersects(f.geom, l.geom)
+        "WITH candidate_lines AS (
+             SELECT
+                 l.osm_id, l.voltages, l.max_voltage, l.voltage_pretty, l.frequency,
+                 l.is_dc, l.normally_open, l.transmission_system, l.line_subtype,
+                 l.operator, l.geom
+             FROM power_line l
+             {way_scope_join}
+             WHERE l.kind IN ('line', 'cable')
+               AND NOT l.disused AND NOT l.construction
                AND (
-                   COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
-                   OR ST_Covers(f.geom, l.geom)
-                   OR (
-                       ST_Covers(f.geom, ST_StartPoint(l.geom))
-                       AND ST_Covers(f.geom, ST_EndPoint(l.geom))
-                       AND ST_Covers(f.hull_geom, l.geom)
+                   l.max_voltage >= $1
+                   OR (NOT l.is_dc AND COALESCE(l.line_subtype, '') IN ('busbar', 'bay'))
+                   OR (l.is_dc AND EXISTS (
+                       SELECT 1 FROM tmp_mapped_circuit_ways mcw
+                       WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
+                   ))
+               )
+         ),
+         filtered_lines AS (
+             SELECT
+                 l.osm_id,
+                 l.voltages,
+                 l.max_voltage,
+                 l.voltage_pretty,
+                 l.frequency,
+                 l.is_dc,
+                 l.normally_open,
+                 (lower(trim(COALESCE(l.transmission_system, ''))) = 'switchable') AS is_switchable,
+                 l.line_subtype,
+                 l.operator,
+                 l.geom,
+                 COALESCE(fs.sub_type, cs.sub_type) AS sub_type,
+                 COALESCE(fs.sub_id, cs.sub_id) AS sub_id
+             FROM candidate_lines l
+             LEFT JOIN LATERAL (
+                 SELECT f.osm_type::text AS sub_type, f.osm_id AS sub_id
+                 FROM tmp_substation_class f
+                 WHERE NOT l.is_dc
+                   AND f.detail = 'detailed' AND f.role <> 'transition'
+                   AND ST_Intersects(f.geom, l.geom)
+                   AND (
+                       COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
+                       OR ST_Covers(f.geom, l.geom)
+                       OR (
+                           ST_Covers(f.geom, ST_StartPoint(l.geom))
+                           AND ST_Covers(f.geom, ST_EndPoint(l.geom))
+                           AND ST_Covers(f.hull_geom, l.geom)
+                       )
+                   )
+                 ORDER BY ST_Covers(f.geom, l.geom) DESC, f.area ASC
+                 LIMIT 1
+             ) fs ON true
+             LEFT JOIN LATERAL (
+                 SELECT c.osm_type::text AS sub_type, c.osm_id AS sub_id
+                 FROM tmp_substation_class c
+                 WHERE fs.sub_id IS NULL
+                   AND NOT l.is_dc
+                   AND c.role = 'standard' AND c.detail = 'coarse'
+                   AND ST_Covers(c.geom, l.geom)
+                 ORDER BY c.area ASC
+                 LIMIT 1
+             ) cs ON true
+             WHERE (
+                 l.max_voltage >= $1
+                 OR (NOT l.is_dc AND COALESCE(l.line_subtype, '') IN ('busbar', 'bay') AND fs.sub_id IS NOT NULL)
+                 OR (l.is_dc AND EXISTS (
+                     SELECT 1 FROM tmp_mapped_circuit_ways mcw
+                     WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
+                 ))
+             )
+               AND (
+                   l.is_dc
+                   OR EXISTS (
+                       SELECT 1 FROM tmp_mapped_circuit_ways mcw
+                       WHERE mcw.osm_id = l.osm_id AND NOT mcw.is_dc
+                   )
+                   OR NOT EXISTS (
+                       SELECT 1 FROM tmp_substation_class cp
+                       WHERE cp.role = 'converter' AND cp.detail = 'coarse'
+                         AND ST_Intersects(cp.geom, l.geom)
+                         AND (ST_Covers(cp.geom, l.geom) OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay'))
                    )
                )
-             ORDER BY ST_Covers(f.geom, l.geom) DESC, f.area ASC
-             LIMIT 1
-         ) fs ON true
-         LEFT JOIN LATERAL (
-             SELECT c.osm_type::text AS sub_type, c.osm_id AS sub_id
-             FROM tmp_substation_class c
-             WHERE fs.sub_id IS NULL
-               AND NOT l.is_dc
-               AND c.role = 'standard' AND c.detail = 'coarse'
-               AND ST_Covers(c.geom, l.geom)
-             ORDER BY c.area ASC
-             LIMIT 1
-         ) cs ON true
-         WHERE l.kind IN ('line', 'cable')
-           AND NOT l.disused AND NOT l.construction
-           AND (
-               l.max_voltage >= $1
-               OR (NOT l.is_dc AND COALESCE(l.line_subtype, '') IN ('busbar', 'bay') AND fs.sub_id IS NOT NULL)
-               OR (l.is_dc AND EXISTS (
-                   SELECT 1 FROM tmp_mapped_circuit_ways mcw
-                   WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
-               ))
-           )
-           AND (
-               l.is_dc
-               OR EXISTS (
-                   SELECT 1 FROM tmp_mapped_circuit_ways mcw
-                   WHERE mcw.osm_id = l.osm_id AND NOT mcw.is_dc
-               )
-               OR NOT EXISTS (
-                   SELECT 1 FROM tmp_substation_class cp
-                   WHERE cp.role = 'converter' AND cp.detail = 'coarse'
-                     AND ST_Intersects(cp.geom, l.geom)
-                     AND (ST_Covers(cp.geom, l.geom) OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay'))
-               )
-           )"
+         )
+         SELECT
+             fl.osm_id,
+             fl.voltages,
+             fl.max_voltage,
+             fl.voltage_pretty,
+             fl.frequency,
+             fl.is_dc,
+             fl.normally_open,
+             fl.is_switchable,
+             fl.line_subtype,
+             fl.operator,
+             ST_Length(fl.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(fl.geom), 4326)))) / 1000.0 AS length_km,
+             ST_X(ST_Transform(ST_PointOnSurface(fl.geom), 4326)) AS lon,
+             ST_Y(ST_Transform(ST_PointOnSurface(fl.geom), 4326)) AS lat,
+             ST_XMin(ST_Transform(ST_Envelope(fl.geom), 4326)) AS west,
+             ST_YMin(ST_Transform(ST_Envelope(fl.geom), 4326)) AS south,
+             ST_XMax(ST_Transform(ST_Envelope(fl.geom), 4326)) AS east,
+             ST_YMax(ST_Transform(ST_Envelope(fl.geom), 4326)) AS north,
+             {nodes_expr},
+             fl.sub_type,
+             fl.sub_id
+         FROM filtered_lines fl
+         {slim_join}"
     );
 
     let line_rows = sqlx::query(AssertSqlSafe(sql))
@@ -924,6 +1080,8 @@ async fn fetch_lines(
         });
     }
 
+    let lines_ms = lines_start.elapsed().as_millis();
+    let spans_start = Instant::now();
     if has_slim_ways && !lines.is_empty() {
         // Islands-and-gaps decomposition of every contiguous covered vertex run `[first_in..=last_in]`
         // along unsplit bulk AC ways intersecting a detailed non-transition substation.
@@ -1041,7 +1199,8 @@ async fn fetch_lines(
         }
     }
 
-    Ok(lines)
+    let spans_ms = spans_start.elapsed().as_millis();
+    Ok((lines, lines_ms, spans_ms))
 }
 
 async fn fetch_mapped_circuits(

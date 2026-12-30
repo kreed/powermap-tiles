@@ -214,6 +214,58 @@ mod tests {
         );
     }
 
+    /// Count top-level SQL statements while ignoring semicolons inside single-quoted
+    /// string literals and `--` line comments.
+    fn count_sql_statements(sql: &str) -> usize {
+        let bytes = sql.as_bytes();
+        let mut i = 0;
+        let mut in_single_quote = false;
+        let mut has_token = false;
+        let mut stmts = 0;
+
+        while i < bytes.len() {
+            if in_single_quote {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single_quote = false;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                in_single_quote = true;
+                has_token = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b';' {
+                if has_token {
+                    stmts += 1;
+                    has_token = false;
+                }
+                i += 1;
+                continue;
+            }
+            if !bytes[i].is_ascii_whitespace() {
+                has_token = true;
+            }
+            i += 1;
+        }
+        if has_token {
+            stmts += 1;
+        }
+        stmts
+    }
+
     #[test]
     fn embedded_migrations_are_ordered_and_concurrent_safe() {
         assert!(!MIGRATOR.migrations.is_empty());
@@ -230,13 +282,7 @@ mod tests {
                     "migration {} uses CONCURRENTLY and must start with `-- no-transaction`",
                     m.version
                 );
-                let stmt_count = sql
-                    .split(';')
-                    .filter(|s| {
-                        s.lines()
-                            .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with("--"))
-                    })
-                    .count();
+                let stmt_count = count_sql_statements(sql);
                 assert_eq!(
                     stmt_count, 1,
                     "migration {} uses CONCURRENTLY and must contain a single SQL statement (Postgres wraps multi-statement simple queries in an implicit transaction)",
