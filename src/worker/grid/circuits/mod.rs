@@ -13,16 +13,21 @@ use super::seeds::LineFreq;
 pub use super::types::*;
 
 pub(super) type SubKey = (char, i64);
-pub(super) type BoundarySplit = (i64, SubKey);
+pub(super) type RunBoundarySplit = (i64, SubKey);
 
 /// Produce a deterministic negative 53-bit-safe `i64` in `[-(2^52 - 1), -1]`
 /// so synthetic IDs never collide with positive OSM relation IDs and survive
 /// JS `JSON.parse` without `Number.MAX_SAFE_INTEGER` precision loss.
-pub fn synthetic_circuit_id(tag: u8, osm_type: char, osm_id: i64, part_idx: i64) -> i64 {
+pub fn synthetic_circuit_id(
+    tag: SyntheticIdTag,
+    osm_type: char,
+    osm_id: i64,
+    part_idx: i64,
+) -> i64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
     let mut h = FNV_OFFSET;
-    for b in [tag, osm_type as u8] {
+    for b in [tag as u8, osm_type as u8] {
         h ^= u64::from(b);
         h = h.wrapping_mul(FNV_PRIME);
     }
@@ -40,7 +45,7 @@ pub fn synthetic_circuit_id(tag: u8, osm_type: char, osm_id: i64, part_idx: i64)
 
 pub(super) fn alloc_synthetic_id(
     used: &mut HashSet<i64>,
-    tag: u8,
+    tag: SyntheticIdTag,
     osm_type: char,
     osm_id: i64,
     part_idx: i64,
@@ -210,15 +215,14 @@ pub(super) struct Stage1Ctx<'a> {
     // Unmapped runs & substation terminal lookup
     pub(super) runs: Vec<WayRun>,
     pub(super) line_run_range: Vec<(usize, usize)>,
-    pub(super) run_boundary_splits: HashMap<usize, Vec<BoundarySplit>>,
+    pub(super) run_boundary_splits: HashMap<usize, Vec<RunBoundarySplit>>,
     pub(super) boundary_split_nodes: HashSet<i64>,
     pub(super) sub_terminal_nodes: HashSet<i64>,
     pub(super) way_end_subs: HashMap<(usize, bool), Vec<usize>>,
     pub(super) sub_internal_runs: HashMap<SubKey, Vec<usize>>,
     pub(super) sub_internal_nodes: HashSet<i64>,
 
-    // Coarse-substation bypass suppression & substation incident map
-    pub(super) substation_incident_circuits: HashMap<SubKey, Vec<i64>>,
+    // Coarse-substation bypass suppression
     pub(super) coarse_bus_members: HashMap<i64, HashSet<i64>>,
     pub(super) coarse_sub_terminal_buses: HashMap<i64, Vec<i64>>,
 
@@ -239,14 +243,16 @@ impl<'a> Stage1Ctx<'a> {
         mapped_len: usize,
     ) -> Self {
         let n = lines.len();
-        let mut way_to_idx = HashMap::with_capacity(n);
-        for (idx, l) in lines.iter().enumerate() {
-            way_to_idx.insert(l.osm_id, idx);
-        }
-        let mut sub_by_key = HashMap::with_capacity(substations.len());
-        for (idx, s) in substations.iter().enumerate() {
-            sub_by_key.insert((s.osm_type, s.osm_id), idx);
-        }
+        let way_to_idx = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (l.osm_id, idx))
+            .collect();
+        let sub_by_key = substations
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| ((s.osm_type, s.osm_id), idx))
+            .collect();
         Self {
             lines,
             blocked_nodes,
@@ -278,7 +284,6 @@ impl<'a> Stage1Ctx<'a> {
             way_end_subs: HashMap::new(),
             sub_internal_runs: HashMap::new(),
             sub_internal_nodes: HashSet::new(),
-            substation_incident_circuits: HashMap::with_capacity(substations.len()),
             coarse_bus_members: HashMap::new(),
             coarse_sub_terminal_buses: HashMap::new(),
             freq_blocked_nodes: 0,
@@ -300,6 +305,16 @@ impl<'a> Stage1Ctx<'a> {
         self.circuit_run_indices.push(run_indices);
         self.circuit_id_to_idx.insert(cid, cidx);
         cidx
+    }
+
+    pub(super) fn push_sub_member(&mut self, circuit_id: i64, sub_key: SubKey) {
+        self.members.push(SolvedCircuitMember {
+            circuit_id,
+            member_kind: 'S',
+            osm_type: sub_key.0,
+            osm_id: sub_key.1,
+            part_idx: -1,
+        });
     }
 
     pub(super) fn push_edge(
@@ -425,14 +440,15 @@ impl<'a> Stage1Ctx<'a> {
             if c.kind != SolvedCircuitKind::MappedCircuit {
                 continue;
             }
-            if c.is_active_ac() {
-                for &wid in &c.way_ids {
-                    *mapped_ac_count.entry(wid).or_insert(0) += 1;
-                }
-            } else if c.is_dc && !c.non_bridging {
-                for &wid in &c.way_ids {
-                    *mapped_dc_count.entry(wid).or_insert(0) += 1;
-                }
+            let counts = if c.is_active_ac() {
+                &mut mapped_ac_count
+            } else if c.is_active_dc() {
+                &mut mapped_dc_count
+            } else {
+                continue;
+            };
+            for &wid in &c.way_ids {
+                *counts.entry(wid).or_insert(0) += 1;
             }
         }
 
@@ -444,7 +460,7 @@ impl<'a> Stage1Ctx<'a> {
         for (cidx, c) in self.circuits.iter_mut().enumerate() {
             let counts = if c.is_active_ac() {
                 &mapped_ac_count
-            } else if c.is_dc && !c.non_bridging {
+            } else if c.is_active_dc() {
                 &mapped_dc_count
             } else {
                 c.effective_km = 0.0;
@@ -453,8 +469,6 @@ impl<'a> Stage1Ctx<'a> {
 
             let run_indices = &self.circuit_run_indices[cidx];
             let eff: f64 = if !run_indices.is_empty() {
-                // Disjoint unmapped way runs never overlap across circuits; each run
-                // contributes its vertex-weighted fractional slice of `length_km`.
                 run_indices
                     .iter()
                     .map(|&ridx| run_length_km(lines, runs, line_run_range, ridx))
@@ -478,40 +492,54 @@ impl<'a> Stage1Ctx<'a> {
     fn finish(mut self) -> CircuitSolveOutput {
         self.compute_effective_km();
 
+        // Centralize all unsplit `'L'` member emission (`part_idx = -1`) here
+        // so mapped, open synthetic, and unsplit run ways share one emission path.
         let n = self.lines.len();
         let mut line_circuits: Vec<Vec<i64>> = vec![Vec::new(); n];
         for (idx, line_slot) in line_circuits.iter_mut().enumerate() {
-            if !self.line_all_mapped_circuits[idx].is_empty() {
-                *line_slot = std::mem::take(&mut self.line_all_mapped_circuits[idx]);
-                continue;
-            }
-            if !self.line_open_ac[idx].is_empty() {
-                *line_slot = std::mem::take(&mut self.line_open_ac[idx]);
-                continue;
-            }
-            let (rs, re) = self.line_run_range[idx];
-            if rs == re {
-                continue;
-            }
-            let mut cids: Vec<i64> = self.runs[rs..re]
-                .iter()
-                .filter_map(|r| r.circuit_id)
-                .collect();
-            cids.sort_unstable();
-            cids.dedup();
-            if re - rs == 1 || cids.len() <= 1 {
-                for &cid in &cids {
-                    self.members.push(SolvedCircuitMember {
-                        circuit_id: cid,
-                        member_kind: 'L',
-                        osm_type: 'W',
-                        osm_id: self.lines[idx].osm_id,
-                        part_idx: -1,
-                    });
+            let cids = if !self.line_all_mapped_circuits[idx].is_empty() {
+                std::mem::take(&mut self.line_all_mapped_circuits[idx])
+            } else if !self.line_open_ac[idx].is_empty() {
+                std::mem::take(&mut self.line_open_ac[idx])
+            } else {
+                let (rs, re) = self.line_run_range[idx];
+                if rs == re {
+                    continue;
                 }
-                *line_slot = cids;
+                let mut cids: Vec<i64> = self.runs[rs..re]
+                    .iter()
+                    .filter_map(|r| r.circuit_id)
+                    .collect();
+                cids.sort_unstable();
+                cids.dedup();
+                if re - rs > 1 && cids.len() > 1 {
+                    continue;
+                }
+                cids
+            };
+            for &cid in &cids {
+                self.members.push(SolvedCircuitMember {
+                    circuit_id: cid,
+                    member_kind: 'L',
+                    osm_type: 'W',
+                    osm_id: self.lines[idx].osm_id,
+                    part_idx: -1,
+                });
             }
+            *line_slot = cids;
         }
+
+        let mut seen_members: HashSet<(i64, char, char, i64, i64)> =
+            HashSet::with_capacity(self.members.len());
+        self.members.retain(|m| {
+            seen_members.insert((
+                m.circuit_id,
+                m.member_kind,
+                m.osm_type,
+                m.osm_id,
+                m.part_idx,
+            ))
+        });
 
         let line_runs = self
             .runs
@@ -528,7 +556,6 @@ impl<'a> Stage1Ctx<'a> {
             line_run_range: self.line_run_range,
             run_circuits,
             line_circuits,
-            substation_incident_circuits: self.substation_incident_circuits,
             freq_blocked_nodes: self.freq_blocked_nodes,
             freq_blocked_subs: self.freq_blocked_subs,
             multi_circuit_ways: self.multi_circuit_ways,
@@ -539,12 +566,6 @@ impl<'a> Stage1Ctx<'a> {
 }
 
 /// Core pure-Rust Stage 1 electrical connectivity solver.
-///
-/// Takes raw OSM lines, substations, barriers, crossings, and mapped circuit
-/// relations, and produces atomic `SolvedCircuit`s (mapped circuits, synthetic
-/// inter-substation circuits, fine substation buses, coarse substation buses),
-/// orthogonal `SolvedSubstation` provenance, and conducting/boundary
-/// `SolvedCircuitEdge`s.
 pub fn solve_circuits(
     lines: &[LineInput],
     blocked_nodes: &HashMap<i64, BarrierKind>,
