@@ -132,11 +132,12 @@ CREATE INDEX IF NOT EXISTS power_grid_seams_geom_idx
 -- Per-feature circuit IDs (`;123;456;`) and compact circuit JSON joined by
 -- power_line_lowzoom and power_tile (regular table maintained by the solver).
 CREATE TABLE IF NOT EXISTS power_circuit_summary (
-    member_kind char(1) NOT NULL,
-    osm_type    char(1) NOT NULL,
-    osm_id      bigint NOT NULL,
-    circuit_ids text NOT NULL,
-    circuits    text NOT NULL,
+    member_kind  char(1) NOT NULL,
+    osm_type     char(1) NOT NULL,
+    osm_id       bigint NOT NULL,
+    circuit_ids  text NOT NULL,
+    circuits     text NOT NULL,
+    content_hash uuid,
     PRIMARY KEY (member_kind, osm_type, osm_id)
 );
 
@@ -144,6 +145,12 @@ CREATE TABLE IF NOT EXISTS power_circuit_summary (
 CREATE INDEX IF NOT EXISTS power_line_40kv_idx
     ON power_line USING gist (geom)
     WHERE kind IN ('line', 'cable') AND (max_voltage >= 40000 OR is_dc);
+
+CREATE INDEX IF NOT EXISTS power_line_busbar_bay_idx
+    ON power_line USING gist (geom)
+    WHERE kind IN ('line', 'cable')
+      AND NOT is_dc AND NOT disused AND NOT construction
+      AND COALESCE(line_subtype, '') IN ('busbar', 'bay');
 
 CREATE INDEX IF NOT EXISTS power_line_geom_idx
     ON power_line USING gist (geom);

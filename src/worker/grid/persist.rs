@@ -1093,7 +1093,7 @@ pub(crate) async fn stage_and_commit_full_solve(
          CREATE TEMP TABLE power_circuit_summary_stage (
              member_kind char(1) NOT NULL, osm_type char(1) NOT NULL, osm_id bigint NOT NULL,
              circuit_ids text NOT NULL, circuits text NOT NULL,
-             PRIMARY KEY (member_kind, osm_type, osm_id)
+             content_hash uuid NOT NULL
          );",
     )
     .execute(&mut **conn)
@@ -1293,7 +1293,9 @@ async fn run_stage3_feature_inheritance(
 
     let t = Instant::now();
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_labeled_line_endpoints;
+        "BEGIN;
+         SET LOCAL work_mem = '256MB';
+         DROP TABLE IF EXISTS tmp_labeled_line_endpoints;
          CREATE TEMP TABLE tmp_labeled_line_endpoints AS
          WITH labeled_geoms AS (
              SELECT unnest(COALESCE(m.grid_ids, ARRAY[m.grid_id])) AS grid_id, l.geom
@@ -1306,10 +1308,17 @@ async fn run_stage3_feature_inheritance(
              SELECT unnest(COALESCE(sp.grid_ids, ARRAY[sp.grid_id])) AS grid_id, sp.geom
              FROM power_grid_line_split_stage sp
              WHERE sp.grid_id IS NOT NULL
+         ),
+         raw_pts AS (
+             SELECT grid_id, ST_StartPoint(geom) AS pt FROM labeled_geoms
+             UNION ALL
+             SELECT grid_id, ST_EndPoint(geom) AS pt FROM labeled_geoms
          )
-         SELECT grid_id, ST_StartPoint(geom) AS pt FROM labeled_geoms
-         UNION ALL
-         SELECT grid_id, ST_EndPoint(geom) AS pt FROM labeled_geoms;
+         SELECT DISTINCT ON (grid_id, ST_X(pt), ST_Y(pt)) grid_id, pt
+         FROM raw_pts
+         WHERE pt IS NOT NULL
+         ORDER BY grid_id, ST_X(pt), ST_Y(pt);
+         COMMIT;
          CREATE INDEX ON tmp_labeled_line_endpoints USING gist (pt);
          ANALYZE tmp_labeled_line_endpoints;",
     )
@@ -1357,29 +1366,39 @@ async fn run_stage3_feature_inheritance(
     let trans_ms = t.elapsed().as_millis();
 
     let t = Instant::now();
+    // Use an explicit `LATERAL ... OFFSET 0` spatial probe from deduplicated line endpoints
+    // into `power_point_grid_attach_idx` so Postgres never flips the join to scan all ~7.6M
+    // substation/plant/generator points (6.7M of which are rooftop solar generators).
     sqlx::raw_sql(
-        "INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
-         SELECT osm_type, osm_id, grids[1], CASE WHEN cardinality(grids) > 1 THEN grids END
+        "BEGIN;
+         SET LOCAL work_mem = '256MB';
+         INSERT INTO power_grid_membership_stage (osm_type, osm_id, grid_id, grid_ids)
+         SELECT q.osm_type, q.osm_id, q.grids[1], CASE WHEN cardinality(q.grids) > 1 THEN q.grids END
          FROM (
              SELECT pt.osm_type, pt.osm_id, array_agg(DISTINCT e.grid_id ORDER BY e.grid_id) AS grids
              FROM tmp_labeled_line_endpoints e
-             JOIN power_point pt
-               ON pt.kind IN ('substation', 'plant', 'generator')
-              AND NOT pt.disused AND NOT pt.construction
-              AND NOT power_substation_has_any(pt.substation, ARRAY['converter', 'traction'])
-              AND ST_DWithin(pt.geom, e.pt, 30)
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM power_grid_membership_stage ex
-                 WHERE ex.osm_type = pt.osm_type AND ex.osm_id = pt.osm_id
-             )
-               AND NOT EXISTS (
-                 SELECT 1 FROM power_solved_substation_stage ss
-                 WHERE ss.osm_type = pt.osm_type AND ss.osm_id = pt.osm_id
-                   AND (ss.role = 'converter' OR ss.note = 'frequency_conflict')
-             )
+             CROSS JOIN LATERAL (
+                 SELECT p.osm_type, p.osm_id
+                 FROM power_point p
+                 WHERE p.kind IN ('substation', 'plant', 'generator')
+                   AND NOT p.disused AND NOT p.construction
+                   AND NOT power_substation_has_any(p.substation, ARRAY['converter', 'traction'])
+                   AND ST_DWithin(p.geom, e.pt, 30)
+                 OFFSET 0
+             ) pt
              GROUP BY pt.osm_type, pt.osm_id
          ) q
-         ON CONFLICT (osm_type, osm_id) DO NOTHING;",
+         WHERE NOT EXISTS (
+             SELECT 1 FROM power_grid_membership_stage ex
+             WHERE ex.osm_type = q.osm_type AND ex.osm_id = q.osm_id
+         )
+           AND NOT EXISTS (
+             SELECT 1 FROM power_solved_substation_stage ss
+             WHERE ss.osm_type = q.osm_type AND ss.osm_id = q.osm_id
+               AND (ss.role = 'converter' OR ss.note = 'frequency_conflict')
+         )
+         ON CONFLICT (osm_type, osm_id) DO NOTHING;
+         COMMIT;",
     )
     .execute(&mut **conn)
     .await
@@ -1456,9 +1475,10 @@ pub(crate) fn circuit_summary_insert_sql(
     };
     let conflict_clause = if on_conflict_upsert {
         "ON CONFLICT (member_kind, osm_type, osm_id) DO UPDATE
-         SET circuit_ids = EXCLUDED.circuit_ids, circuits = EXCLUDED.circuits
-         WHERE power_circuit_summary.circuit_ids IS DISTINCT FROM EXCLUDED.circuit_ids
-            OR power_circuit_summary.circuits IS DISTINCT FROM EXCLUDED.circuits"
+         SET circuit_ids = EXCLUDED.circuit_ids,
+             circuits = EXCLUDED.circuits,
+             content_hash = EXCLUDED.content_hash
+         WHERE power_circuit_summary.content_hash IS DISTINCT FROM EXCLUDED.content_hash"
     } else {
         ""
     };
@@ -1468,8 +1488,8 @@ pub(crate) fn circuit_summary_insert_sql(
         "WITH solved_links AS MATERIALIZED (
              {solved_links_sql}
          ),
-         solved_info AS (
-             SELECT sc.circuit_id, sc.max_voltage, pc.name, {solved_jsonb_expr} AS info
+         solved_info AS MATERIALIZED (
+             SELECT sc.circuit_id, sc.max_voltage, pc.name, ({solved_jsonb_expr})::text AS info_text
              FROM {circuit_table} sc
              LEFT JOIN power_circuit pc ON NOT sc.is_synthetic AND pc.osm_id = sc.circuit_id
              LEFT JOIN {edges_table} ce ON ce.circuit_id = sc.circuit_id
@@ -1511,7 +1531,7 @@ pub(crate) fn circuit_summary_insert_sql(
              {inactive_agg_filter}
              GROUP BY iw.circuit_id
          ),
-         inactive_info AS (
+         inactive_info AS MATERIALIZED (
              SELECT
                  c.osm_id AS circuit_id,
                  c.max_voltage,
@@ -1535,28 +1555,43 @@ pub(crate) fn circuit_summary_insert_sql(
                              round(ST_YMax(ST_Transform(ST_SetSRID(la.env, 3857), 4326))::numeric, 5)
                          )
                      END
-                 )) AS info
+                 ))::text AS info_text
              FROM power_circuit c
              JOIN inactive_line_agg la ON la.circuit_id = c.osm_id
          ),
          all_info AS (
-             SELECT circuit_id, max_voltage, name, info FROM solved_info
+             SELECT circuit_id, max_voltage, name, info_text FROM solved_info
              UNION ALL
-             SELECT circuit_id, max_voltage, name, info FROM inactive_info
+             SELECT circuit_id, max_voltage, name, info_text FROM inactive_info
          ),
          whole_links AS (
              SELECT member_kind, osm_type, osm_id, circuit_id FROM solved_links
              UNION
              SELECT member_kind, osm_type, osm_id, circuit_id FROM inactive_links
+         ),
+         aggregated AS (
+             SELECT
+                 wl.member_kind,
+                 wl.osm_type,
+                 wl.osm_id,
+                 ';' || string_agg(ai.circuit_id::text, ';' ORDER BY ai.circuit_id) || ';' AS circuit_ids,
+                 '[' || string_agg(
+                     ai.info_text, ','
+                     ORDER BY ai.max_voltage DESC NULLS LAST, (ai.circuit_id < 0) ASC, ai.name NULLS LAST, ai.circuit_id
+                 ) || ']' AS circuits
+             FROM whole_links wl
+             JOIN all_info ai ON ai.circuit_id = wl.circuit_id
+             GROUP BY wl.member_kind, wl.osm_type, wl.osm_id
          )
-         INSERT INTO {target_table} (member_kind, osm_type, osm_id, circuit_ids, circuits)
+         INSERT INTO {target_table} (member_kind, osm_type, osm_id, circuit_ids, circuits, content_hash)
          SELECT
-             wl.member_kind, wl.osm_type, wl.osm_id,
-             ';' || string_agg(ai.circuit_id::text, ';' ORDER BY ai.circuit_id) || ';',
-             jsonb_agg(ai.info ORDER BY ai.max_voltage DESC NULLS LAST, (ai.circuit_id < 0) ASC, ai.name NULLS LAST, ai.circuit_id)::text
-         FROM whole_links wl
-         JOIN all_info ai ON ai.circuit_id = wl.circuit_id
-         GROUP BY wl.member_kind, wl.osm_type, wl.osm_id
+             member_kind,
+             osm_type,
+             osm_id,
+             circuit_ids,
+             circuits,
+             md5(circuit_ids || E'\\x1f' || circuits)::uuid
+         FROM aggregated
          {conflict_clause}"
     )
 }
@@ -1581,14 +1616,17 @@ async fn build_full_circuit_summary_stage(
 
     let t = Instant::now();
     let edges_sql = format!(
-        "DROP TABLE IF EXISTS tmp_circuit_edges_stage;
+        "BEGIN;
+         SET LOCAL work_mem = '256MB';
+         DROP TABLE IF EXISTS tmp_circuit_edges_stage;
          CREATE TEMP TABLE tmp_circuit_edges_stage (
              circuit_id bigint PRIMARY KEY,
              edge_count integer NOT NULL,
              edges jsonb NOT NULL
          );
          INSERT INTO tmp_circuit_edges_stage (circuit_id, edge_count, edges)
-         {edges_select};"
+         {edges_select};
+         COMMIT;"
     );
     sqlx::raw_sql(AssertSqlSafe(edges_sql))
         .execute(&mut **conn)
@@ -1597,7 +1635,13 @@ async fn build_full_circuit_summary_stage(
     let edges_agg_ms = t.elapsed().as_millis();
 
     let t = Instant::now();
-    sqlx::raw_sql(AssertSqlSafe(summary_insert))
+    let summary_sql = format!(
+        "BEGIN;
+         SET LOCAL work_mem = '256MB';
+         {summary_insert};
+         COMMIT;"
+    );
+    sqlx::raw_sql(AssertSqlSafe(summary_sql))
         .execute(&mut **conn)
         .await
         .context("building power_circuit_summary_stage")?;
@@ -1643,115 +1687,147 @@ async fn commit_full_stage_transaction(
             .await
             .unwrap_or(false);
 
-    let upsert_circuits = upsert_solved_circuit_sql("power_solved_circuit_stage");
+    // Ensure staging table statistics are up to date so Postgres chooses sequential
+    // Hash/Merge joins for every full-table `MERGE` instead of random nested loops.
+    sqlx::raw_sql(
+        "ANALYZE power_solved_circuit_edge_stage;
+         ANALYZE power_solved_substation_stage;
+         ANALYZE power_grid_membership_stage;
+         ANALYZE power_grid_line_split_stage;
+         ANALYZE power_circuit_summary_stage;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("analyzing full staging tables before commit")?;
+
     let upsert_stats = diff_upsert_grid_stats_sql("power_grid_stats_stage");
     let upsert_seams = diff_upsert_seams_sql("power_grid_seams_stage");
 
     let swap_sql = format!(
         "BEGIN;
-         DELETE FROM power_solved_circuit c
-         WHERE NOT EXISTS (SELECT 1 FROM power_solved_circuit_stage s WHERE s.circuit_id = c.circuit_id);
-         {upsert_circuits};
+         SET LOCAL work_mem = '256MB';
 
-         DELETE FROM power_solved_circuit_member m
-         WHERE NOT EXISTS (
-             SELECT 1 FROM power_solved_circuit_member_stage s
-             WHERE s.circuit_id = m.circuit_id AND s.member_kind = m.member_kind
-               AND s.osm_type = m.osm_type AND s.osm_id = m.osm_id AND s.part_idx = m.part_idx
-         );
-         INSERT INTO power_solved_circuit_member (circuit_id, member_kind, osm_type, osm_id, part_idx)
-         SELECT circuit_id, member_kind, osm_type, osm_id, part_idx
-         FROM power_solved_circuit_member_stage
-         ON CONFLICT (circuit_id, member_kind, osm_type, osm_id, part_idx) DO NOTHING;
+         MERGE INTO power_solved_circuit c
+         USING power_solved_circuit_stage s
+         ON c.circuit_id = s.circuit_id
+         WHEN MATCHED AND (
+             c.kind, c.is_synthetic, c.mode_reason, c.non_bridging, c.non_bridging_reason,
+             c.non_bridging_via_node_id, c.grid_id, c.substation_osm_type, c.substation_osm_id,
+             c.bus_index, c.bus_count, c.max_voltage, c.voltage_pretty, c.frequency, c.is_dc,
+             c.length_km, c.effective_km, c.substation_names, c.bbox, c.anomaly_count, c.anomalies
+         ) IS DISTINCT FROM (
+             s.kind, s.is_synthetic, s.mode_reason, s.non_bridging, s.non_bridging_reason,
+             s.non_bridging_via_node_id, s.grid_id, s.substation_osm_type, s.substation_osm_id,
+             s.bus_index, s.bus_count, s.max_voltage, s.voltage_pretty, s.frequency, s.is_dc,
+             s.length_km, s.effective_km, s.substation_names, s.bbox, s.anomaly_count, s.anomalies
+         ) THEN UPDATE SET
+             kind = s.kind, is_synthetic = s.is_synthetic,
+             mode_reason = s.mode_reason, non_bridging = s.non_bridging,
+             non_bridging_reason = s.non_bridging_reason,
+             non_bridging_via_node_id = s.non_bridging_via_node_id,
+             grid_id = s.grid_id,
+             substation_osm_type = s.substation_osm_type,
+             substation_osm_id = s.substation_osm_id,
+             bus_index = s.bus_index, bus_count = s.bus_count,
+             max_voltage = s.max_voltage, voltage_pretty = s.voltage_pretty,
+             frequency = s.frequency, is_dc = s.is_dc,
+             length_km = s.length_km, effective_km = s.effective_km,
+             substation_names = s.substation_names, bbox = s.bbox,
+             anomaly_count = s.anomaly_count, anomalies = s.anomalies
+         WHEN NOT MATCHED BY TARGET THEN INSERT (
+             circuit_id, kind, is_synthetic, mode_reason, non_bridging, non_bridging_reason,
+             non_bridging_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
+             max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
+             substation_names, bbox, anomaly_count, anomalies
+         ) VALUES (
+             s.circuit_id, s.kind, s.is_synthetic, s.mode_reason, s.non_bridging, s.non_bridging_reason,
+             s.non_bridging_via_node_id, s.grid_id, s.substation_osm_type, s.substation_osm_id, s.bus_index, s.bus_count,
+             s.max_voltage, s.voltage_pretty, s.frequency, s.is_dc, s.length_km, s.effective_km,
+             s.substation_names, s.bbox, s.anomaly_count, s.anomalies
+         )
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;
 
-         DELETE FROM power_solved_circuit_edge e
-         WHERE NOT EXISTS (
-             SELECT 1 FROM power_solved_circuit_edge_stage s
-             WHERE s.circuit_a = e.circuit_a AND s.circuit_b = e.circuit_b
-               AND s.link_kind = e.link_kind AND s.via_osm_id = e.via_osm_id
-         );
-         INSERT INTO power_solved_circuit_edge (
+         MERGE INTO power_solved_circuit_member m
+         USING power_solved_circuit_member_stage s
+         ON m.circuit_id = s.circuit_id
+            AND m.member_kind = s.member_kind
+            AND m.osm_type = s.osm_type
+            AND m.osm_id = s.osm_id
+            AND m.part_idx = s.part_idx
+         WHEN NOT MATCHED BY TARGET THEN INSERT (circuit_id, member_kind, osm_type, osm_id, part_idx)
+             VALUES (s.circuit_id, s.member_kind, s.osm_type, s.osm_id, s.part_idx)
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;
+
+         MERGE INTO power_solved_circuit_edge e
+         USING power_solved_circuit_edge_stage s
+         ON e.circuit_a = s.circuit_a
+            AND e.circuit_b = s.circuit_b
+            AND e.link_kind = s.link_kind
+            AND e.via_osm_id = s.via_osm_id
+         WHEN MATCHED AND (
+             e.via_osm_type, e.via_lon, e.via_lat, e.weight, e.is_intertie
+         ) IS DISTINCT FROM (
+             s.via_osm_type, s.via_lon, s.via_lat, s.weight, s.is_intertie
+         ) THEN UPDATE SET
+             via_osm_type = s.via_osm_type,
+             via_lon = s.via_lon,
+             via_lat = s.via_lat,
+             weight = s.weight,
+             is_intertie = s.is_intertie
+         WHEN NOT MATCHED BY TARGET THEN INSERT (
              circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, weight, is_intertie
+         ) VALUES (
+             s.circuit_a, s.circuit_b, s.link_kind, s.via_osm_type, s.via_osm_id, s.via_lon, s.via_lat, s.weight, s.is_intertie
          )
-         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, weight, is_intertie
-         FROM power_solved_circuit_edge_stage
-         ON CONFLICT (circuit_a, circuit_b, link_kind, via_osm_id) DO UPDATE
-         SET via_osm_type = EXCLUDED.via_osm_type,
-             via_lon = EXCLUDED.via_lon,
-             via_lat = EXCLUDED.via_lat,
-             weight = EXCLUDED.weight,
-             is_intertie = EXCLUDED.is_intertie
-         WHERE (
-             power_solved_circuit_edge.via_osm_type, power_solved_circuit_edge.via_lon,
-             power_solved_circuit_edge.via_lat, power_solved_circuit_edge.weight,
-             power_solved_circuit_edge.is_intertie
-         ) IS DISTINCT FROM (
-             EXCLUDED.via_osm_type, EXCLUDED.via_lon,
-             EXCLUDED.via_lat, EXCLUDED.weight,
-             EXCLUDED.is_intertie
-         );
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;
 
-         DELETE FROM power_solved_substation s
-         WHERE NOT EXISTS (
-             SELECT 1 FROM power_solved_substation_stage st
-             WHERE st.osm_type = s.osm_type AND st.osm_id = s.osm_id
-         );
-         INSERT INTO power_solved_substation (osm_type, osm_id, role, detail, note)
-         SELECT osm_type, osm_id, role, detail, note
-         FROM power_solved_substation_stage
-         ON CONFLICT (osm_type, osm_id) DO UPDATE
-         SET role = EXCLUDED.role, detail = EXCLUDED.detail, note = EXCLUDED.note
-         WHERE (power_solved_substation.role, power_solved_substation.detail, power_solved_substation.note)
-             IS DISTINCT FROM (EXCLUDED.role, EXCLUDED.detail, EXCLUDED.note);
+         MERGE INTO power_solved_substation st
+         USING power_solved_substation_stage s
+         ON st.osm_type = s.osm_type AND st.osm_id = s.osm_id
+         WHEN MATCHED AND (st.role, st.detail, st.note) IS DISTINCT FROM (s.role, s.detail, s.note)
+             THEN UPDATE SET role = s.role, detail = s.detail, note = s.note
+         WHEN NOT MATCHED BY TARGET THEN INSERT (osm_type, osm_id, role, detail, note)
+             VALUES (s.osm_type, s.osm_id, s.role, s.detail, s.note)
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;
 
-         DELETE FROM power_grid_membership m
-         WHERE NOT EXISTS (
-             SELECT 1 FROM power_grid_membership_stage s
-             WHERE s.osm_type = m.osm_type AND s.osm_id = m.osm_id
-         );
-         INSERT INTO power_grid_membership (osm_type, osm_id, grid_id, grid_ids)
-         SELECT osm_type, osm_id, grid_id, grid_ids FROM power_grid_membership_stage
-         ON CONFLICT (osm_type, osm_id) DO UPDATE
-         SET grid_id = EXCLUDED.grid_id, grid_ids = EXCLUDED.grid_ids
-         WHERE power_grid_membership.grid_id IS DISTINCT FROM EXCLUDED.grid_id
-            OR power_grid_membership.grid_ids IS DISTINCT FROM EXCLUDED.grid_ids;
+         MERGE INTO power_grid_membership m
+         USING power_grid_membership_stage s
+         ON m.osm_type = s.osm_type AND m.osm_id = s.osm_id
+         WHEN MATCHED AND (m.grid_id IS DISTINCT FROM s.grid_id OR m.grid_ids IS DISTINCT FROM s.grid_ids)
+             THEN UPDATE SET grid_id = s.grid_id, grid_ids = s.grid_ids
+         WHEN NOT MATCHED BY TARGET THEN INSERT (osm_type, osm_id, grid_id, grid_ids)
+             VALUES (s.osm_type, s.osm_id, s.grid_id, s.grid_ids)
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;
 
-         DELETE FROM power_grid_line_split sp
-         WHERE NOT EXISTS (
-             SELECT 1 FROM power_grid_line_split_stage s
-             WHERE s.osm_id = sp.osm_id AND s.part_idx = sp.part_idx
-         );
-         INSERT INTO power_grid_line_split (osm_id, part_idx, grid_id, grid_ids, circuit_ids, circuits, geom)
-         SELECT osm_id, part_idx, grid_id, grid_ids, circuit_ids, circuits, geom
-         FROM power_grid_line_split_stage
-         ON CONFLICT (osm_id, part_idx) DO UPDATE
-         SET grid_id = EXCLUDED.grid_id, grid_ids = EXCLUDED.grid_ids,
-             circuit_ids = EXCLUDED.circuit_ids, circuits = EXCLUDED.circuits,
-             geom = EXCLUDED.geom
-         WHERE (
-             power_grid_line_split.grid_id, power_grid_line_split.grid_ids,
-             power_grid_line_split.circuit_ids, power_grid_line_split.circuits
-         ) IS DISTINCT FROM (
-             EXCLUDED.grid_id, EXCLUDED.grid_ids,
-             EXCLUDED.circuit_ids, EXCLUDED.circuits
-         )
-            OR NOT ST_OrderingEquals(power_grid_line_split.geom, EXCLUDED.geom);
+         MERGE INTO power_grid_line_split sp
+         USING power_grid_line_split_stage s
+         ON sp.osm_id = s.osm_id AND sp.part_idx = s.part_idx
+         WHEN MATCHED AND (
+             (sp.grid_id, sp.grid_ids, sp.circuit_ids, sp.circuits)
+                 IS DISTINCT FROM (s.grid_id, s.grid_ids, s.circuit_ids, s.circuits)
+             OR NOT ST_OrderingEquals(sp.geom, s.geom)
+         ) THEN UPDATE SET
+             grid_id = s.grid_id, grid_ids = s.grid_ids,
+             circuit_ids = s.circuit_ids, circuits = s.circuits,
+             geom = s.geom
+         WHEN NOT MATCHED BY TARGET THEN INSERT (osm_id, part_idx, grid_id, grid_ids, circuit_ids, circuits, geom)
+             VALUES (s.osm_id, s.part_idx, s.grid_id, s.grid_ids, s.circuit_ids, s.circuits, s.geom)
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;
 
          {upsert_stats};
          {upsert_seams};
 
-         DELETE FROM power_circuit_summary cs
-         WHERE NOT EXISTS (
-             SELECT 1 FROM power_circuit_summary_stage s
-             WHERE s.member_kind = cs.member_kind AND s.osm_type = cs.osm_type AND s.osm_id = cs.osm_id
-         );
-         INSERT INTO power_circuit_summary (member_kind, osm_type, osm_id, circuit_ids, circuits)
-         SELECT member_kind, osm_type, osm_id, circuit_ids, circuits
-         FROM power_circuit_summary_stage
-         ON CONFLICT (member_kind, osm_type, osm_id) DO UPDATE
-         SET circuit_ids = EXCLUDED.circuit_ids, circuits = EXCLUDED.circuits
-         WHERE power_circuit_summary.circuit_ids IS DISTINCT FROM EXCLUDED.circuit_ids
-            OR power_circuit_summary.circuits IS DISTINCT FROM EXCLUDED.circuits;"
+         MERGE INTO power_circuit_summary cs
+         USING power_circuit_summary_stage s
+         ON cs.member_kind = s.member_kind AND cs.osm_type = s.osm_type AND cs.osm_id = s.osm_id
+         WHEN MATCHED AND cs.content_hash IS DISTINCT FROM s.content_hash
+             THEN UPDATE SET
+                 circuit_ids = s.circuit_ids,
+                 circuits = s.circuits,
+                 content_hash = s.content_hash
+         WHEN NOT MATCHED BY TARGET THEN INSERT (member_kind, osm_type, osm_id, circuit_ids, circuits, content_hash)
+             VALUES (s.member_kind, s.osm_type, s.osm_id, s.circuit_ids, s.circuits, s.content_hash)
+         WHEN NOT MATCHED BY SOURCE THEN DELETE;"
     );
 
     sqlx::raw_sql(AssertSqlSafe(swap_sql))
