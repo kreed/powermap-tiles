@@ -4,7 +4,19 @@ ARG OSM2PGSQL_VERSION=2.3.1
 
 FROM rust:1-trixie AS rust-builder
 WORKDIR /src
-COPY Cargo.toml Cargo.lock build.rs ./
+# Pre-compile all third-party dependencies in a separate BuildKit layer (not a
+# cache mount, which type=gha does not export) so src/ and migrations/ edits
+# only recompile the workspace crate.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+    && echo "" > src/lib.rs \
+    && echo "fn main() {}" > src/main.rs \
+    && cargo build --release --bin powermap \
+    && rm -rf src /usr/local/cargo/registry/cache \
+       target/release/powermap target/release/libpowermap* \
+       target/release/deps/powermap* target/release/deps/libpowermap* \
+       target/release/.fingerprint/powermap-*
+COPY build.rs ./
 COPY migrations ./migrations
 COPY src ./src
 RUN cargo build --release --bin powermap
