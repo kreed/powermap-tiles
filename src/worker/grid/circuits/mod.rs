@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use tracing::info;
 
-use super::seeds::{Dsu, LineFreq};
+use super::seeds::LineFreq;
 pub use super::types::*;
 
 pub(super) type SubKey = (char, i64);
@@ -79,40 +79,6 @@ pub fn format_voltages_pretty(voltages: impl IntoIterator<Item = i32>) -> Option
             .collect::<Vec<_>>()
             .join("; "),
     )
-}
-
-pub(super) fn line_voltages(line: &LineInput) -> Vec<i32> {
-    if !line.voltages.is_empty() {
-        line.voltages.iter().copied().filter(|&v| v > 0).collect()
-    } else {
-        line.max_voltage.into_iter().filter(|&v| v > 0).collect()
-    }
-}
-
-/// True when the non-empty voltage sets of incident ways at a shared node cannot
-/// be connected by shared voltage values (i.e. >= 2 disjoint voltage components).
-/// A `287 kV; 230 kV` double-circuit tower branching into `287 kV` and `230 kV`
-/// ways is connected via the shared-pylon way (not a mismatch), whereas a `287 kV`
-/// way directly touching a `230 kV` way has 2 disjoint components (mismatch).
-pub(super) fn has_voltage_mismatch<'a>(ways: impl IntoIterator<Item = &'a LineInput>) -> bool {
-    let sets: Vec<Vec<i32>> = ways
-        .into_iter()
-        .map(line_voltages)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if sets.len() < 2 {
-        return false;
-    }
-    let mut dsu = Dsu::new(sets.len());
-    for i in 0..sets.len() {
-        for j in (i + 1)..sets.len() {
-            if sets[i].iter().any(|v| sets[j].contains(v)) {
-                dsu.union(i, j);
-            }
-        }
-    }
-    let root0 = dsu.find(0);
-    (1..sets.len()).any(|i| dsu.find(i) != root0)
 }
 
 pub(super) fn push_line_voltages(dst: &mut Vec<i32>, line: &LineInput) {

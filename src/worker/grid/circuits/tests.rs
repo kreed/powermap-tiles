@@ -12,7 +12,6 @@ fn make_line(osm_id: i64, max_voltage: Option<i32>, nodes: &[i64]) -> LineInput 
         normally_open: false,
         is_switchable: false,
         line_subtype: None,
-        operator: None,
         length_km: 15.0,
         lat: 30.65,
         lon: -97.70,
@@ -605,44 +604,6 @@ fn mapped_circuit_propagates_single_circuit_open_and_switchable_ways_without_ope
             .find(|c| c.circuit_id == 99002)
             .unwrap()
             .is_active_ac()
-    );
-}
-
-#[test]
-fn multi_voltage_double_circuit_branch_is_not_a_voltage_mismatch_while_disjoint_junction_is() {
-    let mut dc_in = make_line(1, Some(287_000), &[10, 500]);
-    dc_in.voltages = vec![287_000, 230_000];
-    let mut dc_out = make_line(2, Some(287_000), &[500, 20]);
-    dc_out.voltages = vec![287_000, 230_000];
-    let tap_a = make_line(3, Some(230_000), &[500, 30]);
-    let tap_b = make_line(4, Some(230_000), &[500, 40]);
-
-    let sc_287 = make_line(5, Some(287_000), &[20, 600]);
-    let sc_230 = make_line(6, Some(230_000), &[600, 70]);
-
-    let out = solve_circuits(
-        &[dc_in, dc_out, tap_a, tap_b, sc_287, sc_230],
-        &HashMap::new(),
-        &HashSet::new(),
-        &[],
-        &[],
-    );
-    let syn = out
-        .circuits
-        .iter()
-        .find(|c| c.kind == SolvedCircuitKind::SyntheticCircuit)
-        .expect("expected synthetic circuit");
-    assert!(
-        !syn.anomalies.iter().any(|a| a.node_id == 500),
-        "double-circuit branch tower 500 should not be flagged, got {:?}",
-        syn.anomalies
-    );
-    assert!(
-        syn.anomalies
-            .iter()
-            .any(|a| a.node_id == 600 && a.kind == AnomalyKind::VoltageMismatch),
-        "disjoint 287 kV / 230 kV junction 600 must still be flagged as VoltageMismatch, got {:?}",
-        syn.anomalies
     );
 }
 

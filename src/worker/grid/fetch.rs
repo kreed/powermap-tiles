@@ -963,7 +963,7 @@ async fn fetch_lines(
              SELECT
                  l.osm_id, l.voltages, l.max_voltage, l.voltage_pretty, l.frequency,
                  l.is_dc, l.normally_open, l.transmission_system, l.line_subtype,
-                 l.operator, l.geom
+                 l.geom
              FROM power_line l
              {way_scope_join}
              WHERE l.kind IN ('line', 'cable')
@@ -988,7 +988,6 @@ async fn fetch_lines(
                  l.normally_open,
                  (lower(trim(COALESCE(l.transmission_system, ''))) = 'switchable') AS is_switchable,
                  l.line_subtype,
-                 l.operator,
                  l.geom,
                  COALESCE(fs.sub_type, cs.sub_type) AS sub_type,
                  COALESCE(fs.sub_id, cs.sub_id) AS sub_id
@@ -1053,7 +1052,6 @@ async fn fetch_lines(
              fl.normally_open,
              fl.is_switchable,
              fl.line_subtype,
-             fl.operator,
              ST_Length(fl.geom) * cos(radians(ST_Y(ST_Transform(ST_StartPoint(fl.geom), 4326)))) / 1000.0 AS length_km,
              ST_X(ST_Transform(ST_PointOnSurface(fl.geom), 4326)) AS lon,
              ST_Y(ST_Transform(ST_PointOnSurface(fl.geom), 4326)) AS lat,
@@ -1109,7 +1107,6 @@ async fn fetch_lines(
             normally_open: r.get("normally_open"),
             is_switchable: r.get("is_switchable"),
             line_subtype: r.get("line_subtype"),
-            operator: r.get("operator"),
             length_km: r.get::<Option<f64>, _>("length_km").unwrap_or(0.0).max(0.0),
             lat,
             lon,
