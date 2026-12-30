@@ -362,8 +362,10 @@ pub(crate) fn circuit_edges_agg_select_sql(
                          npc.name,
                          npc.ref,
                          CASE
-                             WHEN nsc.substation_names IS NOT NULL AND cardinality(nsc.substation_names) > 0
+                             WHEN nsc.substation_names IS NOT NULL AND cardinality(nsc.substation_names) = 2
                              THEN array_to_string(nsc.substation_names, ' ↔ ')
+                             WHEN nsc.substation_names IS NOT NULL AND cardinality(nsc.substation_names) > 0
+                             THEN array_to_string(nsc.substation_names, ', ')
                          END
                      ),
                      'v', COALESCE(npc.voltage_pretty, nsc.voltage_pretty),
@@ -402,19 +404,7 @@ pub(crate) fn circuit_edges_agg_select_sql(
     )
 }
 
-pub(crate) fn copy_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
+pub(crate) use crate::copy_escape;
 
 pub(crate) fn copy_escape_text_array(items: &[String]) -> String {
     let mut array_lit = String::from("{");

@@ -1,6 +1,6 @@
 -- Outbox table and statement-level triggers capturing live osm2pgsql mutations on
 -- power_line, power_point, and power_polygon for throttled continuous history sync.
--- Idempotent: safe to re-run on worker startup (`apply-sql`).
+-- Idempotent: safe to re-run on worker startup.
 -- squawk-ignore-file ban-char-field
 
 CREATE TABLE IF NOT EXISTS power_history_dirty (

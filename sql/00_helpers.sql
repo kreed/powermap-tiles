@@ -252,3 +252,16 @@ AS $$
         ELSE 1
     END;
 $$;
+
+-- Format a multi-element text[] as ';a;b;' (NULL when empty or single-element).
+CREATE OR REPLACE FUNCTION power_join_multi(vals text[])
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT CASE
+        WHEN vals IS NOT NULL AND cardinality(vals) > 1
+        THEN ';' || array_to_string(vals, ';') || ';'
+    END;
+$$;

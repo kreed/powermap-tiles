@@ -51,6 +51,10 @@ spec:
               value: {{ .Values.worker.historyLowzoomRefreshIntervalSecs | quote }}
             - name: DISABLE_REPLICATION
               value: {{ .Values.worker.disableReplication | quote }}
+            - name: MIN_FLATNODES_FREE_MB
+              value: {{ .Values.worker.minFlatnodesFreeMb | quote }}
+            - name: MIN_SCRATCH_FREE_MB
+              value: {{ .Values.worker.minScratchFreeMb | quote }}
             - name: METRICS_ADDR
               value: "0.0.0.0:{{ .Values.worker.metricsPort }}"
             {{- if .Values.worker.flatnodes.enabled }}
@@ -102,6 +106,6 @@ spec:
             claimName: {{ .Values.worker.scratch.existingClaim | default (printf "%s-scratch" (include "powermap.fullname" .)) }}
           {{- else }}
           emptyDir:
-            sizeLimit: {{ .Values.worker.scratch.sizeLimit }}
+            sizeLimit: {{ .Values.worker.scratch.size }}
           {{- end }}
         {{- end }}

@@ -802,7 +802,7 @@ async fn fetch_substations(
         "SELECT
              sc.osm_type::text AS osm_type,
              sc.osm_id,
-             pt.name,
+             COALESCE(NULLIF(btrim(pt.name), ''), NULLIF(btrim(pt.ref), '')) AS name,
              pt.max_voltage,
              pt.voltage_pretty,
              ST_Y(ST_Transform(ST_PointOnSurface(sc.geom), 4326)) AS lat,
@@ -1222,12 +1222,15 @@ async fn fetch_mapped_circuits(
                  dm.circuit_id,
                  array_agg(DISTINCT (CASE dm.mtype WHEN 'w' THEN 'W' ELSE 'R' END || dm.mid::text))
                      FILTER (WHERE dm.mtype IN ('w', 'r')) AS sub_refs,
-                 array_agg(DISTINCT pt.name ORDER BY pt.name)
-                     FILTER (WHERE pt.name IS NOT NULL AND pt.name <> '') AS sub_names
+                 array_agg(DISTINCT lbl.label ORDER BY lbl.label)
+                     FILTER (WHERE lbl.label IS NOT NULL) AS sub_names
              FROM sub_members dm
              LEFT JOIN power_point pt
                ON pt.osm_type = (CASE dm.mtype WHEN 'n' THEN 'N' WHEN 'w' THEN 'W' ELSE 'R' END)::char(1)
               AND pt.osm_id = dm.mid
+             CROSS JOIN LATERAL (
+                 SELECT COALESCE(NULLIF(btrim(pt.name), ''), NULLIF(btrim(pt.ref), '')) AS label
+             ) lbl
              GROUP BY dm.circuit_id
          )
          SELECT

@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use super::super::seeds::{CORE_MIN_VOLTAGE, Dsu, LineFreq};
 use super::{
     BarrierKind, LineInput, MappedCircuitInput, NonBridgingReason, SolvedCircuit,
-    SolvedCircuitKind, Stage1Ctx, format_voltage_pretty, format_voltages_pretty, merge_bbox,
-    merge_freq, push_line_voltages,
+    SolvedCircuitKind, Stage1Ctx, collect_endpoint_substation_names, format_voltage_pretty,
+    format_voltages_pretty, merge_bbox, merge_freq, push_line_voltages,
 };
 
 fn count_dsu_components(n: usize, dsu: &mut Dsu, active: &[usize]) -> usize {
@@ -228,8 +228,15 @@ impl Stage1Ctx<'_> {
             }
             let max_voltage = mc.max_voltage.or(member_max_voltage);
 
-            let mut sub_names = mc.substation_names.clone();
+            let mut named = Vec::new();
+            let mut indexed_names: HashSet<&str> = HashSet::new();
+            let mut seen_refs: HashSet<(char, i64)> = HashSet::new();
+            let mut unnamed = 0usize;
+            let mut unindexed = 0usize;
             for &(stype, sid) in &mc.substation_refs {
+                if !seen_refs.insert((stype, sid)) {
+                    continue;
+                }
                 if let Some(&sidx) = self.sub_by_key.get(&(stype, sid)) {
                     let s = &self.substations[sidx];
                     merge_bbox(&mut bbox, s.bbox);
@@ -238,16 +245,29 @@ impl Stage1Ctx<'_> {
                         lon_sum += s.lon;
                         coord_count += 1;
                     }
-                    if let Some(ref name) = s.name
-                        && !name.is_empty()
-                        && !sub_names.contains(name)
-                    {
-                        sub_names.push(name.clone());
+                    match s.name.as_deref().filter(|n| !n.is_empty()) {
+                        Some(name) => {
+                            indexed_names.insert(name);
+                            named.push(name.to_owned());
+                        }
+                        None => unnamed += 1,
                     }
+                } else {
+                    unindexed += 1;
                 }
             }
-            sub_names.sort();
-            sub_names.dedup();
+            let mut extra_named: HashSet<&str> = HashSet::new();
+            for name in &mc.substation_names {
+                if !name.is_empty() {
+                    if !indexed_names.contains(name.as_str()) {
+                        extra_named.insert(name.as_str());
+                    }
+                    named.push(name.clone());
+                }
+            }
+            unnamed += unindexed.saturating_sub(extra_named.len());
+            let distinct_subs = seen_refs.len().max(indexed_names.len() + extra_named.len());
+            let sub_names = collect_endpoint_substation_names(named, distinct_subs, unnamed);
 
             if way_ids_present.is_empty() && mc.substation_refs.is_empty() {
                 continue;

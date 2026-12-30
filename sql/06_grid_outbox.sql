@@ -1,14 +1,12 @@
 -- Outbox table and statement-level triggers capturing topology- and circuit-relevant
 -- osm2pgsql mutations on power_line, power_point, power_polygon, and power_circuit
 -- for real-time Stage 1 circuit delta passes and fast Stage 2 grid updates.
--- Idempotent: safe to re-run on worker startup (`apply-sql`).
+-- Idempotent: safe to re-run on worker startup.
 
 CREATE TABLE IF NOT EXISTS power_grid_dirty (
     table_kind  text        NOT NULL, -- 'L' (line), 'P' (point), 'G' (polygon), 'C' (circuit)
     osm_type    text        NOT NULL, -- 'N', 'W', 'R'
     osm_id      bigint      NOT NULL,
-    is_barrier  boolean     NOT NULL DEFAULT false,
-    high_signal boolean     NOT NULL DEFAULT false,
     geom        geometry(Geometry, 3857),
     way_ids     bigint[],
     dirty_at    timestamptz NOT NULL DEFAULT now(),

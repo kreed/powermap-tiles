@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use tracing::warn;
 
+use super::circuits::UNNAMED_SUBSTATION_LABEL;
 use super::seams::{
     SeamAnchor, SeamCut, SeamElement, find_weighted_circuit_seams, match_anchor_circuit,
 };
@@ -337,27 +338,6 @@ pub(crate) fn build_split_way_parts(
     (parts, members)
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 pub(crate) fn format_seams_summary_json(seams: &[PersistedSeamRow]) -> Option<String> {
     if seams.is_empty() {
         return None;
@@ -376,10 +356,10 @@ pub(crate) fn format_seams_summary_json(seams: &[PersistedSeamRow]) -> Option<St
         let _ = write!(
             out,
             "{{\"a\":{},\"b\":{},\"k\":{},\"r\":{},\"lat\":{:.5},\"lon\":{:.5},\"bbox\":[{:.5},{:.5},{:.5},{:.5}]",
-            json_escape(&row.seed_a),
-            json_escape(&row.seed_b),
-            json_escape(&row.element_kind),
-            json_escape(&row.reason),
+            crate::json_escape(&row.seed_a),
+            crate::json_escape(&row.seed_b),
+            crate::json_escape(&row.element_kind),
+            crate::json_escape(&row.reason),
             row.lat,
             row.lon,
             row.bbox[0],
@@ -394,7 +374,7 @@ pub(crate) fn format_seams_summary_json(seams: &[PersistedSeamRow]) -> Option<St
             let _ = write!(out, ",\"ot\":\"{t}\",\"oid\":{id}");
         }
         if let Some(ref lbl) = row.label {
-            let _ = write!(out, ",\"l\":{}", json_escape(lbl));
+            let _ = write!(out, ",\"l\":{}", crate::json_escape(lbl));
         }
         out.push('}');
         count += 1;
@@ -419,7 +399,10 @@ fn seam_element_label(
             ..
         } => {
             if let Some(&cidx) = cid_to_idx.get(circuit_id)
-                && let Some(first_sub) = circuits[cidx].substation_names.first()
+                && let Some(first_sub) = circuits[cidx]
+                    .substation_names
+                    .iter()
+                    .find(|s| !s.is_empty() && s.as_str() != UNNAMED_SUBSTATION_LABEL)
             {
                 return Some(first_sub.clone());
             }
@@ -1888,5 +1871,82 @@ mod tests {
             ))
         );
         assert!(!full_subs.contains_key(&('W', 6003)));
+    }
+
+    #[test]
+    fn seam_element_label_skips_unnamed_substation_placeholder() {
+        let lines = vec![
+            make_line(1, Some(230_000), LineFreq::Hz60, 45.0, -122.0, &[10, 11]),
+            make_line(2, Some(230_000), LineFreq::Hz60, 45.1, -122.0, &[20, 21]),
+        ];
+        let mut s1 = make_sub(
+            'W',
+            100,
+            SubstationRole::Standard,
+            SubstationDetail::Coarse,
+            vec![(1, Some(true))],
+        );
+        let mut s2 = make_sub(
+            'W',
+            101,
+            SubstationRole::Standard,
+            SubstationDetail::Coarse,
+            vec![(1, Some(false))],
+        );
+        let mut s3 = make_sub(
+            'W',
+            102,
+            SubstationRole::Standard,
+            SubstationDetail::Coarse,
+            vec![(2, Some(true))],
+        );
+        let mut s4 = make_sub(
+            'W',
+            103,
+            SubstationRole::Standard,
+            SubstationDetail::Coarse,
+            vec![(2, Some(false))],
+        );
+        s1.name = None;
+        s2.name = None;
+        s3.name = Some("Columbia Substation".to_owned());
+        s4.name = None;
+        let out = solve_circuits(
+            &lines,
+            &HashMap::new(),
+            &HashSet::new(),
+            &[s1, s2, s3, s4],
+            &[],
+        );
+        let cid_to_idx: HashMap<i64, usize> = out
+            .circuits
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.circuit_id, i))
+            .collect();
+        let label_for = |wid: i64| {
+            let c = out
+                .circuits
+                .iter()
+                .find(|c| c.way_ids == vec![wid])
+                .unwrap();
+            seam_element_label(
+                &SeamElement::Circuit {
+                    circuit_id: c.circuit_id,
+                    kind: c.kind,
+                    substation: None,
+                    max_voltage: c.max_voltage,
+                    way_ids: vec![wid],
+                    reason: String::new(),
+                    lat: 0.0,
+                    lon: 0.0,
+                    bbox: [0.0; 4],
+                },
+                &out.circuits,
+                &cid_to_idx,
+            )
+        };
+        assert_eq!(label_for(1), None);
+        assert_eq!(label_for(2), Some("Columbia Substation".to_owned()));
     }
 }

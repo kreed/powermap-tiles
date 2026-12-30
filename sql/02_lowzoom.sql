@@ -18,22 +18,11 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS power_line_lowzoom AS
 WITH line_parts AS (
     SELECT
         l.kind,
-        COALESCE(l.max_voltage, 0) AS max_voltage,
+        l.max_voltage,
         l.is_dc,
         l.construction,
         CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_id ELSE g.grid_id END AS grid_id,
-        CASE
-            WHEN sp.osm_id IS NOT NULL THEN
-                CASE
-                    WHEN sp.grid_ids IS NOT NULL AND cardinality(sp.grid_ids) > 1
-                    THEN ';' || array_to_string(sp.grid_ids, ';') || ';'
-                END
-            ELSE
-                CASE
-                    WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
-                    THEN ';' || array_to_string(g.grid_ids, ';') || ';'
-                END
-        END AS grid_ids,
+        power_join_multi(CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_ids ELSE g.grid_ids END) AS grid_ids,
         COALESCE(sp.circuit_ids, cs.circuit_ids) AS circuit_ids,
         COALESCE(sp.geom, l.geom) AS geom
     FROM power_line l
@@ -90,7 +79,7 @@ hashed AS (
     SELECT
         md5(
             convert_to(
-                kind || '|' || max_voltage::text || '|' || is_dc::text || '|'
+                kind || '|' || COALESCE(max_voltage::text, '') || '|' || is_dc::text || '|'
                 || construction::text || '|' || COALESCE(grid_id, '') || '|'
                 || COALESCE(grid_ids, '') || '|' || COALESCE(circuit_ids, '') || '|',
                 'UTF8'

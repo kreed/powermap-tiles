@@ -4,7 +4,7 @@
 -- (plus `vf` / `vt` Unix timestamps for client-side time-lapse filtering) so
 -- MapLibre renders Live and History from one identical style (`power-layers.ts`).
 --
--- Installed alongside live SQL (`powermap-worker apply-sql`); returns empty tiles
+-- Installed automatically on worker startup alongside live SQL; returns empty tiles
 -- cleanly if `power_line_history` has not been loaded yet.
 
 -- ---------------------------------------------------------------------------
@@ -73,7 +73,7 @@ BEGIN
         WHERE z <= 11
           AND l.geom && bounds
           AND l.kind IN ('line', 'cable')
-          AND (l.max_voltage IS NULL OR l.max_voltage >= 40000 OR l.is_dc)
+          AND (l.max_voltage >= 40000 OR l.is_dc)
         UNION ALL
         -- z12-z14: matches power_line_history_geom_idx (way portals only at z14+)
         SELECT l.*

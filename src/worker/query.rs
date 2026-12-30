@@ -3,6 +3,7 @@ use std::io::Read as _;
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
+use futures_util::TryStreamExt;
 use sqlx::postgres::{PgRow, PgValueFormat};
 use sqlx::{Column, PgPool, Row, TypeInfo, ValueRef};
 
@@ -52,11 +53,7 @@ impl CellValue {
             Self::Null => String::new(),
             Self::Bool(b) => b.to_string(),
             Self::Int(n) => n.to_string(),
-            Self::Float(s) | Self::Text(s) => s
-                .replace('\\', "\\\\")
-                .replace('\t', "\\t")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r"),
+            Self::Float(s) | Self::Text(s) => crate::copy_escape(s),
         }
     }
 
@@ -73,10 +70,10 @@ impl CellValue {
                 if s.parse::<f64>().is_ok_and(|f| f.is_finite()) {
                     out.push_str(s);
                 } else {
-                    write_json_string(out, s);
+                    crate::write_json_string(out, s);
                 }
             }
-            Self::Text(s) => write_json_string(out, s),
+            Self::Text(s) => crate::write_json_string(out, s),
         }
     }
 }
@@ -85,7 +82,6 @@ impl CellValue {
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<CellValue>>,
-    pub total_rows: usize,
     pub truncated: bool,
 }
 
@@ -146,44 +142,47 @@ pub async fn execute_readonly_query(pool: &PgPool, opts: &QueryOpts) -> Result<Q
         return Err(err).context("failed to configure READ ONLY query session");
     }
 
-    let query_res = sqlx::query(sqlx::AssertSqlSafe(opts.sql.as_str()))
-        .persistent(false)
-        .fetch_all(&mut *conn)
-        .await;
+    let preview_binary = opts.format == OutputFormat::Table;
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<CellValue>> = Vec::new();
+    let mut truncated = false;
+
+    let stream_res: Result<(), sqlx::Error> = async {
+        let mut stream = sqlx::query(sqlx::AssertSqlSafe(opts.sql.as_str()))
+            .persistent(false)
+            .fetch(&mut *conn);
+        while let Some(pg_row) = stream.try_next().await? {
+            if columns.is_empty() {
+                columns = pg_row
+                    .columns()
+                    .iter()
+                    .map(|c| c.name().to_owned())
+                    .collect();
+            }
+            if opts.max_rows > 0 && rows.len() >= opts.max_rows {
+                truncated = true;
+                break;
+            }
+            let mut cells = Vec::with_capacity(columns.len());
+            for idx in 0..columns.len() {
+                cells.push(decode_cell(&pg_row, idx, preview_binary));
+            }
+            rows.push(cells);
+        }
+        Ok(())
+    }
+    .await;
 
     let _ = sqlx::query("ROLLBACK")
         .persistent(false)
         .execute(&mut *conn)
         .await;
 
-    let pg_rows = query_res.context("read-only query failed")?;
-    let total_rows = pg_rows.len();
-    let truncated = opts.max_rows > 0 && total_rows > opts.max_rows;
-    let take_rows = if truncated { opts.max_rows } else { total_rows };
-
-    let columns: Vec<String> = pg_rows
-        .first()
-        .map(|row| {
-            row.columns()
-                .iter()
-                .map(|c| c.name().to_owned())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let mut rows = Vec::with_capacity(take_rows);
-    for pg_row in pg_rows.iter().take(take_rows) {
-        let mut cells = Vec::with_capacity(columns.len());
-        for idx in 0..columns.len() {
-            cells.push(decode_cell(pg_row, idx, opts.format == OutputFormat::Table));
-        }
-        rows.push(cells);
-    }
+    stream_res.context("read-only query failed")?;
 
     Ok(QueryResult {
         columns,
         rows,
-        total_rows,
         truncated,
     })
 }
@@ -198,9 +197,8 @@ pub async fn run_query(pool: &PgPool, opts: &QueryOpts) -> Result<()> {
     print!("{output}");
     if result.truncated {
         eprintln!(
-            "(showing {} of {} rows; pass --max-rows 0 for all)",
+            "(truncated at {} rows; pass --max-rows 0 for all)",
             result.rows.len(),
-            result.total_rows
         );
     }
     Ok(())
@@ -565,26 +563,6 @@ pub fn format_tsv(result: &QueryResult) -> String {
     out
 }
 
-fn write_json_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 pub fn format_json(result: &QueryResult) -> String {
     let mut out = String::from("[\n");
     for (row_idx, row) in result.rows.iter().enumerate() {
@@ -596,7 +574,7 @@ pub fn format_json(result: &QueryResult) -> String {
             if col_idx > 0 {
                 out.push_str(", ");
             }
-            write_json_string(&mut out, col);
+            crate::write_json_string(&mut out, col);
             out.push_str(": ");
             cell.write_json(&mut out);
         }
@@ -689,7 +667,6 @@ mod tests {
                 ],
                 vec![CellValue::Int(7), CellValue::Null, CellValue::Bool(false)],
             ],
-            total_rows: 2,
             truncated: false,
         };
 

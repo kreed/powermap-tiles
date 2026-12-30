@@ -1518,7 +1518,7 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
         DeltaCircuitOutcome, pending_dirty_count, try_run_delta_circuit_pass,
         try_run_fast_stage2_solve,
     };
-    use powermap::worker::grids::{GRID_SOLVE_ADVISORY_LOCK_KEY, try_compute_and_store_grids};
+    use powermap::worker::grid::{GRID_SOLVE_ADVISORY_LOCK_KEY, try_compute_and_store_grids};
 
     let pool = connect().await;
 

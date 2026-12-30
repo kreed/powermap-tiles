@@ -5,8 +5,9 @@ use super::{
     BarrierKind, BoundarySplit, CircuitLinkKind, NonBridgingReason, RunBoundarySplit,
     SolvedCircuit, SolvedCircuitKind, SolvedSubstation, Stage1Ctx, SubKey, SubstationBoundarySpan,
     SubstationDetail, SubstationRole, SubstationSolverNote, SyntheticIdTag, WayRun,
-    alloc_synthetic_id, format_voltage_pretty, format_voltages_pretty, has_freq_conflict_iter,
-    merge_bbox, merge_freq, push_line_voltages, run_length_km, way_end_nodes,
+    alloc_synthetic_id, collect_endpoint_substation_names, format_voltage_pretty,
+    format_voltages_pretty, has_freq_conflict_iter, merge_bbox, merge_freq, push_line_voltages,
+    run_length_km, way_end_nodes,
 };
 
 struct OpenRun {
@@ -460,7 +461,7 @@ impl Stage1Ctx<'_> {
                 .or_else(|| eff_max_v.map(format_voltage_pretty));
             self.push_sub_member(spec.cid, sub_key);
             (
-                sub_name.into_iter().collect(),
+                sub_name.filter(|n| !n.is_empty()).into_iter().collect(),
                 sub_lat,
                 sub_lon,
                 eff_max_v,
@@ -469,19 +470,18 @@ impl Stage1Ctx<'_> {
         } else {
             touched_sub_indices.sort_unstable();
             touched_sub_indices.dedup();
-            let mut names = Vec::new();
-            for sidx in touched_sub_indices {
+            let mut named = Vec::new();
+            let mut unnamed = 0usize;
+            for &sidx in &touched_sub_indices {
                 let s = &self.substations[sidx];
-                let sub_key = (s.osm_type, s.osm_id);
-                if let Some(ref name) = s.name
-                    && !name.is_empty()
-                    && !names.contains(name)
-                {
-                    names.push(name.clone());
+                self.push_sub_member(spec.cid, (s.osm_type, s.osm_id));
+                match s.name.as_deref().filter(|n| !n.is_empty()) {
+                    Some(name) => named.push(name.to_owned()),
+                    None => unnamed += 1,
                 }
-                self.push_sub_member(spec.cid, sub_key);
             }
-            names.sort();
+            let names =
+                collect_endpoint_substation_names(named, touched_sub_indices.len(), unnamed);
             let vp = format_voltages_pretty(comp_voltages)
                 .or_else(|| max_voltage.map(format_voltage_pretty));
             (
@@ -1081,7 +1081,12 @@ impl Stage1Ctx<'_> {
                     lat: sub.lat,
                     lon: sub.lon,
                     bbox: sub.bbox,
-                    substation_names: sub.name.clone().into_iter().collect(),
+                    substation_names: sub
+                        .name
+                        .clone()
+                        .filter(|n| !n.is_empty())
+                        .into_iter()
+                        .collect(),
                     anchor_osm_id: sub.osm_id,
                     anchor_is_split: false,
                     way_ids: coarse_way_ids,

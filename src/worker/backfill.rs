@@ -349,12 +349,12 @@ pub async fn run_backfill(pool: Option<&PgPool>, opts: &BackfillOpts) -> Result<
     }
 
     let started = Instant::now();
-    let (osc_path, cleanup_osc, summary) = if let Some(file) = &opts.file
+    let (osc_path, used_existing_osc, summary) = if let Some(file) = &opts.file
         && opts.tags.is_empty()
         && is_osc_filename(file)
     {
         info!(osc = %file.display(), "using existing .osc changefile directly");
-        (file.clone(), false, OscSummary::default())
+        (file.clone(), true, OscSummary::default())
     } else {
         let xml = if let Some(file) = &opts.file {
             read_local_osm_xml(file, &opts.tags, opts.exact_tags).await?
@@ -413,11 +413,11 @@ pub async fn run_backfill(pool: Option<&PgPool>, opts: &BackfillOpts) -> Result<
             size_kb,
             "built osmChange <modify> file for backfill"
         );
-        (dest, true, summary)
+        (dest, false, summary)
     };
+    let cleanup_osc = !used_existing_osc;
 
-    if opts.dry_run || (summary.total() == 0 && !opts.file.as_deref().is_some_and(is_osc_filename))
-    {
+    if opts.dry_run || (summary.total() == 0 && !used_existing_osc) {
         if opts.dry_run {
             info!(
                 nodes = summary.nodes,
@@ -434,13 +434,12 @@ pub async fn run_backfill(pool: Option<&PgPool>, opts: &BackfillOpts) -> Result<
         return Ok(summary);
     }
 
-    if let Some(flatnodes) = opts.osm_cfg.flatnodes_path.as_deref() {
-        replication::ensure_disk_headroom("flatnodes", flatnodes, opts.min_flatnodes_free_mb)?;
-    }
-    let scratch_dir = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| opts.work_dir.clone());
-    replication::ensure_disk_headroom("scratch", &scratch_dir, opts.min_scratch_free_mb)?;
+    replication::check_osm2pgsql_disk_headroom(
+        opts.osm_cfg.flatnodes_path.as_deref(),
+        &opts.work_dir,
+        opts.min_flatnodes_free_mb,
+        opts.min_scratch_free_mb,
+    )?;
 
     let pool = pool.context("--database-url / DATABASE_URL is required unless --dry-run is set")?;
     let lock_conn = replication::acquire_osm2pgsql_lock(pool).await?;

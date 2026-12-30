@@ -882,3 +882,58 @@ fn coarse_substation_frequency_conflict_does_not_drop_covered_internal_ways() {
             .any(|m| m.member_kind == 'L' && m.osm_id == 300 && m.circuit_id == c300.circuit_id)
     );
 }
+
+#[test]
+fn endpoint_substation_names_include_placeholder_only_for_multi_substation_circuits() {
+    let lines = vec![
+        make_line(1, Some(230_000), &[10, 11]), // Columbia <-> unnamed
+        make_line(2, Some(230_000), &[20, 21]), // unnamed <-> unnamed
+        make_line(3, Some(230_000), &[30, 31]), // 1 unnamed stub
+        make_line(4, Some(230_000), &[40, 41]), // mapped: Columbia <-> unnamed
+    ];
+    let mk_sub =
+        |id: i64, name: Option<&str>, way_ends: Vec<(i64, Option<bool>)>| SubstationInput {
+            osm_type: 'W',
+            osm_id: id,
+            name: name.map(str::to_owned),
+            max_voltage: Some(230_000),
+            voltage_pretty: Some("230 kV".to_owned()),
+            lat: 45.0,
+            lon: -122.0,
+            bbox: [-122.1, 44.9, -121.9, 45.1],
+            role: SubstationRole::Standard,
+            detail: SubstationDetail::Coarse,
+            note: None,
+            way_ends,
+        };
+    let subs = vec![
+        mk_sub(100, Some("Columbia Substation"), vec![(1, Some(true))]),
+        mk_sub(101, None, vec![(1, Some(false))]),
+        mk_sub(102, None, vec![(2, Some(true))]),
+        mk_sub(103, None, vec![(2, Some(false))]),
+        mk_sub(104, None, vec![(3, Some(true))]),
+    ];
+    let mut mapped_4 = make_mapped(9001, Some(230_000), vec![4]);
+    mapped_4.substation_refs = vec![('W', 100), ('W', 101)];
+    mapped_4.substation_names = vec!["Columbia Substation".to_owned()];
+
+    let out = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &subs, &[mapped_4]);
+    let names_for = |wid: i64| -> &[String] {
+        &out.circuits
+            .iter()
+            .find(|c| c.way_ids == vec![wid])
+            .unwrap()
+            .substation_names
+    };
+    assert_eq!(names_for(1), &["Columbia Substation", "Substation"]);
+    assert_eq!(names_for(2), &["Substation", "Substation"]);
+    assert!(names_for(3).is_empty());
+    assert_eq!(names_for(4), &["Columbia Substation", "Substation"]);
+    // Unnamed coarse bus keeps substation_names empty.
+    let unnamed_bus = out
+        .circuits
+        .iter()
+        .find(|c| c.substation_osm_id == Some(101))
+        .unwrap();
+    assert!(unnamed_bus.substation_names.is_empty());
+}

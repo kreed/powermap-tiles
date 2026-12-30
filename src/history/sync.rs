@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::dedup::{DAY_SECS, DEFAULT_MIN_DURATION_SECS, MAX_VT_TS};
 
@@ -57,15 +57,14 @@ pub struct ReconcileSummary {
 
 /// Returns `true` when all three historical archive tables exist in `public`.
 pub async fn history_tables_exist(pool: &PgPool) -> Result<bool> {
-    let exists: bool = sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT to_regclass('public.power_line_history') IS NOT NULL
             AND to_regclass('public.power_point_history') IS NOT NULL
             AND to_regclass('public.power_polygon_history') IS NOT NULL",
     )
     .fetch_one(pool)
     .await
-    .context("checking whether power_*_history tables exist")?;
-    Ok(exists)
+    .context("checking whether power_*_history tables exist")
 }
 
 /// Returns the current number of pending keys in `power_history_dirty`.
@@ -85,9 +84,7 @@ pub async fn dirty_count(pool: &PgPool) -> Result<u64> {
     Ok(count.max(0) as u64)
 }
 
-/// Visual-change predicate for `power_line` vs open `power_line_history` row
-/// (matches `dedup.rs`: kind, voltages, is_dc, construction, disused, circuits, cables,
-/// plus ~120 m simplified Hausdorff geometry threshold).
+/// Visual-change predicate for `power_line` vs open `power_line_history` row.
 const LINE_VISUAL_CHANGED_EXPR: &str = "(
     h.kind IS DISTINCT FROM l.kind
     OR h.voltages IS DISTINCT FROM l.voltages
@@ -113,10 +110,7 @@ const LINE_VISUAL_CHANGED_EXPR: &str = "(
     )
 )";
 
-/// Visual-change predicate for `power_point` vs open `power_point_history` row
-/// (matches `dedup.rs`: kind/construction/disused, voltage/dc for non-equipment,
-/// substation subtype, fuel/capacity for plants/generators, name for plants/substations,
-/// and 25 m equipment / 120 m site geometry threshold).
+/// Visual-change predicate for `power_point` vs open `power_point_history` row.
 const POINT_VISUAL_CHANGED_EXPR: &str = "(
     h.kind IS DISTINCT FROM l.kind
     OR h.construction IS DISTINCT FROM l.construction
@@ -148,8 +142,7 @@ const POINT_VISUAL_CHANGED_EXPR: &str = "(
     )
 )";
 
-/// Visual-change predicate for `power_polygon` vs open `power_polygon_history` row
-/// (matches `dedup.rs`: kind, substation, fuel, construction, disused, and ~25 m geometry threshold).
+/// Visual-change predicate for `power_polygon` vs open `power_polygon_history` row.
 const POLYGON_VISUAL_CHANGED_EXPR: &str = "(
     h.kind IS DISTINCT FROM l.kind
     OR h.substation IS DISTINCT FROM l.substation
@@ -174,8 +167,7 @@ const POLYGON_VISUAL_CHANGED_EXPR: &str = "(
 )";
 
 /// Line low-zoom eligibility predicate matching `sql/history/02_postload.sql`.
-/// Wrapped in `COALESCE(..., false)` so `RETURNING` decoded into `bool` never sees
-/// SQL `NULL` when `max_voltage` is `NULL` on non-DC lines.
+/// Wrapped in `COALESCE(..., false)` so `RETURNING` decoded into `bool` never sees SQL `NULL`.
 fn line_lowzoom_eligible(prefix: &str) -> String {
     format!(
         "COALESCE({prefix}kind IN ('line', 'cable') \
@@ -185,8 +177,7 @@ fn line_lowzoom_eligible(prefix: &str) -> String {
 }
 
 /// Point low-zoom eligibility predicate matching `sql/history/02_postload.sql`.
-/// Wrapped in `COALESCE(..., false)` so `RETURNING` decoded into `bool` never sees
-/// SQL `NULL` when `max_voltage` or `capacity` is `NULL`.
+/// Wrapped in `COALESCE(..., false)` so `RETURNING` decoded into `bool` never sees SQL `NULL`.
 fn point_lowzoom_eligible(prefix: &str) -> String {
     format!(
         "COALESCE(({prefix}kind = 'substation' AND ({prefix}max_voltage >= 40000 OR {prefix}is_dc)) \
@@ -194,530 +185,330 @@ fn point_lowzoom_eligible(prefix: &str) -> String {
     )
 }
 
-/// True when any column stored in `power_line_history` differs from live `power_line`.
-const LINE_ANY_COL_CHANGED_EXPR: &str = "(
-    h.kind IS DISTINCT FROM l.kind
-    OR h.line_subtype IS DISTINCT FROM l.line_subtype
-    OR h.location IS DISTINCT FROM l.location
-    OR h.layer IS DISTINCT FROM l.layer
-    OR h.construction IS DISTINCT FROM l.construction
-    OR h.disused IS DISTINCT FROM l.disused
-    OR h.voltages IS DISTINCT FROM l.voltages
-    OR h.max_voltage IS DISTINCT FROM l.max_voltage
-    OR h.voltage_pretty IS DISTINCT FROM l.voltage_pretty
-    OR h.frequency IS DISTINCT FROM l.frequency
-    OR h.is_dc IS DISTINCT FROM l.is_dc
-    OR h.cables IS DISTINCT FROM l.cables
-    OR h.circuits IS DISTINCT FROM l.circuits
-    OR h.name IS DISTINCT FROM l.name
-    OR h.ref IS DISTINCT FROM l.ref
-    OR h.refs IS DISTINCT FROM l.refs
-    OR h.operator IS DISTINCT FROM l.operator
-    OR h.operator_wikidata IS DISTINCT FROM l.operator_wikidata
-    OR h.start_date IS DISTINCT FROM l.start_date
-    OR h.wikidata IS DISTINCT FROM l.wikidata
-    OR h.wikipedia IS DISTINCT FROM l.wikipedia
-    OR h.website IS DISTINCT FROM l.website
-    OR h.geom IS DISTINCT FROM l.geom
-)";
+struct SyncTableSpec {
+    table_kind: char,
+    live_table: &'static str,
+    history_table: &'static str,
+    has_osm_type: bool,
+    /// Comma-separated non-key, non-vf/vt columns shared by live & history (ending with geom).
+    data_cols: &'static str,
+    visual_changed_expr: &'static str,
+    lowzoom_eligible: Option<fn(&str) -> String>,
+    inplace_lowzoom_cols: &'static [&'static str],
+}
 
-/// True when any column stored in `power_point_history` differs from live `power_point`.
-const POINT_ANY_COL_CHANGED_EXPR: &str = "(
-    h.kind IS DISTINCT FROM l.kind
-    OR h.substation IS DISTINCT FROM l.substation
-    OR h.compensator IS DISTINCT FROM l.compensator
-    OR h.switch IS DISTINCT FROM l.switch
-    OR h.transformer IS DISTINCT FROM l.transformer
-    OR h.rating IS DISTINCT FROM l.rating
-    OR h.location IS DISTINCT FROM l.location
-    OR h.construction IS DISTINCT FROM l.construction
-    OR h.disused IS DISTINCT FROM l.disused
-    OR h.max_voltage IS DISTINCT FROM l.max_voltage
-    OR h.voltage_pretty IS DISTINCT FROM l.voltage_pretty
-    OR h.frequency IS DISTINCT FROM l.frequency
-    OR h.is_dc IS DISTINCT FROM l.is_dc
-    OR h.fuel IS DISTINCT FROM l.fuel
-    OR h.capacity IS DISTINCT FROM l.capacity
-    OR h.capacity_pretty IS DISTINCT FROM l.capacity_pretty
-    OR h.name IS DISTINCT FROM l.name
-    OR h.ref IS DISTINCT FROM l.ref
-    OR h.refs IS DISTINCT FROM l.refs
-    OR h.operator IS DISTINCT FROM l.operator
-    OR h.operator_wikidata IS DISTINCT FROM l.operator_wikidata
-    OR h.start_date IS DISTINCT FROM l.start_date
-    OR h.wikidata IS DISTINCT FROM l.wikidata
-    OR h.wikipedia IS DISTINCT FROM l.wikipedia
-    OR h.website IS DISTINCT FROM l.website
-    OR h.geom IS DISTINCT FROM l.geom
-)";
+impl SyncTableSpec {
+    fn cols(&self) -> impl Iterator<Item = &str> {
+        self.data_cols.split(',').map(str::trim)
+    }
 
-/// True when any column stored in `power_polygon_history` differs from live `power_polygon`.
-const POLYGON_ANY_COL_CHANGED_EXPR: &str = "(
-    h.kind IS DISTINCT FROM l.kind
-    OR h.substation IS DISTINCT FROM l.substation
-    OR h.fuel IS DISTINCT FROM l.fuel
-    OR h.construction IS DISTINCT FROM l.construction
-    OR h.disused IS DISTINCT FROM l.disused
-    OR h.geom IS DISTINCT FROM l.geom
-)";
+    fn key_match(&self, lhs: &str, rhs: &str) -> String {
+        if self.has_osm_type {
+            format!("{lhs}.osm_type = {rhs}.osm_type AND {lhs}.osm_id = {rhs}.osm_id")
+        } else {
+            format!("{lhs}.osm_id = {rhs}.osm_id")
+        }
+    }
 
-async fn sync_lines_batch(tx: &mut Transaction<'_, Postgres>) -> Result<(u64, bool)> {
+    fn key_cols(&self, prefix: &str) -> String {
+        if self.has_osm_type {
+            format!("{prefix}osm_type, {prefix}osm_id")
+        } else {
+            format!("{prefix}osm_id")
+        }
+    }
+
+    fn any_col_changed_expr(&self) -> String {
+        let checks: Vec<_> = self
+            .cols()
+            .map(|c| format!("h.{c} IS DISTINCT FROM l.{c}"))
+            .collect();
+        format!("({})", checks.join(" OR "))
+    }
+
+    fn set_clause(&self) -> String {
+        self.cols()
+            .map(|c| format!("{c} = l.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn insert_cols(&self) -> (String, String) {
+        let data_live = self
+            .cols()
+            .map(|c| format!("l.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            format!("{}, {}, vf, vt", self.key_cols(""), self.data_cols),
+            format!("{}, {data_live}, d.day_ts, $1", self.key_cols("l.")),
+        )
+    }
+}
+
+const LINE_SYNC_SPEC: SyncTableSpec = SyncTableSpec {
+    table_kind: 'L',
+    live_table: "power_line",
+    history_table: "power_line_history",
+    has_osm_type: false,
+    data_cols: "kind, line_subtype, location, layer, construction, disused, \
+                voltages, max_voltage, voltage_pretty, frequency, is_dc, cables, circuits, \
+                name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, geom",
+    visual_changed_expr: LINE_VISUAL_CHANGED_EXPR,
+    lowzoom_eligible: Some(line_lowzoom_eligible),
+    inplace_lowzoom_cols: &[
+        "kind",
+        "max_voltage",
+        "is_dc",
+        "construction",
+        "disused",
+        "geom",
+    ],
+};
+
+const POINT_SYNC_SPEC: SyncTableSpec = SyncTableSpec {
+    table_kind: 'P',
+    live_table: "power_point",
+    history_table: "power_point_history",
+    has_osm_type: true,
+    data_cols: "kind, substation, compensator, switch, transformer, rating, \
+                location, construction, disused, max_voltage, voltage_pretty, frequency, is_dc, \
+                fuel, capacity, capacity_pretty, \
+                name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, geom",
+    visual_changed_expr: POINT_VISUAL_CHANGED_EXPR,
+    lowzoom_eligible: Some(point_lowzoom_eligible),
+    inplace_lowzoom_cols: &[],
+};
+
+const POLYGON_SYNC_SPEC: SyncTableSpec = SyncTableSpec {
+    table_kind: 'G',
+    live_table: "power_polygon",
+    history_table: "power_polygon_history",
+    has_osm_type: true,
+    data_cols: "kind, substation, fuel, construction, disused, geom",
+    visual_changed_expr: POLYGON_VISUAL_CHANGED_EXPR,
+    lowzoom_eligible: None,
+    inplace_lowzoom_cols: &[],
+};
+
+async fn run_sync_step(
+    tx: &mut Transaction<'_, Postgres>,
+    sql: String,
+    max_vt: i64,
+    min_dur: Option<i64>,
+    returning_lowzoom: bool,
+    ctx: &str,
+) -> Result<(u64, bool)> {
+    if returning_lowzoom {
+        let mut q = sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(sql)).bind(max_vt);
+        if let Some(d) = min_dur {
+            q = q.bind(d);
+        }
+        let rows = q
+            .fetch_all(&mut **tx)
+            .await
+            .with_context(|| ctx.to_owned())?;
+        Ok((rows.len() as u64, rows.into_iter().any(|v| v)))
+    } else {
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(max_vt);
+        if let Some(d) = min_dur {
+            q = q.bind(d);
+        }
+        let n = q
+            .execute(&mut **tx)
+            .await
+            .with_context(|| ctx.to_owned())?
+            .rows_affected();
+        Ok((n, false))
+    }
+}
+
+async fn sync_table_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    spec: &SyncTableSpec,
+) -> Result<(u64, bool)> {
     let max_vt = i64::from(MAX_VT_TS);
     let min_dur = i64::from(DEFAULT_MIN_DURATION_SECS);
-    let lz_h = line_lowzoom_eligible("h.");
-    let lz_l = line_lowzoom_eligible("l.");
-    let lz_bare = line_lowzoom_eligible("");
+    let tk = spec.table_kind;
+    let live = spec.live_table;
+    let hist = spec.history_table;
+    let h_d = spec.key_match("h", "d");
+    let l_d = spec.key_match("l", "d");
+    let any_changed = spec.any_col_changed_expr();
+    let vis_changed = spec.visual_changed_expr;
+    let set_clause = spec.set_clause();
+    let (ins_cols, sel_cols) = spec.insert_cols();
+
+    let ret_lz = spec.lowzoom_eligible.is_some();
+    let ret_h = spec
+        .lowzoom_eligible
+        .map(|f| format!(" RETURNING {}", f("h.")))
+        .unwrap_or_default();
+    let ret_bare = spec
+        .lowzoom_eligible
+        .map(|f| format!(" RETURNING {}", f("")))
+        .unwrap_or_default();
+
     let mut touched = 0u64;
     let mut lowzoom_dirty = false;
+    let mut acc = |(n, lz)| {
+        touched += n;
+        lowzoom_dirty |= lz;
+    };
 
-    // 1a. Deleted live lines whose open history interval lasted < 7 days -> drop blip.
-    let del_sql = format!(
-        "DELETE FROM power_line_history h
-         USING tmp_dirty_batch d
-         WHERE d.table_kind = 'L'
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND NOT EXISTS (SELECT 1 FROM power_line l WHERE l.osm_id = d.osm_id)
-           AND (d.day_ts - h.vf) < $2
-         RETURNING {lz_h}"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(del_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .fetch_all(&mut **tx)
-        .await
-        .context("deleting short-lived missing power_line_history rows")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
+    // 1a. Deleted live features whose open history interval lasted < 7 days -> drop blip.
+    acc(run_sync_step(
+        tx,
+        format!(
+            "DELETE FROM {hist} h
+             USING tmp_dirty_batch d
+             WHERE d.table_kind = '{tk}'
+               AND {h_d}
+               AND h.vt = $1
+               AND NOT EXISTS (SELECT 1 FROM {live} l WHERE {l_d})
+               AND (d.day_ts - h.vf) < $2{ret_h}"
+        ),
+        max_vt,
+        Some(min_dur),
+        ret_lz,
+        &format!("deleting short-lived missing {hist} rows"),
+    )
+    .await?);
 
-    // 1b. Deleted live lines whose open history interval lasted >= 7 days -> close at day_ts.
-    let close_sql = format!(
-        "UPDATE power_line_history h
-         SET vt = d.day_ts
-         FROM tmp_dirty_batch d
-         WHERE d.table_kind = 'L'
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND NOT EXISTS (SELECT 1 FROM power_line l WHERE l.osm_id = d.osm_id)
-           AND (d.day_ts - h.vf) >= $2
-         RETURNING {lz_h}"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(close_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .fetch_all(&mut **tx)
-        .await
-        .context("closing deleted power_line_history rows")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
+    // 1b. Deleted live features whose open history interval lasted >= 7 days -> close at day_ts.
+    acc(run_sync_step(
+        tx,
+        format!(
+            "UPDATE {hist} h
+             SET vt = d.day_ts
+             FROM tmp_dirty_batch d
+             WHERE d.table_kind = '{tk}'
+               AND {h_d}
+               AND h.vt = $1
+               AND NOT EXISTS (SELECT 1 FROM {live} l WHERE {l_d})
+               AND (d.day_ts - h.vf) >= $2{ret_h}"
+        ),
+        max_vt,
+        Some(min_dur),
+        ret_lz,
+        &format!("closing deleted {hist} rows"),
+    )
+    .await?);
 
     // 2a. Existing live + open history with non-visual edit OR short (<7d / same-day) open interval -> update in-place.
-    let inplace_sql = format!(
-        "WITH prev AS (
-             SELECT
-                 h.osm_id,
-                 h.kind,
-                 h.max_voltage,
-                 h.is_dc,
-                 h.construction,
-                 h.disused,
-                 h.geom,
-                 {lz_h} AS was_lowzoom
-             FROM power_line_history h
-             JOIN tmp_dirty_batch d ON d.table_kind = 'L' AND h.osm_id = d.osm_id
-             WHERE h.vt = $1
-         )
-         UPDATE power_line_history h
-         SET kind = l.kind,
-             line_subtype = l.line_subtype,
-             location = l.location,
-             layer = l.layer,
-             construction = l.construction,
-             disused = l.disused,
-             voltages = l.voltages,
-             max_voltage = l.max_voltage,
-             voltage_pretty = l.voltage_pretty,
-             frequency = l.frequency,
-             is_dc = l.is_dc,
-             cables = l.cables,
-             circuits = l.circuits,
-             name = l.name,
-             ref = l.ref,
-             refs = l.refs,
-             operator = l.operator,
-             operator_wikidata = l.operator_wikidata,
-             start_date = l.start_date,
-             wikidata = l.wikidata,
-             wikipedia = l.wikipedia,
-             website = l.website,
-             geom = l.geom
-         FROM tmp_dirty_batch d
-         JOIN power_line l ON l.osm_id = d.osm_id
-         JOIN prev ON prev.osm_id = d.osm_id
-         WHERE d.table_kind = 'L'
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND {LINE_ANY_COL_CHANGED_EXPR}
-           AND (NOT {LINE_VISUAL_CHANGED_EXPR} OR (d.day_ts - h.vf) < $2)
-         RETURNING (
-             (prev.was_lowzoom OR {lz_l})
-             AND (
-                 prev.kind IS DISTINCT FROM l.kind
-                 OR prev.max_voltage IS DISTINCT FROM l.max_voltage
-                 OR prev.is_dc IS DISTINCT FROM l.is_dc
-                 OR prev.construction IS DISTINCT FROM l.construction
-                 OR prev.disused IS DISTINCT FROM l.disused
-                 OR prev.geom IS DISTINCT FROM l.geom
+    let inplace_sql = if let Some(lz_fn) = spec.lowzoom_eligible {
+        let lz_h = lz_fn("h.");
+        let lz_l = lz_fn("l.");
+        let prev_d = spec.key_match("prev", "d");
+        let prev_extra = if spec.inplace_lowzoom_cols.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", {}",
+                spec.inplace_lowzoom_cols
+                    .iter()
+                    .map(|c| format!("h.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let ret_inplace = if spec.inplace_lowzoom_cols.is_empty() {
+            format!("(prev.was_lowzoom OR {lz_l})")
+        } else {
+            let diffs = spec
+                .inplace_lowzoom_cols
+                .iter()
+                .map(|c| format!("prev.{c} IS DISTINCT FROM l.{c}"))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            format!("((prev.was_lowzoom OR {lz_l}) AND ({diffs}))")
+        };
+        format!(
+            "WITH prev AS (
+                 SELECT {}{prev_extra}, {lz_h} AS was_lowzoom
+                 FROM {hist} h
+                 JOIN tmp_dirty_batch d ON d.table_kind = '{tk}' AND {h_d}
+                 WHERE h.vt = $1
              )
-         )"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(inplace_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .fetch_all(&mut **tx)
-        .await
-        .context("updating power_line_history rows in-place")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
+             UPDATE {hist} h
+             SET {set_clause}
+             FROM tmp_dirty_batch d
+             JOIN {live} l ON {l_d}
+             JOIN prev ON {prev_d}
+             WHERE d.table_kind = '{tk}'
+               AND {h_d}
+               AND h.vt = $1
+               AND {any_changed}
+               AND (NOT {vis_changed} OR (d.day_ts - h.vf) < $2)
+             RETURNING {ret_inplace}",
+            spec.key_cols("h.")
+        )
+    } else {
+        format!(
+            "UPDATE {hist} h
+             SET {set_clause}
+             FROM tmp_dirty_batch d
+             JOIN {live} l ON {l_d}
+             WHERE d.table_kind = '{tk}'
+               AND {h_d}
+               AND h.vt = $1
+               AND {any_changed}
+               AND (NOT {vis_changed} OR (d.day_ts - h.vf) < $2)"
+        )
+    };
+    acc(run_sync_step(
+        tx,
+        inplace_sql,
+        max_vt,
+        Some(min_dur),
+        ret_lz,
+        &format!("updating {hist} rows in-place"),
+    )
+    .await?);
 
     // 2b. Existing live + open history with visual change AND open interval >= 7d -> close old interval.
-    let split_close_sql = format!(
-        "UPDATE power_line_history h
-         SET vt = d.day_ts
-         FROM tmp_dirty_batch d
-         JOIN power_line l ON l.osm_id = d.osm_id
-         WHERE d.table_kind = 'L'
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND {LINE_VISUAL_CHANGED_EXPR}
-           AND (d.day_ts - h.vf) >= $2
-         RETURNING {lz_h}"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(split_close_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .fetch_all(&mut **tx)
-        .await
-        .context("closing visually changed power_line_history intervals")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
+    acc(run_sync_step(
+        tx,
+        format!(
+            "UPDATE {hist} h
+             SET vt = d.day_ts
+             FROM tmp_dirty_batch d
+             JOIN {live} l ON {l_d}
+             WHERE d.table_kind = '{tk}'
+               AND {h_d}
+               AND h.vt = $1
+               AND {vis_changed}
+               AND (d.day_ts - h.vf) >= $2{ret_h}"
+        ),
+        max_vt,
+        Some(min_dur),
+        ret_lz,
+        &format!("closing visually changed {hist} intervals"),
+    )
+    .await?);
 
-    // 3. New live lines (or just-split lines from 2b) with no open row -> insert open interval.
-    let insert_sql = format!(
-        "INSERT INTO power_line_history (
-             osm_id, kind, line_subtype, location, layer, construction, disused,
-             voltages, max_voltage, voltage_pretty, frequency, is_dc,
-             cables, circuits, name, ref, refs, operator, operator_wikidata,
-             start_date, wikidata, wikipedia, website, vf, vt, geom
-         )
-         SELECT
-             l.osm_id, l.kind, l.line_subtype, l.location, l.layer, l.construction, l.disused,
-             l.voltages, l.max_voltage, l.voltage_pretty, l.frequency, l.is_dc,
-             l.cables, l.circuits, l.name, l.ref, l.refs, l.operator, l.operator_wikidata,
-             l.start_date, l.wikidata, l.wikipedia, l.website, d.day_ts, $1, l.geom
-         FROM tmp_dirty_batch d
-         JOIN power_line l ON l.osm_id = d.osm_id
-         WHERE d.table_kind = 'L'
-           AND NOT EXISTS (
-               SELECT 1 FROM power_line_history h
-               WHERE h.osm_id = d.osm_id AND h.vt = $1
-           )
-         RETURNING {lz_bare}"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(insert_sql))
-        .bind(max_vt)
-        .fetch_all(&mut **tx)
-        .await
-        .context("inserting new open power_line_history rows")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
+    // 3. New live features (or just-split features from 2b) with no open row -> insert open interval.
+    acc(run_sync_step(
+        tx,
+        format!(
+            "INSERT INTO {hist} ({ins_cols})
+             SELECT {sel_cols}
+             FROM tmp_dirty_batch d
+             JOIN {live} l ON {l_d}
+             WHERE d.table_kind = '{tk}'
+               AND NOT EXISTS (
+                   SELECT 1 FROM {hist} h
+                   WHERE {h_d} AND h.vt = $1
+               ){ret_bare}"
+        ),
+        max_vt,
+        None,
+        ret_lz,
+        &format!("inserting new open {hist} rows"),
+    )
+    .await?);
 
     Ok((touched, lowzoom_dirty))
-}
-
-async fn sync_points_batch(tx: &mut Transaction<'_, Postgres>) -> Result<(u64, bool)> {
-    let max_vt = i64::from(MAX_VT_TS);
-    let min_dur = i64::from(DEFAULT_MIN_DURATION_SECS);
-    let lz_h = point_lowzoom_eligible("h.");
-    let lz_l = point_lowzoom_eligible("l.");
-    let lz_bare = point_lowzoom_eligible("");
-    let mut touched = 0u64;
-    let mut lowzoom_dirty = false;
-
-    let del_sql = format!(
-        "DELETE FROM power_point_history h
-         USING tmp_dirty_batch d
-         WHERE d.table_kind = 'P'
-           AND h.osm_type = d.osm_type
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND NOT EXISTS (
-               SELECT 1 FROM power_point l
-               WHERE l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-           )
-           AND (d.day_ts - h.vf) < $2
-         RETURNING {lz_h}"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(del_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .fetch_all(&mut **tx)
-        .await
-        .context("deleting short-lived missing power_point_history rows")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
-
-    let close_sql = format!(
-        "UPDATE power_point_history h
-         SET vt = d.day_ts
-         FROM tmp_dirty_batch d
-         WHERE d.table_kind = 'P'
-           AND h.osm_type = d.osm_type
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND NOT EXISTS (
-               SELECT 1 FROM power_point l
-               WHERE l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-           )
-           AND (d.day_ts - h.vf) >= $2
-         RETURNING {lz_h}"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(close_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .fetch_all(&mut **tx)
-        .await
-        .context("closing deleted power_point_history rows")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
-
-    let inplace_sql = format!(
-        "WITH prev AS (
-             SELECT
-                 h.osm_type,
-                 h.osm_id,
-                 {lz_h} AS was_lowzoom
-             FROM power_point_history h
-             JOIN tmp_dirty_batch d
-               ON d.table_kind = 'P' AND h.osm_type = d.osm_type AND h.osm_id = d.osm_id
-             WHERE h.vt = $1
-         )
-         UPDATE power_point_history h
-         SET kind = l.kind,
-             substation = l.substation,
-             compensator = l.compensator,
-             switch = l.switch,
-             transformer = l.transformer,
-             rating = l.rating,
-             location = l.location,
-             construction = l.construction,
-             disused = l.disused,
-             max_voltage = l.max_voltage,
-             voltage_pretty = l.voltage_pretty,
-             frequency = l.frequency,
-             is_dc = l.is_dc,
-             fuel = l.fuel,
-             capacity = l.capacity,
-             capacity_pretty = l.capacity_pretty,
-             name = l.name,
-             ref = l.ref,
-             refs = l.refs,
-             operator = l.operator,
-             operator_wikidata = l.operator_wikidata,
-             start_date = l.start_date,
-             wikidata = l.wikidata,
-             wikipedia = l.wikipedia,
-             website = l.website,
-             geom = l.geom
-         FROM tmp_dirty_batch d
-         JOIN power_point l ON l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-         JOIN prev ON prev.osm_type = d.osm_type AND prev.osm_id = d.osm_id
-         WHERE d.table_kind = 'P'
-           AND h.osm_type = d.osm_type
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND {POINT_ANY_COL_CHANGED_EXPR}
-           AND (NOT {POINT_VISUAL_CHANGED_EXPR} OR (d.day_ts - h.vf) < $2)
-         RETURNING (prev.was_lowzoom OR {lz_l})"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(inplace_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .fetch_all(&mut **tx)
-        .await
-        .context("updating power_point_history rows in-place")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
-
-    let split_close_sql = format!(
-        "UPDATE power_point_history h
-         SET vt = d.day_ts
-         FROM tmp_dirty_batch d
-         JOIN power_point l ON l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-         WHERE d.table_kind = 'P'
-           AND h.osm_type = d.osm_type
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND {POINT_VISUAL_CHANGED_EXPR}
-           AND (d.day_ts - h.vf) >= $2
-         RETURNING {lz_h}"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(split_close_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .fetch_all(&mut **tx)
-        .await
-        .context("closing visually changed power_point_history intervals")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
-
-    let insert_sql = format!(
-        "INSERT INTO power_point_history (
-             osm_type, osm_id, kind, substation, compensator, switch, transformer, rating,
-             location, construction, disused,
-             max_voltage, voltage_pretty, frequency, is_dc, fuel, capacity, capacity_pretty,
-             name, ref, refs, operator, operator_wikidata, start_date,
-             wikidata, wikipedia, website, vf, vt, geom
-         )
-         SELECT
-             l.osm_type, l.osm_id, l.kind, l.substation, l.compensator, l.switch, l.transformer, l.rating,
-             l.location, l.construction, l.disused,
-             l.max_voltage, l.voltage_pretty, l.frequency, l.is_dc, l.fuel, l.capacity, l.capacity_pretty,
-             l.name, l.ref, l.refs, l.operator, l.operator_wikidata, l.start_date,
-             l.wikidata, l.wikipedia, l.website, d.day_ts, $1, l.geom
-         FROM tmp_dirty_batch d
-         JOIN power_point l ON l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-         WHERE d.table_kind = 'P'
-           AND NOT EXISTS (
-               SELECT 1 FROM power_point_history h
-               WHERE h.osm_type = d.osm_type AND h.osm_id = d.osm_id AND h.vt = $1
-           )
-         RETURNING {lz_bare}"
-    );
-    let rows: Vec<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(insert_sql))
-        .bind(max_vt)
-        .fetch_all(&mut **tx)
-        .await
-        .context("inserting new open power_point_history rows")?;
-    touched += rows.len() as u64;
-    lowzoom_dirty |= rows.into_iter().any(|v| v);
-
-    Ok((touched, lowzoom_dirty))
-}
-
-async fn sync_polygons_batch(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
-    let max_vt = i64::from(MAX_VT_TS);
-    let min_dur = i64::from(DEFAULT_MIN_DURATION_SECS);
-    let mut touched = 0u64;
-
-    touched += sqlx::query(
-        "DELETE FROM power_polygon_history h
-         USING tmp_dirty_batch d
-         WHERE d.table_kind = 'G'
-           AND h.osm_type = d.osm_type
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND NOT EXISTS (
-               SELECT 1 FROM power_polygon l
-               WHERE l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-           )
-           AND (d.day_ts - h.vf) < $2",
-    )
-    .bind(max_vt)
-    .bind(min_dur)
-    .execute(&mut **tx)
-    .await
-    .context("deleting short-lived missing power_polygon_history rows")?
-    .rows_affected();
-
-    touched += sqlx::query(
-        "UPDATE power_polygon_history h
-         SET vt = d.day_ts
-         FROM tmp_dirty_batch d
-         WHERE d.table_kind = 'G'
-           AND h.osm_type = d.osm_type
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND NOT EXISTS (
-               SELECT 1 FROM power_polygon l
-               WHERE l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-           )
-           AND (d.day_ts - h.vf) >= $2",
-    )
-    .bind(max_vt)
-    .bind(min_dur)
-    .execute(&mut **tx)
-    .await
-    .context("closing deleted power_polygon_history rows")?
-    .rows_affected();
-
-    let inplace_sql = format!(
-        "UPDATE power_polygon_history h
-         SET kind = l.kind,
-             substation = l.substation,
-             fuel = l.fuel,
-             construction = l.construction,
-             disused = l.disused,
-             geom = l.geom
-         FROM tmp_dirty_batch d
-         JOIN power_polygon l ON l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-         WHERE d.table_kind = 'G'
-           AND h.osm_type = d.osm_type
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND {POLYGON_ANY_COL_CHANGED_EXPR}
-           AND (NOT {POLYGON_VISUAL_CHANGED_EXPR} OR (d.day_ts - h.vf) < $2)"
-    );
-    touched += sqlx::query(sqlx::AssertSqlSafe(inplace_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .execute(&mut **tx)
-        .await
-        .context("updating power_polygon_history rows in-place")?
-        .rows_affected();
-
-    let split_close_sql = format!(
-        "UPDATE power_polygon_history h
-         SET vt = d.day_ts
-         FROM tmp_dirty_batch d
-         JOIN power_polygon l ON l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-         WHERE d.table_kind = 'G'
-           AND h.osm_type = d.osm_type
-           AND h.osm_id = d.osm_id
-           AND h.vt = $1
-           AND {POLYGON_VISUAL_CHANGED_EXPR}
-           AND (d.day_ts - h.vf) >= $2"
-    );
-    touched += sqlx::query(sqlx::AssertSqlSafe(split_close_sql))
-        .bind(max_vt)
-        .bind(min_dur)
-        .execute(&mut **tx)
-        .await
-        .context("closing visually changed power_polygon_history intervals")?
-        .rows_affected();
-
-    touched += sqlx::query(
-        "INSERT INTO power_polygon_history (
-             osm_type, osm_id, kind, substation, fuel, construction, disused, vf, vt, geom
-         )
-         SELECT
-             l.osm_type, l.osm_id, l.kind, l.substation, l.fuel, l.construction, l.disused,
-             d.day_ts, $1, l.geom
-         FROM tmp_dirty_batch d
-         JOIN power_polygon l ON l.osm_type = d.osm_type AND l.osm_id = d.osm_id
-         WHERE d.table_kind = 'G'
-           AND NOT EXISTS (
-               SELECT 1 FROM power_polygon_history h
-               WHERE h.osm_type = d.osm_type AND h.osm_id = d.osm_id AND h.vt = $1
-           )",
-    )
-    .bind(max_vt)
-    .execute(&mut **tx)
-    .await
-    .context("inserting new open power_polygon_history rows")?
-    .rows_affected();
-
-    Ok(touched)
 }
 
 /// Drain `power_history_dirty` in bounded transactional batches until empty.
@@ -798,17 +589,18 @@ pub async fn drain_outbox(pool: &PgPool, batch_size: i64) -> Result<SyncSummary>
         summary.dirty_claimed += batch_total;
 
         if counts.0 > 0 {
-            let (n, lz) = sync_lines_batch(&mut tx).await?;
+            let (n, lz) = sync_table_batch(&mut tx, &LINE_SYNC_SPEC).await?;
             summary.lines_updated += n;
             summary.lowzoom_dirty |= lz;
         }
         if counts.1 > 0 {
-            let (n, plz) = sync_points_batch(&mut tx).await?;
+            let (n, plz) = sync_table_batch(&mut tx, &POINT_SYNC_SPEC).await?;
             summary.points_updated += n;
             summary.point_lowzoom_dirty |= plz;
         }
         if counts.2 > 0 {
-            summary.polygons_updated += sync_polygons_batch(&mut tx).await?;
+            let (n, _) = sync_table_batch(&mut tx, &POLYGON_SYNC_SPEC).await?;
+            summary.polygons_updated += n;
         }
 
         tx.commit().await.context("committing history sync batch")?;
@@ -915,6 +707,55 @@ pub async fn refresh_history_lowzoom(pool: &PgPool, force: bool) -> Result<bool>
     Ok(lines || points)
 }
 
+async fn cluster_history_tables_inner(
+    conn: &mut sqlx::pool::PoolConnection<Postgres>,
+    targets: &[(&'static str, &'static str)],
+) -> Result<Vec<ClusterTableResult>> {
+    let mut results = Vec::with_capacity(targets.len());
+    for &(table, index) in targets {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL",
+        )
+        .bind(format!("public.{table}"))
+        .bind(format!("public.{index}"))
+        .fetch_one(&mut **conn)
+        .await?;
+        if !exists {
+            info!(
+                table,
+                index, "skipping cluster; history table or index absent"
+            );
+            continue;
+        }
+
+        let t0 = Instant::now();
+        info!(table, index, "clustering history table on spatial index");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CLUSTER {table} USING {index}"
+        )))
+        .execute(&mut **conn)
+        .await
+        .with_context(|| format!("clustering {table} using {index}"))?;
+
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+            .execute(&mut **conn)
+            .await
+            .with_context(|| format!("analyzing {table} after cluster"))?;
+
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        info!(
+            table,
+            index, elapsed_ms, "clustered and analyzed history table"
+        );
+        results.push(ClusterTableResult {
+            table,
+            index,
+            elapsed_ms,
+        });
+    }
+    Ok(results)
+}
+
 /// Spatially cluster one or all `power_*_history` tables on their GiST geometry
 /// indexes and run `ANALYZE` to eliminate random heap I/O on cold tiles.
 ///
@@ -946,50 +787,45 @@ pub async fn cluster_history_tables(
         .await
         .context("clearing statement_timeout before history clustering")?;
 
-    let mut results = Vec::with_capacity(targets.len());
-    for &(table, index) in targets {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT to_regclass($1) IS NOT NULL AND to_regclass($2) IS NOT NULL",
-        )
-        .bind(format!("public.{table}"))
-        .bind(format!("public.{index}"))
-        .fetch_one(&mut *conn)
-        .await?;
-        if !exists {
-            info!(
-                table,
-                index, "skipping cluster; history table or index absent"
-            );
-            continue;
-        }
-
-        let t0 = Instant::now();
-        info!(table, index, "clustering history table on spatial index");
-        let cluster_sql = format!("CLUSTER {table} USING {index}");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(cluster_sql))
-            .execute(&mut *conn)
-            .await
-            .with_context(|| format!("clustering {table} using {index}"))?;
-
-        let analyze_sql = format!("ANALYZE {table}");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(analyze_sql))
-            .execute(&mut *conn)
-            .await
-            .with_context(|| format!("analyzing {table} after cluster"))?;
-
-        let elapsed_ms = t0.elapsed().as_millis() as u64;
-        info!(
-            table,
-            index, elapsed_ms, "clustered and analyzed history table"
-        );
-        results.push(ClusterTableResult {
-            table,
-            index,
-            elapsed_ms,
-        });
+    let res = cluster_history_tables_inner(&mut conn, targets).await;
+    if let Err(err) = sqlx::raw_sql("RESET statement_timeout")
+        .execute(&mut *conn)
+        .await
+    {
+        warn!(%err, "failed to reset statement_timeout after clustering; closing connection");
+        let _ = conn.close().await;
     }
+    res
+}
 
-    Ok(results)
+async fn enqueue_reconcile_table(pool: &PgPool, spec: &SyncTableSpec, max_vt: i64) -> Result<u64> {
+    let osm_type_expr = if spec.has_osm_type {
+        "COALESCE(l.osm_type, h.osm_type)"
+    } else {
+        "'W'"
+    };
+    let join_cond = spec.key_match("h", "l");
+    let any_changed = spec.any_col_changed_expr();
+    let sql = format!(
+        "INSERT INTO power_history_dirty (table_kind, osm_type, osm_id, dirty_at)
+         SELECT DISTINCT '{}', {osm_type_expr}, COALESCE(l.osm_id, h.osm_id), now()
+         FROM {} l
+         FULL OUTER JOIN (
+             SELECT * FROM {} WHERE vt = $1
+         ) h ON {join_cond}
+         WHERE l.osm_id IS NULL
+            OR h.osm_id IS NULL
+            OR {any_changed}
+         ON CONFLICT (table_kind, osm_type, osm_id)
+         DO UPDATE SET dirty_at = EXCLUDED.dirty_at",
+        spec.table_kind, spec.live_table, spec.history_table
+    );
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(max_vt)
+        .execute(pool)
+        .await
+        .with_context(|| format!("reconciling {} vs {}", spec.live_table, spec.history_table))?
+        .rows_affected())
 }
 
 /// One-time reconciliation diff between live `power_*` tables and open `power_*_history` rows.
@@ -1001,86 +837,9 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
 
     let max_vt = i64::from(MAX_VT_TS);
     let t0 = Instant::now();
-
-    let lines_sql = format!(
-        "INSERT INTO power_history_dirty (table_kind, osm_type, osm_id, dirty_at)
-         SELECT DISTINCT 'L', 'W', COALESCE(l.osm_id, h.osm_id), now()
-         FROM power_line l
-         FULL OUTER JOIN (
-             SELECT * FROM power_line_history WHERE vt = $1
-         ) h ON h.osm_id = l.osm_id
-         WHERE l.osm_id IS NULL
-            OR h.osm_id IS NULL
-            OR l.line_subtype IS DISTINCT FROM h.line_subtype
-            OR l.location IS DISTINCT FROM h.location
-            OR l.layer IS DISTINCT FROM h.layer
-            OR l.max_voltage IS DISTINCT FROM h.max_voltage
-            OR l.name IS DISTINCT FROM h.name
-            OR l.ref IS DISTINCT FROM h.ref
-            OR l.operator IS DISTINCT FROM h.operator
-            OR l.operator_wikidata IS DISTINCT FROM h.operator_wikidata
-            OR l.start_date IS DISTINCT FROM h.start_date
-            OR {LINE_VISUAL_CHANGED_EXPR}
-         ON CONFLICT (table_kind, osm_type, osm_id)
-         DO UPDATE SET dirty_at = EXCLUDED.dirty_at"
-    );
-    let lines_enqueued = sqlx::query(sqlx::AssertSqlSafe(lines_sql))
-        .bind(max_vt)
-        .execute(pool)
-        .await
-        .context("reconciling power_line vs power_line_history")?
-        .rows_affected();
-
-    let polygons_sql = format!(
-        "INSERT INTO power_history_dirty (table_kind, osm_type, osm_id, dirty_at)
-         SELECT DISTINCT 'G', COALESCE(l.osm_type, h.osm_type), COALESCE(l.osm_id, h.osm_id), now()
-         FROM power_polygon l
-         FULL OUTER JOIN (
-             SELECT * FROM power_polygon_history WHERE vt = $1
-         ) h ON h.osm_type = l.osm_type AND h.osm_id = l.osm_id
-         WHERE l.osm_id IS NULL
-            OR h.osm_id IS NULL
-            OR {POLYGON_VISUAL_CHANGED_EXPR}
-         ON CONFLICT (table_kind, osm_type, osm_id)
-         DO UPDATE SET dirty_at = EXCLUDED.dirty_at"
-    );
-    let polygons_enqueued = sqlx::query(sqlx::AssertSqlSafe(polygons_sql))
-        .bind(max_vt)
-        .execute(pool)
-        .await
-        .context("reconciling power_polygon vs power_polygon_history")?
-        .rows_affected();
-
-    let points_sql = format!(
-        "INSERT INTO power_history_dirty (table_kind, osm_type, osm_id, dirty_at)
-         SELECT DISTINCT 'P', COALESCE(l.osm_type, h.osm_type), COALESCE(l.osm_id, h.osm_id), now()
-         FROM power_point l
-         FULL OUTER JOIN (
-             SELECT * FROM power_point_history WHERE vt = $1
-         ) h ON h.osm_type = l.osm_type AND h.osm_id = l.osm_id
-         WHERE l.osm_id IS NULL
-            OR h.osm_id IS NULL
-            OR l.substation IS DISTINCT FROM h.substation
-            OR l.location IS DISTINCT FROM h.location
-            OR l.max_voltage IS DISTINCT FROM h.max_voltage
-            OR l.is_dc IS DISTINCT FROM h.is_dc
-            OR l.fuel IS DISTINCT FROM h.fuel
-            OR l.capacity IS DISTINCT FROM h.capacity
-            OR l.name IS DISTINCT FROM h.name
-            OR l.ref IS DISTINCT FROM h.ref
-            OR l.operator IS DISTINCT FROM h.operator
-            OR l.operator_wikidata IS DISTINCT FROM h.operator_wikidata
-            OR l.start_date IS DISTINCT FROM h.start_date
-            OR {POINT_VISUAL_CHANGED_EXPR}
-         ON CONFLICT (table_kind, osm_type, osm_id)
-         DO UPDATE SET dirty_at = EXCLUDED.dirty_at"
-    );
-    let points_enqueued = sqlx::query(sqlx::AssertSqlSafe(points_sql))
-        .bind(max_vt)
-        .execute(pool)
-        .await
-        .context("reconciling power_point vs power_point_history")?
-        .rows_affected();
+    let lines_enqueued = enqueue_reconcile_table(pool, &LINE_SYNC_SPEC, max_vt).await?;
+    let polygons_enqueued = enqueue_reconcile_table(pool, &POLYGON_SYNC_SPEC, max_vt).await?;
+    let points_enqueued = enqueue_reconcile_table(pool, &POINT_SYNC_SPEC, max_vt).await?;
 
     info!(
         lines_enqueued,
@@ -1114,5 +873,32 @@ mod tests {
         assert!(point_expr.starts_with("COALESCE("));
         assert!(point_expr.ends_with(", false)"));
         assert!(point_expr.contains("l.capacity > 30000000"));
+    }
+
+    #[test]
+    fn sync_specs_cover_all_metadata_columns_in_reconcile_expr() {
+        let line_expr = LINE_SYNC_SPEC.any_col_changed_expr();
+        for col in [
+            "refs",
+            "wikidata",
+            "wikipedia",
+            "website",
+            "voltage_pretty",
+            "geom",
+        ] {
+            assert!(line_expr.contains(&format!("h.{col} IS DISTINCT FROM l.{col}")));
+        }
+        let point_expr = POINT_SYNC_SPEC.any_col_changed_expr();
+        for col in [
+            "compensator",
+            "switch",
+            "transformer",
+            "rating",
+            "refs",
+            "website",
+            "geom",
+        ] {
+            assert!(point_expr.contains(&format!("h.{col} IS DISTINCT FROM l.{col}")));
+        }
     }
 }

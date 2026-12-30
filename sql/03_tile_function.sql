@@ -56,10 +56,7 @@ BEGIN
                 f.circuit_ids,
                 round(gs.approx_km)::integer AS grid_km,
                 gs.name AS grid_name,
-                CASE
-                    WHEN gs.colliding_seeds IS NOT NULL AND cardinality(gs.colliding_seeds) > 1
-                    THEN ';' || array_to_string(gs.colliding_seeds, ';') || ';'
-                END AS grid_colliding_seeds,
+                power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
                 gs.seams::text AS grid_seams,
                 ST_AsMVTGeom(ST_Simplify(f.geom, simplify_tol), bounds, 8192, buf, true) AS geom
             FROM filtered f
@@ -105,24 +102,10 @@ BEGIN
             l.name, l.ref, l.refs::text AS refs,
             l.operator, l.operator_wikidata, l.start_date, l.wikidata, l.wikipedia, l.website,
             CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_id ELSE g.grid_id END AS grid_id,
-            CASE
-                WHEN sp.osm_id IS NOT NULL THEN
-                    CASE
-                        WHEN sp.grid_ids IS NOT NULL AND cardinality(sp.grid_ids) > 1
-                        THEN ';' || array_to_string(sp.grid_ids, ';') || ';'
-                    END
-                ELSE
-                    CASE
-                        WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
-                        THEN ';' || array_to_string(g.grid_ids, ';') || ';'
-                    END
-            END AS grid_ids,
+            power_join_multi(CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_ids ELSE g.grid_ids END) AS grid_ids,
             round(gs.approx_km)::integer AS grid_km,
             gs.name AS grid_name,
-            CASE
-                WHEN gs.colliding_seeds IS NOT NULL AND cardinality(gs.colliding_seeds) > 1
-                THEN ';' || array_to_string(gs.colliding_seeds, ';') || ';'
-            END AS grid_colliding_seeds,
+            power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
             gs.seams::text AS grid_seams,
             COALESCE(sp.circuit_ids, cs.circuit_ids) AS circuit_ids,
             CASE WHEN z >= 13 THEN COALESCE(sp.circuits, cs.circuits) END AS circuit_rels,
@@ -272,16 +255,10 @@ BEGIN
                 p.name, p.ref, p.refs::text AS refs,
                 p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
                 g.grid_id,
-                CASE
-                    WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
-                    THEN ';' || array_to_string(g.grid_ids, ';') || ';'
-                END AS grid_ids,
+                power_join_multi(g.grid_ids) AS grid_ids,
                 round(gs.approx_km)::integer AS grid_km,
                 gs.name AS grid_name,
-                CASE
-                    WHEN gs.colliding_seeds IS NOT NULL AND cardinality(gs.colliding_seeds) > 1
-                    THEN ';' || array_to_string(gs.colliding_seeds, ';') || ';'
-                END AS grid_colliding_seeds,
+                power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
                 gs.seams::text AS grid_seams,
                 cs.circuit_ids,
                 CASE WHEN z >= 13 THEN cs.circuits END AS circuit_rels,
@@ -444,7 +421,7 @@ $$;
 -- Layers 3 & 4: power-polygon (fills) and power-polygon-outline (boundaries)
 -- Substation/plant outlines are emitted as open linestrings via ST_Boundary so
 -- tile-edge clipping never creates synthetic cut lines. Solar generator polygons
--- keep buffer=32 for fill-outline-color.
+-- keep buffer=64 for fill-outline-color.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION power_tile_polygons(
     z integer,
@@ -469,16 +446,10 @@ BEGIN
             ST_SimplifyPreserveTopology(poly.geom, 0.05) AS simp_geom,
             p,
             g.grid_id,
-            CASE
-                WHEN g.grid_ids IS NOT NULL AND cardinality(g.grid_ids) > 1
-                THEN ';' || array_to_string(g.grid_ids, ';') || ';'
-            END AS grid_ids,
+            power_join_multi(g.grid_ids) AS grid_ids,
             round(gs.approx_km)::integer AS grid_km,
             gs.name AS grid_name,
-            CASE
-                WHEN gs.colliding_seeds IS NOT NULL AND cardinality(gs.colliding_seeds) > 1
-                THEN ';' || array_to_string(gs.colliding_seeds, ';') || ';'
-            END AS grid_colliding_seeds,
+            power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
             gs.seams::text AS grid_seams,
             cs.circuit_ids
         FROM power_polygon poly
@@ -765,13 +736,14 @@ BEGIN
                 WHEN COUNT(DISTINCT wm.grid_id) > 1
                 THEN ';' || string_agg(DISTINCT wm.grid_id, ';' ORDER BY wm.grid_id) || ';'
             END AS grid_ids,
-            string_agg(DISTINCT wm.circuit_ids, '') AS circuit_ids,
+            ';' || string_agg(DISTINCT NULLIF(cid, ''), ';' ORDER BY NULLIF(cid, '')) || ';' AS circuit_ids,
             ST_AsMVTGeom(j.gpt, bounds, 8192, 256, true) AS geom
         FROM junctions j
         LEFT JOIN LATERAL unnest(j.way_ids) AS wid ON true
         LEFT JOIN way_meta wm
             ON wm.osm_id = wid
            AND (wm.split_geom IS NULL OR ST_DWithin(wm.split_geom, j.gpt, 0.1))
+        LEFT JOIN LATERAL unnest(string_to_array(trim(both ';' from wm.circuit_ids), ';')) AS cid ON true
         GROUP BY j.gpt, j.on_busbar, j.min_tier, j.max_tier, j.riser_only, j.construction, j.disused, j.max_voltage, j.is_dc
     ) q
     WHERE q.geom IS NOT NULL;

@@ -1,22 +1,22 @@
 pub mod backfill;
-mod db;
+pub(crate) mod db;
 pub mod grid;
 mod metrics;
 pub mod query;
-mod replication;
+pub(crate) mod replication;
 pub mod status;
 
-pub use grid as grids;
 pub use grid::{circuits, delta, seams};
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use sqlx::PgPool;
 use tracing::{error, info, warn};
 
 use self::metrics::Metrics;
@@ -34,20 +34,72 @@ pub struct Cli {
 
 #[derive(Args, Debug)]
 pub struct CliArgs {
-    /// PostgreSQL connection URI (required for all commands except `history extract`)
-    #[arg(long, env = "DATABASE_URL")]
+    /// PostgreSQL connection URI (required for all commands except `history extract` and `ctl backfill --dry-run`)
+    #[arg(long, global = true, env = "DATABASE_URL")]
     pub database_url: Option<String>,
 
     /// Path to osm2pgsql Flex Lua script
     #[arg(long, env = "FLEX_LUA_PATH", default_value = "/app/flex/power.lua")]
     pub flex_lua_path: PathBuf,
 
-    /// Directory containing idempotent SQL scripts (01_*.sql, 02_*.sql, ...)
-    #[arg(long, env = "SQL_DIR", default_value = "/app/sql")]
+    /// Directory containing idempotent SQL scripts (00_*.sql, 01_*.sql, ..., history/*.sql)
+    #[arg(long, global = true, env = "SQL_DIR", default_value = "/app/sql")]
     pub sql_dir: PathBuf,
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Shared osm2pgsql workspace, flatnodes, parallelism, and disk-headroom flags.
+#[derive(Args, Debug, Clone)]
+pub struct Osm2pgsqlArgs {
+    /// Scratch directory for temporary PBF downloads / .osc changefiles
+    #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap")]
+    pub work_dir: PathBuf,
+
+    /// Optional osm2pgsql --flat-nodes file path (recommended for planet imports)
+    #[arg(long, env = "FLATNODES_PATH")]
+    pub flatnodes_path: Option<PathBuf>,
+
+    /// osm2pgsql worker processes
+    #[arg(long, env = "OSM2PGSQL_PROCESSES", default_value_t = 4)]
+    pub processes: u32,
+
+    /// Minimum free space (MiB) required on the flatnodes filesystem before running osm2pgsql
+    #[arg(long, env = "MIN_FLATNODES_FREE_MB", default_value_t = 4096)]
+    pub min_flatnodes_free_mb: u64,
+
+    /// Minimum free space (MiB) required on the scratch/temp filesystem before running osm2pgsql
+    #[arg(long, env = "MIN_SCRATCH_FREE_MB", default_value_t = 2048)]
+    pub min_scratch_free_mb: u64,
+}
+
+impl Osm2pgsqlArgs {
+    fn to_config(
+        &self,
+        database_url: String,
+        flex_lua_path: PathBuf,
+        cache_mb: u32,
+        max_diff_size_mb: u32,
+    ) -> Osm2pgsqlConfig {
+        Osm2pgsqlConfig {
+            database_url,
+            flex_lua_path,
+            flatnodes_path: self.flatnodes_path.clone(),
+            cache_mb,
+            processes: self.processes,
+            max_diff_size_mb,
+        }
+    }
+
+    fn check_disk_headroom(&self) -> Result<()> {
+        replication::check_osm2pgsql_disk_headroom(
+            self.flatnodes_path.as_deref(),
+            &self.work_dir,
+            self.min_flatnodes_free_mb,
+            self.min_scratch_free_mb,
+        )
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -62,21 +114,12 @@ pub enum Command {
         #[arg(long, env = "PBF_PATH")]
         pbf_path: Option<PathBuf>,
 
-        /// Scratch directory for temporary PBF downloads
-        #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap")]
-        work_dir: PathBuf,
-
-        /// Optional osm2pgsql --flat-nodes file path (recommended for planet imports)
-        #[arg(long, env = "FLATNODES_PATH")]
-        flatnodes_path: Option<PathBuf>,
+        #[command(flatten)]
+        osm: Osm2pgsqlArgs,
 
         /// osm2pgsql RAM cache in MB
         #[arg(long, env = "OSM2PGSQL_CACHE_MB", default_value_t = 2048)]
         cache_mb: u32,
-
-        /// osm2pgsql worker processes
-        #[arg(long, env = "OSM2PGSQL_PROCESSES", default_value_t = 4)]
-        processes: u32,
 
         /// Max diff size in MB per replication cycle
         #[arg(long, env = "MAX_DIFF_SIZE_MB", default_value_t = 500)]
@@ -94,33 +137,6 @@ pub enum Command {
         #[arg(long, env = "GRID_REFRESH_INTERVAL_SECS", default_value_t = 21600)]
         grid_refresh_interval_secs: u64,
 
-        /// Deprecated no-op kept for rolling-deploy compatibility (real-time Stage 1 delta replaces debounce)
-        #[arg(
-            long,
-            env = "GRID_FAST_DEBOUNCE_SECS",
-            hide = true,
-            default_value_t = 0
-        )]
-        _grid_fast_debounce_secs: u64,
-
-        /// Deprecated no-op kept for rolling-deploy compatibility
-        #[arg(
-            long,
-            env = "GRID_FAST_MAX_WAIT_SECS",
-            hide = true,
-            default_value_t = 0
-        )]
-        _grid_fast_max_wait_secs: u64,
-
-        /// Deprecated no-op kept for rolling-deploy compatibility
-        #[arg(
-            long,
-            env = "GRID_FAST_COOLDOWN_SECS",
-            hide = true,
-            default_value_t = 0
-        )]
-        _grid_fast_cooldown_secs: u64,
-
         /// Interval between continuous history outbox sync passes in seconds (0 = disabled)
         #[arg(long, env = "HISTORY_SYNC_INTERVAL_SECS", default_value_t = 300)]
         history_sync_interval_secs: u64,
@@ -136,14 +152,6 @@ pub enum Command {
         /// Skip replication init & loop (useful for CI/local one-shot imports)
         #[arg(long, env = "DISABLE_REPLICATION", default_value_t = false)]
         disable_replication: bool,
-
-        /// Minimum free space (MiB) required on the flatnodes filesystem before running osm2pgsql
-        #[arg(long, env = "MIN_FLATNODES_FREE_MB", default_value_t = 4096)]
-        min_flatnodes_free_mb: u64,
-
-        /// Minimum free space (MiB) required on the scratch/temp filesystem before running osm2pgsql
-        #[arg(long, env = "MIN_SCRATCH_FREE_MB", default_value_t = 2048)]
-        min_scratch_free_mb: u64,
 
         /// Bind address for /healthz, /readyz, and /metrics
         #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9101")]
@@ -262,29 +270,12 @@ pub enum CtlCommand {
         #[arg(long, default_value_t = backfill::DEFAULT_OVERPASS_TIMEOUT_SECS)]
         overpass_timeout_secs: u32,
 
-        /// Scratch directory for temporary .osc changefiles
-        #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap")]
-        work_dir: PathBuf,
-
-        /// Optional osm2pgsql --flat-nodes file path (must match the live worker)
-        #[arg(long, env = "FLATNODES_PATH")]
-        flatnodes_path: Option<PathBuf>,
+        #[command(flatten)]
+        osm: Osm2pgsqlArgs,
 
         /// osm2pgsql RAM cache in MB for --append
         #[arg(long, default_value_t = 512)]
         cache_mb: u32,
-
-        /// osm2pgsql worker processes
-        #[arg(long, env = "OSM2PGSQL_PROCESSES", default_value_t = 4)]
-        processes: u32,
-
-        /// Minimum free space (MiB) required on the flatnodes filesystem before running osm2pgsql
-        #[arg(long, env = "MIN_FLATNODES_FREE_MB", default_value_t = 4096)]
-        min_flatnodes_free_mb: u64,
-
-        /// Minimum free space (MiB) required on the scratch/temp filesystem before running osm2pgsql
-        #[arg(long, env = "MIN_SCRATCH_FREE_MB", default_value_t = 2048)]
-        min_scratch_free_mb: u64,
 
         /// Fetch/convert elements and print counts without modifying the database
         #[arg(long, default_value_t = false)]
@@ -296,12 +287,33 @@ fn require_database_url(database_url: Option<&str>) -> Result<&str> {
     database_url.context("--database-url / DATABASE_URL is required for this command")
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 async fn execute_worker_grid_pass(
-    client: &sqlx::PgPool,
+    client: &PgPool,
     metrics: &Metrics,
     grid_tick: &mut tokio::time::Interval,
 ) {
-    match grids::try_compute_and_store_grids(client).await {
+    match grid::try_compute_and_store_grids(client).await {
         Ok(Some(summary)) => {
             metrics.grid_refresh_total.fetch_add(1, Ordering::Relaxed);
             metrics
@@ -321,9 +333,7 @@ async fn execute_worker_grid_pass(
                 );
             }
         }
-        Ok(None) => {
-            // Another session holds the advisory lock; retry on a later tick.
-        }
+        Ok(None) => {}
         Err(err) => {
             warn!(
                 err = format!("{err:#}"),
@@ -334,7 +344,7 @@ async fn execute_worker_grid_pass(
 }
 
 async fn execute_worker_delta_pass(
-    client: &sqlx::PgPool,
+    client: &PgPool,
     metrics: &Metrics,
     grid_tick: &mut tokio::time::Interval,
 ) {
@@ -386,12 +396,215 @@ async fn execute_worker_delta_pass(
     }
 }
 
+async fn maybe_switch_replication_server(
+    client: &PgPool,
+    osm_cfg: &Osm2pgsqlConfig,
+    metrics: &Metrics,
+    phase: &str,
+) -> Option<bool> {
+    let state = db::replication_state(client).await.ok()??;
+    metrics
+        .replication_lag_seconds
+        .store(state.lag_seconds, Ordering::Relaxed);
+    if let Some(target_server) =
+        replication::desired_replication_server(&state.base_url, state.lag_seconds)
+        && let Err(err) =
+            replication::switch_replication_server(osm_cfg, target_server, &state.timestamp).await
+    {
+        warn!(%err, %target_server, phase, "failed to switch replication server; continuing with current server");
+    }
+    Some(state.lag_seconds < replication::HOUR_CATCHUP_THRESHOLD_SECS)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bootstrap(
+    client: &PgPool,
+    db_url: &str,
+    sql_dir: &Path,
+    osm_cfg: &Osm2pgsqlConfig,
+    osm: &Osm2pgsqlArgs,
+    pbf_url: &str,
+    pbf_path: Option<PathBuf>,
+    disable_replication: bool,
+) -> Result<()> {
+    if db::is_bootstrapped(client).await? {
+        info!("completed bootstrap marker detected; skipping bootstrap");
+        db::apply_migrations(client).await?;
+        db::apply_sql_dir(client, sql_dir).await?;
+        return Ok(());
+    }
+
+    let filtered_osh = osm.work_dir.join("power-history.osh.pbf");
+    let (effective_pbf, should_delete) = if !db::is_import_completed(client).await? {
+        info!("database not bootstrapped; starting initial bootstrap");
+        osm.check_disk_headroom()?;
+        db::drop_dependent_views(client).await?;
+        let (pbf, del) = match pbf_path {
+            Some(path) => (path, false),
+            None => {
+                tokio::fs::create_dir_all(&osm.work_dir).await?;
+                let dest = osm.work_dir.join("bootstrap.osm.pbf");
+                if dest.exists() {
+                    info!(path = %dest.display(), "reusing previously downloaded bootstrap PBF");
+                } else {
+                    replication::download_pbf(pbf_url, &dest).await?;
+                }
+                (dest, true)
+            }
+        };
+
+        if replication::is_history_osm_file(&pbf).await? {
+            info!(
+                pbf = %pbf.display(),
+                "detected full-history OSM input; bootstrapping both live and history tables"
+            );
+            tokio::fs::create_dir_all(&osm.work_dir).await?;
+            if !db::is_history_completed(client).await? && !filtered_osh.exists() {
+                let part_osh = osm.work_dir.join("power-history.part.osh.pbf");
+                let _ = tokio::fs::remove_file(&part_osh).await;
+                let src = pbf.clone();
+                let dst = part_osh.clone();
+                tokio::task::spawn_blocking(move || {
+                    history_pipeline::run_osmium_filter(&src, &dst)
+                })
+                .await
+                .context("osmium tags-filter task panicked")??;
+                tokio::fs::rename(&part_osh, &filtered_osh)
+                    .await
+                    .with_context(|| format!("failed to finalize {}", filtered_osh.display()))?;
+            }
+            replication::run_initial_import_from_history(osm_cfg, &pbf).await?;
+            db::mark_import_completed(client).await?;
+            if del {
+                let _ = tokio::fs::remove_file(&pbf).await;
+            }
+            (None, false)
+        } else {
+            replication::run_initial_import(osm_cfg, &pbf).await?;
+            db::mark_import_completed(client).await?;
+            (Some(pbf), del)
+        }
+    } else {
+        info!("completed osm2pgsql import marker detected; resuming post-import setup");
+        (pbf_path, false)
+    };
+
+    if !db::is_history_completed(client).await? && filtered_osh.exists() {
+        info!(
+            osh = %filtered_osh.display(),
+            "loading historical power archive from filtered .osh.pbf"
+        );
+        history_pipeline::run_build(&BuildOpts {
+            input: Some(filtered_osh.clone()),
+            input_url: String::new(),
+            work_dir: osm.work_dir.clone(),
+            sql_dir: sql_dir.to_path_buf(),
+            database_url: db_url.to_owned(),
+            filter: false,
+            extract: ExtractOpts::default(),
+        })
+        .await?;
+        let _ = tokio::fs::remove_file(&filtered_osh).await;
+        db::mark_history_completed(client).await?;
+    }
+
+    if !disable_replication {
+        replication::init_replication(osm_cfg, effective_pbf.as_deref()).await?;
+    }
+    if should_delete && let Some(pbf) = effective_pbf {
+        let _ = tokio::fs::remove_file(&pbf).await;
+    }
+    db::apply_migrations(client).await?;
+    db::apply_sql_dir(client, sql_dir).await?;
+    db::mark_bootstrapped(client).await?;
+    Ok(())
+}
+
+async fn run_replication_tick(
+    client: &PgPool,
+    osm_cfg: &Osm2pgsqlConfig,
+    osm: &Osm2pgsqlArgs,
+    metrics: &Metrics,
+    grid_enabled: bool,
+    grid_tick: &mut tokio::time::Interval,
+    replication_caught_up: &mut bool,
+) {
+    if let Err(err) = osm.check_disk_headroom() {
+        metrics
+            .replication_errors_total
+            .fetch_add(1, Ordering::Relaxed);
+        error!(%err, "skipping replication cycle due to insufficient disk space");
+        return;
+    }
+
+    let lock_conn = match replication::try_acquire_osm2pgsql_lock(client).await {
+        Ok(Some(conn)) => conn,
+        Ok(None) => {
+            info!(
+                "osm2pgsql advisory lock held by another process (e.g. backfill); skipping replication tick"
+            );
+            return;
+        }
+        Err(err) => {
+            metrics
+                .replication_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(%err, "failed to acquire osm2pgsql advisory lock; skipping replication tick");
+            return;
+        }
+    };
+
+    let _ = maybe_switch_replication_server(client, osm_cfg, metrics, "pre-update").await;
+
+    metrics
+        .replication_runs_total
+        .fetch_add(1, Ordering::Relaxed);
+    let start = Instant::now();
+    let update_res = replication::run_replication_update(osm_cfg).await;
+    replication::release_osm2pgsql_lock(lock_conn).await;
+    match update_res {
+        Ok(()) => {
+            let ms = start.elapsed().as_millis() as u64;
+            metrics.last_diff_duration_ms.store(ms, Ordering::Relaxed);
+            info!(elapsed_ms = ms, "replication cycle complete");
+            if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref()
+                && let Ok((_, avail)) = replication::available_bytes(flatnodes)
+                && avail < 512 * 1024 * 1024
+            {
+                error!(
+                    avail_mb = avail / (1024 * 1024),
+                    "flatnodes free space fell below 512 MiB during replication cycle; verify recent geometries for missing nodes"
+                );
+            }
+            if let Some(caught_up) =
+                maybe_switch_replication_server(client, osm_cfg, metrics, "post-update").await
+            {
+                *replication_caught_up = caught_up;
+            }
+            if grid_enabled && *replication_caught_up {
+                execute_worker_delta_pass(client, metrics, grid_tick).await;
+            }
+        }
+        Err(err) => {
+            metrics
+                .replication_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                err = format!("{err:#}"),
+                "replication cycle failed; will retry on next tick"
+            );
+        }
+    }
+}
+
+async fn connect_ctl_db(database_url: Option<&str>) -> Result<PgPool> {
+    db::connect_with_retry(require_database_url(database_url)?, 30).await
+}
+
 async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlArgs) -> Result<()> {
     match ctl.command {
         CtlCommand::Status => {
-            let db_url = require_database_url(database_url.as_deref())?;
-            let pool = db::connect_with_retry(db_url, 30).await?;
-            status::print_status(&pool).await?;
+            status::print_status(&connect_ctl_db(database_url.as_deref()).await?).await?
         }
         CtlCommand::Query {
             sql,
@@ -400,8 +613,7 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             format,
         } => {
             let sql = query::resolve_sql_input(sql)?;
-            let db_url = require_database_url(database_url.as_deref())?;
-            let pool = db::connect_with_retry(db_url, 30).await?;
+            let pool = connect_ctl_db(database_url.as_deref()).await?;
             query::run_query(
                 &pool,
                 &query::QueryOpts {
@@ -414,8 +626,7 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             .await?;
         }
         CtlCommand::RefreshLowzoom { history } => {
-            let db_url = require_database_url(database_url.as_deref())?;
-            let client = db::connect_with_retry(db_url, 30).await?;
+            let client = connect_ctl_db(database_url.as_deref()).await?;
             let start = Instant::now();
             db::refresh_lowzoom(&client).await?;
             info!(
@@ -427,9 +638,8 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             }
         }
         CtlCommand::ComputeGrids => {
-            let db_url = require_database_url(database_url.as_deref())?;
-            let client = db::connect_with_retry(db_url, 30).await?;
-            let summary = grids::compute_and_store_grids(&client).await?;
+            let client = connect_ctl_db(database_url.as_deref()).await?;
+            let summary = grid::compute_and_store_grids(&client).await?;
             db::refresh_lowzoom(&client).await?;
             info!(
                 grids = summary.grids,
@@ -441,8 +651,7 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             );
         }
         CtlCommand::SolveDelta => {
-            let db_url = require_database_url(database_url.as_deref())?;
-            let client = db::connect_with_retry(db_url, 30).await?;
+            let client = connect_ctl_db(database_url.as_deref()).await?;
             match delta::try_run_delta_circuit_pass(&client).await? {
                 delta::DeltaCircuitOutcome::NothingDirty => {
                     info!("power_grid_dirty is empty; nothing to solve");
@@ -455,7 +664,7 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
                         reason,
                         "delta pass requested full solve; running compute-grids"
                     );
-                    let summary = grids::compute_and_store_grids(&client).await?;
+                    let summary = grid::compute_and_store_grids(&client).await?;
                     db::refresh_lowzoom(&client).await?;
                     info!(
                         grids = summary.grids,
@@ -477,8 +686,7 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             refresh_lowzoom,
             batch_size,
         } => {
-            let db_url = require_database_url(database_url.as_deref())?;
-            let client = db::connect_with_retry(db_url, 30).await?;
+            let client = connect_ctl_db(database_url.as_deref()).await?;
             if reconcile {
                 let res = history_sync::reconcile_from_live(&client, batch_size).await?;
                 info!(
@@ -508,10 +716,8 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             }
         }
         CtlCommand::ClusterHistory { table } => {
-            let db_url = require_database_url(database_url.as_deref())?;
-            let client = db::connect_with_retry(db_url, 30).await?;
-            let results = history_sync::cluster_history_tables(&client, table).await?;
-            for res in results {
+            let client = connect_ctl_db(database_url.as_deref()).await?;
+            for res in history_sync::cluster_history_tables(&client, table).await? {
                 info!(
                     table = res.table,
                     index = res.index,
@@ -528,21 +734,17 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             exact_tags,
             overpass_url,
             overpass_timeout_secs,
-            work_dir,
-            flatnodes_path,
+            osm,
             cache_mb,
-            processes,
-            min_flatnodes_free_mb,
-            min_scratch_free_mb,
             dry_run,
         } => {
             let (pool, db_url) = if dry_run {
                 (None, database_url.unwrap_or_default())
             } else {
                 let url = require_database_url(database_url.as_deref())?.to_owned();
-                let pool = db::connect_with_retry(&url, 30).await?;
-                (Some(pool), url)
+                (Some(db::connect_with_retry(&url, 30).await?), url)
             };
+            let osm_cfg = osm.to_config(db_url, flex_lua_path, cache_mb, 0);
             let opts = backfill::BackfillOpts {
                 tags,
                 overpass,
@@ -551,18 +753,11 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
                 exact_tags,
                 overpass_url,
                 overpass_timeout_secs,
-                work_dir,
+                work_dir: osm.work_dir,
                 dry_run,
-                min_flatnodes_free_mb,
-                min_scratch_free_mb,
-                osm_cfg: Osm2pgsqlConfig {
-                    database_url: db_url,
-                    flex_lua_path,
-                    flatnodes_path,
-                    cache_mb,
-                    processes,
-                    max_diff_size_mb: 0,
-                },
+                min_flatnodes_free_mb: osm.min_flatnodes_free_mb,
+                min_scratch_free_mb: osm.min_scratch_free_mb,
+                osm_cfg,
             };
             backfill::run_backfill(pool.as_ref(), &opts).await?;
         }
@@ -574,8 +769,7 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
             radius_km,
             max_cut,
         } => {
-            let db_url = require_database_url(database_url.as_deref())?;
-            let client = db::connect_with_retry(db_url, 30).await?;
+            let client = connect_ctl_db(database_url.as_deref()).await?;
             seams::trace_grid_seams(
                 &client,
                 seed_a.as_deref(),
@@ -593,33 +787,25 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
 
 pub async fn run(cli: CliArgs) -> Result<()> {
     match cli.command {
-        Command::History(history_args) => crate::history::run(history_args).await?,
+        Command::History(history_args) => {
+            crate::history::run(history_args, cli.database_url, cli.sql_dir).await?
+        }
         Command::Ctl(ctl_args) => run_ctl(cli.database_url, cli.flex_lua_path, ctl_args).await?,
         Command::Run {
             pbf_url,
             pbf_path,
-            work_dir,
-            flatnodes_path,
+            osm,
             cache_mb,
-            processes,
             max_diff_size_mb,
             replication_interval_secs,
             lowzoom_refresh_interval_secs,
             grid_refresh_interval_secs,
-            _grid_fast_debounce_secs,
-            _grid_fast_max_wait_secs,
-            _grid_fast_cooldown_secs,
             history_sync_interval_secs,
             history_lowzoom_refresh_interval_secs,
             disable_replication,
-            min_flatnodes_free_mb,
-            min_scratch_free_mb,
             metrics_addr,
         } => {
             let db_url = require_database_url(cli.database_url.as_deref())?.to_owned();
-            let scratch_dir = std::env::var_os("TMPDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| work_dir.clone());
             let metrics = Arc::new(Metrics::default());
             let metrics_server = Arc::clone(&metrics);
             tokio::spawn(async move {
@@ -631,123 +817,23 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             let client = db::connect_with_retry(&db_url, 60).await?;
             db::ensure_postgis(&client).await?;
 
-            let osm_cfg = Osm2pgsqlConfig {
-                database_url: db_url.clone(),
-                flex_lua_path: cli.flex_lua_path.clone(),
-                flatnodes_path,
+            let osm_cfg = osm.to_config(
+                db_url.clone(),
+                cli.flex_lua_path,
                 cache_mb,
-                processes,
                 max_diff_size_mb,
-            };
-
-            if !db::is_bootstrapped(&client).await? {
-                let filtered_osh = work_dir.join("power-history.osh.pbf");
-                let (effective_pbf, should_delete) = if !db::is_import_completed(&client).await? {
-                    info!("database not bootstrapped; starting initial bootstrap");
-                    if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref() {
-                        replication::ensure_disk_headroom(
-                            "flatnodes",
-                            flatnodes,
-                            min_flatnodes_free_mb,
-                        )?;
-                    }
-                    replication::ensure_disk_headroom(
-                        "scratch",
-                        &scratch_dir,
-                        min_scratch_free_mb,
-                    )?;
-                    db::drop_dependent_views(&client).await?;
-                    let (pbf, del) = match pbf_path {
-                        Some(path) => (path, false),
-                        None => {
-                            tokio::fs::create_dir_all(&work_dir).await?;
-                            let dest = work_dir.join("bootstrap.osm.pbf");
-                            if dest.exists() {
-                                info!(
-                                    path = %dest.display(),
-                                    "reusing previously downloaded bootstrap PBF"
-                                );
-                            } else {
-                                replication::download_pbf(&pbf_url, &dest).await?;
-                            }
-                            (dest, true)
-                        }
-                    };
-
-                    if replication::is_history_osm_file(&pbf).await? {
-                        info!(
-                            pbf = %pbf.display(),
-                            "detected full-history OSM input; bootstrapping both live and history tables"
-                        );
-                        tokio::fs::create_dir_all(&work_dir).await?;
-                        if !db::is_history_completed(&client).await? && !filtered_osh.exists() {
-                            let part_osh = work_dir.join("power-history.part.osh.pbf");
-                            let _ = tokio::fs::remove_file(&part_osh).await;
-                            let src = pbf.clone();
-                            let dst = part_osh.clone();
-                            tokio::task::spawn_blocking(move || {
-                                history_pipeline::run_osmium_filter(&src, &dst)
-                            })
-                            .await
-                            .context("osmium tags-filter task panicked")??;
-                            tokio::fs::rename(&part_osh, &filtered_osh)
-                                .await
-                                .with_context(|| {
-                                    format!("failed to finalize {}", filtered_osh.display())
-                                })?;
-                        }
-                        replication::run_initial_import_from_history(&osm_cfg, &pbf).await?;
-                        db::mark_import_completed(&client).await?;
-                        if del {
-                            let _ = tokio::fs::remove_file(&pbf).await;
-                        }
-                        // History PBFs do not carry `osmosis_replication_base_url`;
-                        // `init_replication` falls back to MINUTE_REPLICATION_SERVER using
-                        // `osm2pgsql_properties.current_timestamp` minus a 3-hour safety window.
-                        (None, false)
-                    } else {
-                        replication::run_initial_import(&osm_cfg, &pbf).await?;
-                        db::mark_import_completed(&client).await?;
-                        (Some(pbf), del)
-                    }
-                } else {
-                    info!("completed osm2pgsql import marker detected; resuming post-import setup");
-                    (pbf_path, false)
-                };
-
-                if !db::is_history_completed(&client).await? && filtered_osh.exists() {
-                    info!(
-                        osh = %filtered_osh.display(),
-                        "loading historical power archive from filtered .osh.pbf"
-                    );
-                    history_pipeline::run_build(&BuildOpts {
-                        input: Some(filtered_osh.clone()),
-                        input_url: String::new(),
-                        work_dir: work_dir.clone(),
-                        sql_dir: cli.sql_dir.clone(),
-                        database_url: db_url.clone(),
-                        filter: false,
-                        extract: ExtractOpts::default(),
-                    })
-                    .await?;
-                    let _ = tokio::fs::remove_file(&filtered_osh).await;
-                    db::mark_history_completed(&client).await?;
-                }
-
-                if !disable_replication {
-                    replication::init_replication(&osm_cfg, effective_pbf.as_deref()).await?;
-                }
-                if should_delete && let Some(pbf) = effective_pbf {
-                    let _ = tokio::fs::remove_file(&pbf).await;
-                }
-                db::apply_migrations(&client).await?;
-                db::apply_sql_dir(&client, &cli.sql_dir).await?;
-                db::mark_bootstrapped(&client).await?;
-            } else {
-                info!("completed bootstrap marker detected; skipping bootstrap");
-                db::apply_migrations(&client).await?;
-                db::apply_sql_dir(&client, &cli.sql_dir).await?;
-            }
+            );
+            run_bootstrap(
+                &client,
+                &db_url,
+                &cli.sql_dir,
+                &osm_cfg,
+                &osm,
+                &pbf_url,
+                pbf_path,
+                disable_replication,
+            )
+            .await?;
 
             if let Ok(pending) = history_sync::dirty_count(&client).await {
                 metrics
@@ -766,18 +852,17 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                 return Ok(());
             }
 
-            let mut repl_tick =
-                tokio::time::interval(Duration::from_secs(replication_interval_secs));
-            repl_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut lowzoom_tick =
-                tokio::time::interval(Duration::from_secs(lowzoom_refresh_interval_secs));
-            lowzoom_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            lowzoom_tick.tick().await; // skip immediate tick; SQL just created/populated the matview
+            let skip_interval = |secs: u64| {
+                let mut iv = tokio::time::interval(Duration::from_secs(secs.max(1)));
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                iv
+            };
+            let mut repl_tick = skip_interval(replication_interval_secs);
+            let mut lowzoom_tick = skip_interval(lowzoom_refresh_interval_secs);
+            lowzoom_tick.tick().await;
 
             let grid_enabled = grid_refresh_interval_secs > 0;
-            let mut grid_tick =
-                tokio::time::interval(Duration::from_secs(grid_refresh_interval_secs.max(1)));
-            grid_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut grid_tick = skip_interval(grid_refresh_interval_secs);
             if grid_enabled {
                 let existing_members: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM power_grid_membership")
@@ -785,22 +870,16 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         .await
                         .unwrap_or(0);
                 if existing_members > 0 {
-                    // Already populated; wait a full interval before recomputing.
                     grid_tick.tick().await;
                 }
             }
 
             let history_sync_enabled = history_sync_interval_secs > 0;
-            let mut history_sync_tick =
-                tokio::time::interval(Duration::from_secs(history_sync_interval_secs.max(1)));
-            history_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut history_sync_tick = skip_interval(history_sync_interval_secs);
 
             let history_lowzoom_enabled = history_lowzoom_refresh_interval_secs > 0;
-            let mut history_lowzoom_tick = tokio::time::interval(Duration::from_secs(
-                history_lowzoom_refresh_interval_secs.max(1),
-            ));
-            history_lowzoom_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            history_lowzoom_tick.tick().await; // wait one interval before first lowzoom refresh
+            let mut history_lowzoom_tick = skip_interval(history_lowzoom_refresh_interval_secs);
+            history_lowzoom_tick.tick().await;
 
             let mut replication_caught_up = match db::replication_state(&client).await {
                 Ok(Some(state)) => state.lag_seconds < replication::HOUR_CATCHUP_THRESHOLD_SECS,
@@ -814,7 +893,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
 
             loop {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
+                    _ = shutdown_signal() => {
                         info!("received shutdown signal; exiting");
                         break;
                     }
@@ -858,100 +937,16 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                         }
                     }
                     _ = repl_tick.tick() => {
-                        if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref()
-                            && let Err(err) = replication::ensure_disk_headroom(
-                                "flatnodes",
-                                flatnodes,
-                                min_flatnodes_free_mb,
-                            )
-                        {
-                            metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
-                            error!(%err, "skipping replication cycle due to insufficient flatnodes disk space");
-                            continue;
-                        }
-                        if let Err(err) = replication::ensure_disk_headroom(
-                            "scratch",
-                            &scratch_dir,
-                            min_scratch_free_mb,
-                        ) {
-                            metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
-                            error!(%err, "skipping replication cycle due to insufficient scratch disk space");
-                            continue;
-                        }
-
-                        let lock_conn = match replication::try_acquire_osm2pgsql_lock(&client).await {
-                            Ok(Some(conn)) => conn,
-                            Ok(None) => {
-                                info!("osm2pgsql advisory lock held by another process (e.g. backfill); skipping replication tick");
-                                continue;
-                            }
-                            Err(err) => {
-                                metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
-                                warn!(%err, "failed to acquire osm2pgsql advisory lock; skipping replication tick");
-                                continue;
-                            }
-                        };
-
-                        if let Ok(Some(state)) = db::replication_state(&client).await {
-                            metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
-                            if let Some(target_server) =
-                                replication::desired_replication_server(&state.base_url, state.lag_seconds)
-                                && let Err(err) = replication::switch_replication_server(
-                                    &osm_cfg,
-                                    target_server,
-                                    &state.timestamp,
-                                )
-                                .await
-                            {
-                                warn!(%err, %target_server, "failed to switch replication server; continuing with current server");
-                            }
-                        }
-
-                        metrics.replication_runs_total.fetch_add(1, Ordering::Relaxed);
-                        let start = Instant::now();
-                        let update_res = replication::run_replication_update(&osm_cfg).await;
-                        replication::release_osm2pgsql_lock(lock_conn).await;
-                        match update_res {
-                            Ok(()) => {
-                                let ms = start.elapsed().as_millis() as u64;
-                                metrics.last_diff_duration_ms.store(ms, Ordering::Relaxed);
-                                info!(elapsed_ms = ms, "replication cycle complete");
-                                if let Some(flatnodes) = osm_cfg.flatnodes_path.as_deref()
-                                    && let Ok((_, avail)) = replication::available_bytes(flatnodes)
-                                    && avail < 512 * 1024 * 1024
-                                {
-                                    error!(
-                                        avail_mb = avail / (1024 * 1024),
-                                        "flatnodes free space fell below 512 MiB during replication cycle; verify recent geometries for missing nodes"
-                                    );
-                                }
-                                if let Ok(Some(state)) = db::replication_state(&client).await {
-                                    metrics.replication_lag_seconds.store(state.lag_seconds, Ordering::Relaxed);
-                                    replication_caught_up = state.lag_seconds
-                                        < replication::HOUR_CATCHUP_THRESHOLD_SECS;
-                                    if let Some(target_server) = replication::desired_replication_server(
-                                        &state.base_url,
-                                        state.lag_seconds,
-                                    ) && let Err(err) = replication::switch_replication_server(
-                                        &osm_cfg,
-                                        target_server,
-                                        &state.timestamp,
-                                    )
-                                    .await
-                                    {
-                                        warn!(%err, %target_server, "failed to switch replication server after catch-up");
-                                    }
-                                }
-                                if grid_enabled && replication_caught_up {
-                                    execute_worker_delta_pass(&client, &metrics, &mut grid_tick)
-                                        .await;
-                                }
-                            }
-                            Err(err) => {
-                                metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
-                                warn!(err = format!("{err:#}"), "replication cycle failed; will retry on next tick");
-                            }
-                        }
+                        run_replication_tick(
+                            &client,
+                            &osm_cfg,
+                            &osm,
+                            &metrics,
+                            grid_enabled,
+                            &mut grid_tick,
+                            &mut replication_caught_up,
+                        )
+                        .await;
                     }
                     _ = lowzoom_tick.tick() => {
                         let start = Instant::now();
@@ -1100,21 +1095,28 @@ mod tests {
     }
 
     #[test]
-    fn parses_backfill_and_legacy_run_flags() {
-        let legacy_run = Cli::try_parse_from([
+    fn parses_backfill_and_global_flags() {
+        let history_build = Cli::try_parse_from([
             "powermap-worker",
+            "history",
+            "build",
             "--database-url",
             "postgres://u:p@h/db",
-            "run",
-            "--grid-fast-debounce-secs",
-            "60",
-            "--grid-fast-max-wait-secs",
-            "300",
-            "--grid-fast-cooldown-secs",
-            "0",
+            "--sql-dir",
+            "/custom/sql",
         ])
         .unwrap();
-        assert!(matches!(legacy_run.args.command, Command::Run { .. }));
+        assert_eq!(
+            history_build.args.database_url.as_deref(),
+            Some("postgres://u:p@h/db")
+        );
+        assert_eq!(history_build.args.sql_dir, PathBuf::from("/custom/sql"));
+        assert!(matches!(
+            history_build.args.command,
+            Command::History(crate::history::CliArgs {
+                command: crate::history::Command::Build { .. }
+            })
+        ));
 
         let backfill_cli = Cli::try_parse_from([
             "powermap-worker",
