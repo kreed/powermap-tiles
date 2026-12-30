@@ -217,6 +217,16 @@ fn detect_mapped_circuit_interior_barrier(
     None
 }
 
+type SubKey = (char, i64);
+type BoundarySplit = (i64, SubKey);
+
+struct OpenRun {
+    start: usize,
+    geom_start: usize,
+    sub: Option<SubKey>,
+    bnds: Vec<BoundarySplit>,
+}
+
 struct Stage1Ctx<'a> {
     lines: &'a [LineInput],
     blocked_nodes: &'a HashMap<i64, BarrierKind>,
@@ -246,6 +256,7 @@ struct Stage1Ctx<'a> {
     runs: Vec<WayRun>,
     line_runs: Vec<(usize, usize)>,
     line_run_range: Vec<(usize, usize)>,
+    run_boundary_splits: HashMap<usize, Vec<BoundarySplit>>,
     sub_terminal_nodes: HashSet<i64>,
     way_end_subs: HashMap<(usize, bool), Vec<usize>>,
     fine_sub_runs: HashMap<(char, i64), Vec<usize>>,
@@ -306,6 +317,7 @@ impl<'a> Stage1Ctx<'a> {
             runs: Vec::new(),
             line_runs: Vec::new(),
             line_run_range: vec![(0, 0); n],
+            run_boundary_splits: HashMap::new(),
             sub_terminal_nodes: HashSet::new(),
             way_end_subs: HashMap::new(),
             fine_sub_runs: HashMap::new(),
@@ -319,6 +331,21 @@ impl<'a> Stage1Ctx<'a> {
             open_circuit_ways: 0,
             circuit_partitioned_nodes: 0,
         }
+    }
+
+    fn run_length_km(&self, ridx: usize) -> f64 {
+        let r = &self.runs[ridx];
+        let l = &self.lines[r.line_idx];
+        let (rs, re) = self.line_run_range[r.line_idx];
+        if re - rs <= 1 {
+            return l.length_km;
+        }
+        let total_segs = l.nodes.len().saturating_sub(1);
+        if total_segs == 0 {
+            return l.length_km / (re - rs).max(1) as f64;
+        }
+        let run_segs = r.geom_end.saturating_sub(r.geom_start);
+        l.length_km * (run_segs as f64 / total_segs as f64)
     }
 
     fn push_edge(
@@ -586,9 +613,23 @@ impl<'a> Stage1Ctx<'a> {
         }
     }
 
-    /// Pass 2: Split unmapped AC and DC ways at interior blocked nodes into runs
-    /// and index substation terminal nodes.
+    /// Pass 2: Split unmapped AC and DC ways at interior blocked nodes (and at
+    /// `Detailed` substation boundaries for unsplit lines carrying internal
+    /// substation topology) into runs, and index substation terminal nodes.
     fn split_unmapped_ways(&mut self) {
+        let mut node_way_count: HashMap<i64, usize> = HashMap::new();
+        for l in self.lines {
+            if l.is_dc {
+                continue;
+            }
+            let mut seen_in_way: HashSet<i64> = HashSet::with_capacity(l.nodes.len());
+            for &nid in &l.nodes {
+                if !self.crossing_nodes.contains(&nid) && seen_in_way.insert(nid) {
+                    *node_way_count.entry(nid).or_insert(0) += 1;
+                }
+            }
+        }
+
         for (idx, l) in self.lines.iter().enumerate() {
             if !self.line_active_mapped[idx].is_empty()
                 || !self.line_active_dc_mapped[idx].is_empty()
@@ -618,36 +659,193 @@ impl<'a> Stage1Ctx<'a> {
                 }
             };
 
+            let qualified_spans: Vec<SubstationBoundarySpan> =
+                if !l.is_dc && l.in_substation.is_none() && !l.sub_spans.is_empty() {
+                    l.sub_spans
+                        .iter()
+                        .copied()
+                        .filter(|span| {
+                            if span.end_idx <= span.start_idx
+                                || (span.start_idx == 0 && span.end_idx + 1 >= l.nodes.len())
+                            {
+                                return false;
+                            }
+                            if span.has_interior_equip {
+                                return true;
+                            }
+                            let lo = span.start_idx.max(1);
+                            let hi = span.end_idx.min(l.nodes.len().saturating_sub(2));
+                            if lo > hi {
+                                return false;
+                            }
+                            (lo..=hi).any(|pos| {
+                                let nid = l.nodes[pos];
+                                node_way_count.get(&nid).copied().unwrap_or(0) > 1
+                                    || self.blocked_nodes.contains_key(&nid)
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+            let node_sub_at = |pos: usize| -> Option<(char, i64)> {
+                if l.in_substation.is_some() {
+                    return l.in_substation;
+                }
+                qualified_spans
+                    .iter()
+                    .find(|s| pos >= s.start_idx && pos <= s.end_idx)
+                    .map(|s| s.sub_key)
+            };
+
+            type RawRun = (
+                usize,
+                usize,
+                usize,
+                usize,
+                bool,
+                bool,
+                Option<SubKey>,
+                Vec<BoundarySplit>,
+            );
+
             let run_range_start = self.line_runs.len();
-            let mut raw_runs: Vec<(usize, usize, bool, bool)> = Vec::new();
+            let mut raw_runs: Vec<RawRun> = Vec::new();
             if l.nodes.is_empty() {
-                raw_runs.push((0, 0, true, true));
+                raw_runs.push((0, 0, 0, 0, true, true, l.in_substation, Vec::new()));
             } else {
-                let mut run_start: Option<usize> = None;
+                let mut cur: Option<OpenRun> = None;
+                let mut pending_geom_start: Option<usize> = None;
+
                 for (pos, &nid) in l.nodes.iter().enumerate() {
                     if is_barrier_for_line(&nid) {
-                        if let Some(start) = run_start.take() {
-                            raw_runs.push((start, pos, start == 0, false));
+                        if let Some(open) = cur.take() {
+                            raw_runs.push((
+                                open.start,
+                                pos,
+                                open.geom_start,
+                                pos,
+                                open.start == 0,
+                                false,
+                                open.sub,
+                                open.bnds,
+                            ));
                         }
-                    } else if run_start.is_none() {
-                        run_start = Some(pos);
+                        pending_geom_start = Some(pos);
+                        continue;
+                    }
+                    let pos_sub = node_sub_at(pos);
+                    match cur {
+                        None => {
+                            let gs = pending_geom_start.take().unwrap_or(pos);
+                            cur = Some(OpenRun {
+                                start: pos,
+                                geom_start: gs,
+                                sub: pos_sub,
+                                bnds: Vec::new(),
+                            });
+                        }
+                        Some(mut open) if open.sub != pos_sub => match (open.sub, pos_sub) {
+                            (None, Some(sub_key)) => {
+                                open.bnds.push((nid, sub_key));
+                                raw_runs.push((
+                                    open.start,
+                                    pos + 1,
+                                    open.geom_start,
+                                    pos,
+                                    open.start == 0,
+                                    false,
+                                    None,
+                                    open.bnds,
+                                ));
+                                cur = Some(OpenRun {
+                                    start: pos,
+                                    geom_start: pos,
+                                    sub: Some(sub_key),
+                                    bnds: vec![(nid, sub_key)],
+                                });
+                            }
+                            (Some(sub_key), None) => {
+                                let bpos = pos - 1;
+                                let bnid = l.nodes[bpos];
+                                open.bnds.push((bnid, sub_key));
+                                raw_runs.push((
+                                    open.start,
+                                    pos,
+                                    open.geom_start,
+                                    bpos,
+                                    open.start == 0,
+                                    false,
+                                    Some(sub_key),
+                                    open.bnds,
+                                ));
+                                cur = Some(OpenRun {
+                                    start: bpos,
+                                    geom_start: bpos,
+                                    sub: None,
+                                    bnds: vec![(bnid, sub_key)],
+                                });
+                            }
+                            (Some(sub_a), Some(sub_b)) => {
+                                raw_runs.push((
+                                    open.start,
+                                    pos + 1,
+                                    open.geom_start,
+                                    pos,
+                                    open.start == 0,
+                                    false,
+                                    Some(sub_a),
+                                    open.bnds,
+                                ));
+                                cur = Some(OpenRun {
+                                    start: pos,
+                                    geom_start: pos,
+                                    sub: Some(sub_b),
+                                    bnds: Vec::new(),
+                                });
+                            }
+                            (None, None) => unreachable!(),
+                        },
+                        Some(open) => {
+                            cur = Some(open);
+                        }
                     }
                 }
-                if let Some(start) = run_start {
-                    raw_runs.push((start, l.nodes.len(), start == 0, true));
+                if let Some(open) = cur {
+                    raw_runs.push((
+                        open.start,
+                        l.nodes.len(),
+                        open.geom_start,
+                        l.nodes.len() - 1,
+                        open.start == 0,
+                        true,
+                        open.sub,
+                        open.bnds,
+                    ));
                 }
             }
 
-            for (local_run_idx, (start, end, is_start, is_end)) in raw_runs.into_iter().enumerate()
+            for (
+                local_run_idx,
+                (start, end, geom_start, geom_end, is_start, is_end, in_sub, bnds),
+            ) in raw_runs.into_iter().enumerate()
             {
-                self.line_runs.push((start, end));
+                let global_idx = self.runs.len();
+                if !bnds.is_empty() {
+                    self.run_boundary_splits.insert(global_idx, bnds);
+                }
+                self.line_runs.push((geom_start, geom_end));
                 self.runs.push(WayRun {
                     line_idx: idx,
                     run_idx: local_run_idx,
                     start,
                     end,
+                    geom_start,
+                    geom_end,
                     is_start,
                     is_end,
+                    in_substation: in_sub,
                     circuit_id: None,
                 });
             }
@@ -690,7 +888,7 @@ impl<'a> Stage1Ctx<'a> {
     /// finely mapped substations.
     fn synthesize_fine_substation_buses(&mut self) {
         for (run_global_idx, r) in self.runs.iter().enumerate() {
-            if let Some(sub_key) = self.lines[r.line_idx].in_substation {
+            if let Some(sub_key) = r.in_substation {
                 self.fine_sub_runs
                     .entry(sub_key)
                     .or_default()
@@ -797,24 +995,39 @@ impl<'a> Stage1Ctx<'a> {
                 let mut freqs = Vec::with_capacity(rlist.len());
                 let mut freq_raw: Option<String> = None;
                 let mut island_voltages = Vec::new();
+                let mut anomalies: Vec<CircuitAnomaly> = Vec::new();
+                let mut seen_anom_nodes: HashSet<i64> = HashSet::new();
 
                 for &ridx in &rlist {
                     self.runs[ridx].circuit_id = Some(cid);
                     let li = self.runs[ridx].line_idx;
                     let l = &self.lines[li];
-                    let total_runs = self.line_run_range[li].1 - self.line_run_range[li].0;
-                    length_km += l.length_km / total_runs.max(1) as f64;
+                    length_km += self.run_length_km(ridx);
                     push_line_voltages(&mut island_voltages, l);
-                    merge_bbox(&mut bbox, l.bbox);
+                    if l.in_substation.is_some() {
+                        merge_bbox(&mut bbox, l.bbox);
+                    }
                     way_ids_set.push(l.osm_id);
                     way_runs_list.push((li, self.runs[ridx].run_idx));
                     freqs.push(l.freq);
                     if freq_raw.is_none() {
                         freq_raw = l.frequency_raw.clone();
                     }
+                    if let Some(bnds) = self.run_boundary_splits.get(&ridx) {
+                        for &(bnid, _) in bnds {
+                            if seen_anom_nodes.insert(bnid) {
+                                anomalies.push(CircuitAnomaly {
+                                    node_id: bnid,
+                                    kind: AnomalyKind::UnsplitSubstationLine,
+                                    incident_ways: vec![l.osm_id],
+                                });
+                            }
+                        }
+                    }
                 }
                 way_ids_set.sort_unstable();
                 way_ids_set.dedup();
+                anomalies.sort_unstable_by_key(|a| a.node_id);
 
                 let (eff_freq, _) = merge_freq(freqs);
                 let max_voltage = island_max_v.or(sub.max_voltage);
@@ -852,7 +1065,7 @@ impl<'a> Stage1Ctx<'a> {
                     anchor_is_split,
                     way_ids: way_ids_set,
                     way_runs: way_runs_list,
-                    anomalies: Vec::new(),
+                    anomalies,
                 });
                 self.circuit_id_to_idx.insert(cid, cidx);
                 self.members.push(SolvedCircuitMember {
@@ -873,7 +1086,7 @@ impl<'a> Stage1Ctx<'a> {
             .filter(|&ri| {
                 self.runs[ri].circuit_id.is_none()
                     && !self.lines[self.runs[ri].line_idx].is_dc
-                    && self.lines[self.runs[ri].line_idx].in_substation.is_none()
+                    && self.runs[ri].in_substation.is_none()
             })
             .collect();
         if ext_run_indices.is_empty() {
@@ -981,13 +1194,14 @@ impl<'a> Stage1Ctx<'a> {
             let mut freqs = Vec::with_capacity(rlist.len());
             let mut freq_raw: Option<String> = None;
             let mut touched_sub_indices = Vec::new();
+            let mut anomalies = anomalies_by_root.remove(&root).unwrap_or_default();
+            let mut seen_anom_nodes: HashSet<i64> = anomalies.iter().map(|a| a.node_id).collect();
 
             for &ridx in &rlist {
                 self.runs[ridx].circuit_id = Some(cid);
                 let li = self.runs[ridx].line_idx;
                 let l = &self.lines[li];
-                let total_runs = self.line_run_range[li].1 - self.line_run_range[li].0;
-                length_km += l.length_km / total_runs.max(1) as f64;
+                length_km += self.run_length_km(ridx);
                 max_voltage = match (max_voltage, l.max_voltage) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
@@ -1013,11 +1227,26 @@ impl<'a> Stage1Ctx<'a> {
                 {
                     touched_sub_indices.extend(slist.iter().copied());
                 }
+                if let Some(bnds) = self.run_boundary_splits.get(&ridx) {
+                    for &(bnid, sub_key) in bnds {
+                        if let Some(&sidx) = self.sub_by_key.get(&sub_key) {
+                            touched_sub_indices.push(sidx);
+                        }
+                        if seen_anom_nodes.insert(bnid) {
+                            anomalies.push(CircuitAnomaly {
+                                node_id: bnid,
+                                kind: AnomalyKind::UnsplitSubstationLine,
+                                incident_ways: vec![l.osm_id],
+                            });
+                        }
+                    }
+                }
             }
             way_ids_set.sort_unstable();
             way_ids_set.dedup();
             touched_sub_indices.sort_unstable();
             touched_sub_indices.dedup();
+            anomalies.sort_unstable_by_key(|a| a.node_id);
 
             let mut sub_names = Vec::new();
             for sidx in &touched_sub_indices {
@@ -1044,7 +1273,6 @@ impl<'a> Stage1Ctx<'a> {
             let anchor_is_split = (self.line_run_range[anchor_line_idx].1
                 - self.line_run_range[anchor_line_idx].0)
                 > 1;
-            let anomalies = anomalies_by_root.remove(&root).unwrap_or_default();
 
             let cidx = self.circuits.len();
             self.circuits.push(SolvedCircuit {
@@ -1188,8 +1416,7 @@ impl<'a> Stage1Ctx<'a> {
                 self.runs[ridx].circuit_id = Some(cid);
                 let li = self.runs[ridx].line_idx;
                 let l = &self.lines[li];
-                let total_runs = self.line_run_range[li].1 - self.line_run_range[li].0;
-                length_km += l.length_km / total_runs.max(1) as f64;
+                length_km += self.run_length_km(ridx);
                 max_voltage = match (max_voltage, l.max_voltage) {
                     (Some(a), Some(b)) => Some(a.max(b)),
                     (a, b) => a.or(b),
@@ -2303,6 +2530,11 @@ impl<'a> Stage1Ctx<'a> {
             }
         }
 
+        let lines = self.lines;
+        let runs = &self.runs;
+        let line_run_range = &self.line_run_range;
+        let way_to_idx = &self.way_to_idx;
+
         for c in &mut self.circuits {
             let counts = if c.is_active_ac() {
                 &mapped_ac_count
@@ -2315,23 +2547,33 @@ impl<'a> Stage1Ctx<'a> {
 
             let eff = if !c.way_runs.is_empty() {
                 // Disjoint unmapped way runs never overlap across circuits; each run
-                // contributes its exact fractional slice `length_km / total_runs`.
+                // contributes its vertex-weighted fractional slice of `length_km`.
                 c.way_runs
                     .iter()
-                    .map(|&(li, _)| {
-                        let l = &self.lines[li];
-                        let total_runs =
-                            (self.line_run_range[li].1 - self.line_run_range[li].0).max(1) as f64;
-                        l.length_km / total_runs
+                    .map(|&(li, run_idx)| {
+                        let (rs, re) = line_run_range[li];
+                        let l = &lines[li];
+                        if re - rs <= 1 {
+                            return l.length_km;
+                        }
+                        let ridx = rs + run_idx;
+                        let total_segs = l.nodes.len().saturating_sub(1);
+                        if ridx < runs.len() && total_segs > 0 {
+                            let run_segs =
+                                runs[ridx].geom_end.saturating_sub(runs[ridx].geom_start);
+                            l.length_km * (run_segs as f64 / total_segs as f64)
+                        } else {
+                            l.length_km / (re - rs).max(1) as f64
+                        }
                     })
                     .sum()
             } else if !c.way_ids.is_empty() {
                 c.way_ids
                     .iter()
-                    .filter_map(|wid| self.way_to_idx.get(wid).map(|&li| (wid, li)))
+                    .filter_map(|wid| way_to_idx.get(wid).map(|&li| (wid, li)))
                     .map(|(wid, li)| {
                         let mult = f64::from((*counts.get(wid).unwrap_or(&1)).max(1));
-                        self.lines[li].length_km / mult
+                        lines[li].length_km / mult
                     })
                     .sum()
             } else {
@@ -2455,6 +2697,7 @@ mod tests {
             bbox: [-97.8, 30.6, -97.6, 30.7],
             nodes: nodes.to_vec(),
             in_substation: None,
+            sub_spans: Vec::new(),
         }
     }
 
@@ -3046,6 +3289,143 @@ mod tests {
                 .any(|a| a.node_id == 600 && a.kind == AnomalyKind::VoltageMismatch),
             "disjoint 287 kV / 230 kV junction 600 must still be flagged as VoltageMismatch, got {:?}",
             syn.anomalies
+        );
+    }
+
+    #[test]
+    fn unsplit_line_entering_detailed_substation_splits_and_emits_qa_anomaly() {
+        let sub_key = ('W', 51799304);
+        // W101: unsplit incoming 230 kV line with 2 outside nodes (1, 2) and 4 inside nodes
+        // (3, 4, 5, 6), branching at interior inside node 4 to covered bay W102.
+        let mut unsplit = make_line(101, Some(230_000), &[1, 2, 3, 4, 5, 6]);
+        unsplit.length_km = 10.0;
+        unsplit.sub_spans = vec![SubstationBoundarySpan {
+            sub_key,
+            start_idx: 2,
+            end_idx: 5,
+            has_interior_equip: true,
+        }];
+
+        // W102: short covered internal bay touching W101 at interior node 4 (previously
+        // orphaned as a separate bus section when W101 was left external).
+        let mut covered_bay = make_line(102, Some(230_000), &[4, 7]);
+        covered_bay.in_substation = Some(sub_key);
+
+        // W103: normal incoming line with portal (node 11) + busbar tap (node 7) inside
+        // polygon, zero interior branches/equipment -> must NOT split or flag an anomaly.
+        let mut normal_in = make_line(103, Some(230_000), &[10, 11, 7]);
+        normal_in.sub_spans = vec![SubstationBoundarySpan {
+            sub_key,
+            start_idx: 1,
+            end_idx: 2,
+            has_interior_equip: false,
+        }];
+
+        // W104: flyover crossing polygon with 2 inside nodes (21, 22) and zero branches/equip
+        // -> must NOT split or attach to substation.
+        let mut flyover = make_line(104, Some(230_000), &[20, 21, 22, 23]);
+        flyover.sub_spans = vec![SubstationBoundarySpan {
+            sub_key,
+            start_idx: 1,
+            end_idx: 2,
+            has_interior_equip: false,
+        }];
+
+        let sub = SubstationInput {
+            osm_type: 'W',
+            osm_id: 51799304,
+            name: Some("Ross Substation".to_owned()),
+            max_voltage: Some(230_000),
+            voltage_pretty: Some("230 kV".to_owned()),
+            lat: 45.66,
+            lon: -122.66,
+            bbox: [-122.67, 45.65, -122.65, 45.67],
+            role: SubstationRole::Standard,
+            detail: SubstationDetail::Detailed,
+            has_internal_wiring: true,
+            has_barriers: false,
+            inferred_converter: false,
+            way_ends: vec![(101, Some(false)), (103, Some(false))],
+        };
+
+        let out = solve_circuits(
+            &[unsplit, covered_bay, normal_in, flyover],
+            &HashMap::new(),
+            &HashSet::new(),
+            &[sub],
+            &[],
+        );
+
+        // W101 must split into 2 contiguous runs: [0..=2] (external) and [2..=5] (internal).
+        let (rs, re) = out.line_run_range[0];
+        assert_eq!(re - rs, 2);
+        assert_eq!(&out.line_runs[rs..re], &[(0, 2), (2, 5)]);
+
+        // Ross must have 1 single unified fine section containing W101's inside run + W102.
+        let sections: Vec<&SolvedCircuit> = out
+            .circuits
+            .iter()
+            .filter(|c| c.kind == SolvedCircuitKind::SyntheticBusFine)
+            .collect();
+        assert_eq!(
+            sections.len(),
+            1,
+            "W101 inside + W102 must merge into 1 section"
+        );
+        assert!(
+            sections[0]
+                .anomalies
+                .iter()
+                .any(|a| a.node_id == 3 && a.kind == AnomalyKind::UnsplitSubstationLine),
+            "substation section must carry UnsplitSubstationLine QA anomaly at boundary node 3"
+        );
+
+        // External run of W101 must be a SyntheticCircuit linked to Ross with boundary anomaly.
+        let ext_cid = out.run_circuits[rs].expect("external run circuit");
+        let ext_c = out
+            .circuits
+            .iter()
+            .find(|c| c.circuit_id == ext_cid)
+            .unwrap();
+        assert_eq!(ext_c.kind, SolvedCircuitKind::SyntheticCircuit);
+        assert!(
+            ext_c
+                .substation_names
+                .contains(&"Ross Substation".to_owned())
+        );
+        assert!(
+            ext_c
+                .anomalies
+                .iter()
+                .any(|a| a.node_id == 3 && a.kind == AnomalyKind::UnsplitSubstationLine),
+            "external link must carry UnsplitSubstationLine QA anomaly at boundary node 3"
+        );
+
+        // Normal incoming line W103 and flyover W104 must NOT split and carry NO anomalies.
+        assert_eq!(out.line_run_range[2].1 - out.line_run_range[2].0, 1);
+        assert_eq!(out.line_run_range[3].1 - out.line_run_range[3].0, 1);
+        let normal_cid = out.run_circuits[out.line_run_range[2].0].unwrap();
+        let flyover_cid = out.run_circuits[out.line_run_range[3].0].unwrap();
+        assert_ne!(
+            normal_cid, ext_cid,
+            "W101 and W103 must be separate external links"
+        );
+        assert_ne!(flyover_cid, ext_cid);
+        assert!(
+            out.circuits
+                .iter()
+                .find(|c| c.circuit_id == normal_cid)
+                .unwrap()
+                .anomalies
+                .is_empty()
+        );
+        assert!(
+            out.circuits
+                .iter()
+                .find(|c| c.circuit_id == flyover_cid)
+                .unwrap()
+                .anomalies
+                .is_empty()
         );
     }
 }

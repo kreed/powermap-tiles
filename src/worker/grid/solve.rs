@@ -292,9 +292,9 @@ pub(crate) fn partition_split_way(
     let mut raw: Vec<(usize, usize, Vec<String>, Option<i64>)> = Vec::with_capacity(runs.len() + 2);
     let mut cursor = 0usize;
 
-    for ((&(s, e), grids), &cid) in runs.iter().zip(run_grids.iter()).zip(run_circuits.iter()) {
-        let left = s.saturating_sub(1);
-        let right = e.min(last_idx);
+    for ((&(gs, ge), grids), &cid) in runs.iter().zip(run_grids.iter()).zip(run_circuits.iter()) {
+        let left = gs.min(last_idx);
+        let right = ge.min(last_idx);
         if left > cursor {
             raw.push((cursor, left, Vec::new(), None));
         }
@@ -995,6 +995,7 @@ mod tests {
             bbox: [lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05],
             nodes: nodes.to_vec(),
             in_substation: None,
+            sub_spans: Vec::new(),
         }
     }
 

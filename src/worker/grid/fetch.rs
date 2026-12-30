@@ -5,7 +5,7 @@ use sqlx::{AssertSqlSafe, Row};
 
 use super::circuits::{
     BarrierKind, LineInput, MappedCircuitInput, MappedRelationKind, NonBridgingReason,
-    SubstationDetail, SubstationInput, SubstationRole,
+    SubstationBoundarySpan, SubstationDetail, SubstationInput, SubstationRole,
 };
 use super::seeds::{CORE_MIN_VOLTAGE, LineFreq, classify_frequency};
 
@@ -790,6 +790,7 @@ async fn fetch_lines(
         .context("fetching AC/DC bulk and fine-substation internal lines")?;
 
     let mut lines = Vec::with_capacity(line_rows.len());
+    let mut way_idx_by_id: HashMap<i64, usize> = HashMap::with_capacity(line_rows.len());
     for r in line_rows {
         let freq_raw: Option<String> = r.get("frequency");
         let freq = classify_frequency(freq_raw.as_deref());
@@ -810,8 +811,10 @@ async fn fetch_lines(
                 _ => None,
             }
         };
+        let osm_id: i64 = r.get("osm_id");
+        way_idx_by_id.insert(osm_id, lines.len());
         lines.push(LineInput {
-            osm_id: r.get("osm_id"),
+            osm_id,
             voltages: r.get::<Option<Vec<i32>>, _>("voltages").unwrap_or_default(),
             max_voltage: r.get("max_voltage"),
             voltage_pretty: r.get("voltage_pretty"),
@@ -833,8 +836,132 @@ async fn fetch_lines(
             ],
             nodes: r.get::<Option<Vec<i64>>, _>("nodes").unwrap_or_default(),
             in_substation,
+            sub_spans: Vec::new(),
         });
     }
+
+    if has_slim_ways && !lines.is_empty() {
+        let span_sql = format!(
+            "WITH candidates AS (
+                 SELECT l.osm_id, f.osm_type::text AS sub_type, f.osm_id AS sub_id,
+                        l.geom, f.geom AS sub_geom,
+                        ST_NPoints(l.geom) AS npts,
+                        ST_Covers(f.geom, ST_StartPoint(l.geom)) AS start_in,
+                        ST_Covers(f.geom, ST_EndPoint(l.geom)) AS end_in
+                 FROM tmp_fine_subs f
+                 JOIN power_line l
+                   ON l.kind IN ('line', 'cable')
+                  AND NOT l.is_dc AND NOT l.disused AND NOT l.construction
+                  AND l.max_voltage >= $1
+                  AND COALESCE(l.line_subtype, '') NOT IN ('busbar', 'bay')
+                  AND ST_Intersects(f.geom, l.geom)
+                  AND NOT ST_Covers(f.geom, l.geom)
+                 {way_scope_join}
+                 WHERE NOT (
+                     ST_Covers(f.geom, ST_StartPoint(l.geom))
+                     AND ST_Covers(f.geom, ST_EndPoint(l.geom))
+                     AND ST_Covers(f.hull_geom, l.geom)
+                 )
+                   AND (
+                       (ST_Covers(f.geom, ST_StartPoint(l.geom)) AND ST_NPoints(l.geom) >= 3 AND ST_Covers(f.geom, ST_PointN(l.geom, 2)))
+                       OR (ST_Covers(f.geom, ST_EndPoint(l.geom)) AND ST_NPoints(l.geom) >= 3 AND ST_Covers(f.geom, ST_PointN(l.geom, ST_NPoints(l.geom) - 1)))
+                       OR (NOT ST_Covers(f.geom, ST_StartPoint(l.geom)) AND NOT ST_Covers(f.geom, ST_EndPoint(l.geom)))
+                   )
+             ),
+             spans AS (
+                 SELECT c.osm_id, c.sub_type, c.sub_id, c.npts, c.sub_geom,
+                        CASE
+                            WHEN c.start_in THEN 1
+                            WHEN c.end_in THEN COALESCE(
+                                (SELECT g + 1 FROM generate_series(c.npts - 1, 1, -1) AS g
+                                 WHERE NOT ST_Covers(c.sub_geom, ST_PointN(c.geom, g))
+                                 LIMIT 1),
+                                1
+                            )
+                            ELSE (SELECT min((dp).path[1]) FROM ST_DumpPoints(c.geom) AS dp
+                                  WHERE (dp).geom && c.sub_geom AND ST_Covers(c.sub_geom, (dp).geom))
+                        END AS first_in,
+                        CASE
+                            WHEN c.start_in THEN COALESCE(
+                                (SELECT g - 1 FROM generate_series(2, c.npts) AS g
+                                 WHERE NOT ST_Covers(c.sub_geom, ST_PointN(c.geom, g))
+                                 LIMIT 1),
+                                c.npts
+                            )
+                            WHEN c.end_in THEN c.npts
+                            ELSE (SELECT max((dp).path[1]) FROM ST_DumpPoints(c.geom) AS dp
+                                  WHERE (dp).geom && c.sub_geom AND ST_Covers(c.sub_geom, (dp).geom))
+                        END AS last_in
+                 FROM candidates c
+             )
+             SELECT s.osm_id, s.sub_type, s.sub_id, s.first_in, s.last_in,
+                    EXISTS (
+                        SELECT 1
+                        FROM power_point pt
+                        WHERE pt.osm_type = 'N'
+                          AND pt.kind IN ('switch', 'transformer', 'compensator')
+                          AND NOT pt.disused AND NOT pt.construction
+                          AND pt.geom && s.sub_geom
+                          AND pt.osm_id = ANY(w.nodes[GREATEST(s.first_in, 2):LEAST(s.last_in, s.npts - 1)])
+                    ) AS has_interior_equip
+             FROM spans s
+             JOIN planet_osm_ways w ON w.id = s.osm_id
+             WHERE s.first_in IS NOT NULL
+               AND s.last_in IS NOT NULL
+               AND s.last_in > s.first_in
+               AND NOT (s.first_in = 1 AND s.last_in >= s.npts)"
+        );
+        let span_rows = sqlx::query(AssertSqlSafe(span_sql))
+            .bind(CORE_MIN_VOLTAGE)
+            .fetch_all(&mut **conn)
+            .await
+            .context("fetching detailed substation boundary spans for unsplit lines")?;
+        for r in span_rows {
+            let osm_id: i64 = r.get("osm_id");
+            let Some(&li) = way_idx_by_id.get(&osm_id) else {
+                continue;
+            };
+            if lines[li].in_substation.is_some() || lines[li].is_dc || lines[li].nodes.len() < 3 {
+                continue;
+            }
+            let sub_type_str: String = r.get("sub_type");
+            let Some(sub_type) = sub_type_str.chars().next() else {
+                continue;
+            };
+            let sub_id: i64 = r.get("sub_id");
+            let first_in: i32 = r.get("first_in");
+            let last_in: i32 = r.get("last_in");
+            let has_interior_equip: bool = r.get("has_interior_equip");
+            let start_idx = (first_in.max(1) as usize) - 1;
+            let end_idx = ((last_in.max(1) as usize) - 1).min(lines[li].nodes.len() - 1);
+            if end_idx > start_idx && !(start_idx == 0 && end_idx + 1 >= lines[li].nodes.len()) {
+                lines[li].sub_spans.push(SubstationBoundarySpan {
+                    sub_key: (sub_type, sub_id),
+                    start_idx,
+                    end_idx,
+                    has_interior_equip,
+                });
+            }
+        }
+        for l in &mut lines {
+            if l.sub_spans.len() > 1 {
+                l.sub_spans
+                    .sort_unstable_by_key(|s| (s.start_idx, std::cmp::Reverse(s.end_idx)));
+                let mut deduped: Vec<SubstationBoundarySpan> =
+                    Vec::with_capacity(l.sub_spans.len());
+                for span in l.sub_spans.drain(..) {
+                    if deduped
+                        .last()
+                        .is_none_or(|prev| span.start_idx > prev.end_idx)
+                    {
+                        deduped.push(span);
+                    }
+                }
+                l.sub_spans = deduped;
+            }
+        }
+    }
+
     Ok(lines)
 }
 

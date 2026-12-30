@@ -360,7 +360,7 @@ fn expand_circuit_hop(
     way_to_idx: &HashMap<i64, usize>,
 ) -> Vec<SeamElement> {
     if c.kind == SolvedCircuitKind::SyntheticCircuit && !c.anomalies.is_empty() {
-        // Prioritize unmarked crossings > voltage mismatches > operator mismatches.
+        // Prioritize unmarked crossings > voltage mismatches > operator mismatches > unsplit substation lines.
         let best_priority = c
             .anomalies
             .iter()
@@ -368,9 +368,10 @@ fn expand_circuit_hop(
                 AnomalyKind::UnmarkedCrossing => 0u8,
                 AnomalyKind::VoltageMismatch => 1u8,
                 AnomalyKind::OperatorMismatch => 2u8,
+                AnomalyKind::UnsplitSubstationLine => 3u8,
             })
             .min()
-            .unwrap_or(2);
+            .unwrap_or(3);
 
         let mut out: Vec<SeamElement> = Vec::new();
         for anom in &c.anomalies {
@@ -378,6 +379,7 @@ fn expand_circuit_hop(
                 AnomalyKind::UnmarkedCrossing => 0u8,
                 AnomalyKind::VoltageMismatch => 1u8,
                 AnomalyKind::OperatorMismatch => 2u8,
+                AnomalyKind::UnsplitSubstationLine => 3u8,
             };
             if prio != best_priority {
                 continue;
@@ -1261,6 +1263,7 @@ mod tests {
             bbox: [lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05],
             nodes: nodes.to_vec(),
             in_substation: None,
+            sub_spans: Vec::new(),
         }
     }
 
