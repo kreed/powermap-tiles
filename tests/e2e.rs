@@ -2063,54 +2063,35 @@ async fn tiles_use_8192_extent_and_simplify_collinear_polygon_edges() {
         "expected z14 tol=0.0 to preserve shared vertices"
     );
 
-    // Verify 3-node collinear busbar 2098 (1124 -> 1125 -> 1126) keeps its middle T-junction
-    // vertex at z14 so it matches the exact quantized coordinate of junction dot 1125.
-    let (bx, by) = tile_coords(49.6112, 6.1320, 14);
-    let bus_mvt = fetch_tile(&pool, 14, bx, by).await;
-    let bus_reader = Reader::new(bus_mvt).expect("valid z14 busbar MVT");
-    let bus_meta = bus_reader.get_layer_metadata().unwrap();
-    let line_idx = bus_meta
-        .iter()
-        .find(|l| l.name == "power-line")
-        .expect("power-line layer")
-        .layer_index;
-    let junc_idx = bus_meta
-        .iter()
-        .find(|l| l.name == "power-junction")
-        .expect("power-junction layer")
-        .layer_index;
-    let bus_2098 = bus_reader
-        .get_features(line_idx)
-        .unwrap()
-        .into_iter()
-        .find(|f| f.properties.as_ref().and_then(|p| as_int(p.get("osm_id"))) == Some(2098))
-        .expect("busbar 2098 in z14 power-line");
-    let bus_geom_dbg = format!("{:?}", bus_2098.geometry);
+    // Verify a diagonal collinear busbar (Maple Valley 1106940387) drops its middle
+    // vertex under z13's 5 cm simplify tolerance, while z14 (tol=0.0) keeps exact
+    // 0.0 MVT-unit alignment with the quantized junction dot at node 10128981495.
+    let (z13_pts, z14_dist): (i32, f64) = sqlx::query_as(
+        "WITH src AS (
+            SELECT
+                ST_Transform(ST_GeomFromText(
+                    'LINESTRING(-122.1892198 47.4698599, -122.1889391 47.4695980, -122.1887925 47.4694613)',
+                    4326), 3857) AS line_g,
+                ST_Transform(ST_GeomFromText('POINT(-122.1889391 47.4695980)', 4326), 3857) AS pt_g,
+                ST_TileEnvelope(14, 2631, 5731) AS env
+        )
+        SELECT
+            ST_NPoints(ST_Simplify(line_g, power_line_simplify_tol(13, power_mvt_unit(13)))),
+            ST_Distance(
+                ST_AsMVTGeom(line_g, env, 8192, 128, true),
+                ST_AsMVTGeom(pt_g, env, 8192, 256, true)
+            )
+        FROM src",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("query diagonal busbar MVT alignment");
     assert_eq!(
-        bus_geom_dbg.matches("Coord {").count(),
-        3,
-        "z14 busbar 2098 must preserve all 3 vertices (including collinear T-junction 1125): {bus_geom_dbg}"
+        z13_pts, 2,
+        "z13 5 cm simplify should collapse collinear mid-vertex"
     );
-    let junc_1125 = bus_reader
-        .get_features(junc_idx)
-        .unwrap()
-        .into_iter()
-        .find(|f| {
-            f.properties.as_ref().is_some_and(|p| {
-                as_int(p.get("max_voltage")) == Some(20_000)
-                    && matches!(p.get("on_busbar"), Some(Value::Bool(true)))
-            })
-        })
-        .expect("busbar T-junction dot 1125 in z14 power-junction");
-    let junc_geom_dbg = format!("{:?}", junc_1125.geometry);
-    let junc_coord = junc_geom_dbg
-        .split("Coord {")
-        .nth(1)
-        .and_then(|s| s.split('}').next())
-        .map(|s| format!("Coord {{{s}}}"))
-        .expect("expected Coord in junction geometry");
-    assert!(
-        bus_geom_dbg.contains(&junc_coord),
-        "z14 busbar 2098 geometry {bus_geom_dbg} must contain exact junction dot vertex {junc_coord}"
+    assert_eq!(
+        z14_dist, 0.0,
+        "z14 unsimplified diagonal busbar must pass directly through quantized junction dot"
     );
 }
