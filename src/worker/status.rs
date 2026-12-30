@@ -21,7 +21,6 @@ const STATUS_TABLES: &[&str] = &[
     "power_line_lowzoom",
     "power_grid_membership",
     "power_grid_line_split",
-    "power_grid_seams",
     "power_line_history",
     "power_point_history",
     "power_polygon_history",

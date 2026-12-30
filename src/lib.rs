@@ -24,13 +24,6 @@ pub(crate) fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Format a string as a JSON-escaped double-quoted string.
-pub(crate) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    write_json_string(&mut out, s);
-    out
-}
-
 /// Escape a string for PostgreSQL `COPY` text / TSV output (stripping NUL bytes).
 pub(crate) fn copy_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

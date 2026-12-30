@@ -33,7 +33,6 @@ CREATE TABLE IF NOT EXISTS power_grid_stats (
     approx_km       double precision NOT NULL,
     max_voltage     integer,
     colliding_seeds text[],
-    seams           jsonb,
     updated_at      timestamptz NOT NULL DEFAULT now()
 );
 
@@ -91,7 +90,6 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit_edge (
     via_osm_id   bigint NOT NULL DEFAULT 0,
     via_lon      double precision,
     via_lat      double precision,
-    weight       integer NOT NULL,
     is_intertie  boolean NOT NULL DEFAULT false,
     PRIMARY KEY (circuit_a, circuit_b, link_kind, via_osm_id)
 );
@@ -108,26 +106,6 @@ CREATE TABLE IF NOT EXISTS power_solved_substation (
     note     text,
     PRIMARY KEY (osm_type, osm_id)
 );
-
--- Stage 2 persisted weighted min-cut seam corridors for colliding synchronous grid seeds
-CREATE TABLE IF NOT EXISTS power_grid_seams (
-    seed_a       text NOT NULL,
-    seed_b       text NOT NULL,
-    corridor_idx integer NOT NULL,
-    hop_idx      integer NOT NULL,
-    element_kind text NOT NULL,
-    circuit_id   bigint,
-    osm_type     char(1),
-    osm_id       bigint,
-    reason       text NOT NULL,
-    label        text,
-    geom         geometry(Geometry, 3857) NOT NULL,
-    bbox         double precision[],
-    PRIMARY KEY (seed_a, seed_b, corridor_idx, hop_idx)
-);
-
-CREATE INDEX IF NOT EXISTS power_grid_seams_geom_idx
-    ON power_grid_seams USING gist (geom);
 
 -- Per-feature circuit IDs (`;123;456;`) and compact circuit JSON joined by
 -- power_line_lowzoom and power_tile (regular table maintained by the solver).
