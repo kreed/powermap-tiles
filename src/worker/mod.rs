@@ -315,14 +315,20 @@ async fn execute_worker_grid_pass(
                 metrics.grid_dirty_count.store(remaining, Ordering::Relaxed);
             }
             if let Err(err) = db::refresh_lowzoom(client).await {
-                warn!(%err, "lowzoom refresh after grid pass failed");
+                warn!(
+                    err = format!("{err:#}"),
+                    "lowzoom refresh after grid pass failed"
+                );
             }
         }
         Ok(None) => {
             // Another session holds the advisory lock; retry on a later tick.
         }
         Err(err) => {
-            warn!(%err, "synchronous grid pass failed; will retry on next tick");
+            warn!(
+                err = format!("{err:#}"),
+                "synchronous grid pass failed; will retry on next tick"
+            );
         }
     }
 }
@@ -363,13 +369,19 @@ async fn execute_worker_delta_pass(
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        warn!(%err, "fast Stage 2 solve after circuit delta failed; full pass will reconcile");
+                        warn!(
+                            err = format!("{err:#}"),
+                            "fast Stage 2 solve after circuit delta failed; full pass will reconcile"
+                        );
                     }
                 }
             }
         }
         Err(err) => {
-            warn!(%err, "Stage 1 circuit delta pass failed; will retry or reconcile on full pass");
+            warn!(
+                err = format!("{err:#}"),
+                "Stage 1 circuit delta pass failed; will retry or reconcile on full pass"
+            );
         }
     }
 }
@@ -826,7 +838,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                                 if let Ok(remaining) = history_sync::dirty_count(&client).await {
                                     metrics.history_dirty_count.store(remaining, Ordering::Relaxed);
                                 }
-                                warn!(%err, "continuous history sync pass failed; will retry on next tick");
+                                warn!(err = format!("{err:#}"), "continuous history sync pass failed; will retry on next tick");
                             }
                         }
                     }
@@ -841,7 +853,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                             Ok(false) => {}
                             Err(err) => {
                                 metrics.history_sync_errors_total.fetch_add(1, Ordering::Relaxed);
-                                warn!(%err, "history lowzoom refresh failed; will retry on next tick");
+                                warn!(err = format!("{err:#}"), "history lowzoom refresh failed; will retry on next tick");
                             }
                         }
                     }
@@ -937,7 +949,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                             }
                             Err(err) => {
                                 metrics.replication_errors_total.fetch_add(1, Ordering::Relaxed);
-                                warn!(%err, "replication cycle failed; will retry on next tick");
+                                warn!(err = format!("{err:#}"), "replication cycle failed; will retry on next tick");
                             }
                         }
                     }
@@ -951,7 +963,7 @@ pub async fn run(cli: CliArgs) -> Result<()> {
                                 info!(elapsed_ms = ms, "lowzoom materialized view refreshed");
                             }
                             Err(err) => {
-                                warn!(%err, "lowzoom refresh failed; will retry on next tick");
+                                warn!(err = format!("{err:#}"), "lowzoom refresh failed; will retry on next tick");
                             }
                         }
                     }
