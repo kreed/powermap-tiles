@@ -18,8 +18,9 @@ pub(super) type RunBoundarySplit = (i64, SubKey);
 pub(crate) const UNNAMED_SUBSTATION_LABEL: &str = "Substation";
 
 /// Build sorted endpoint substation names for an inter-substation or mapped circuit.
-/// Real names are deduplicated and sorted first; when `distinct_subs >= 2`,
-/// `"Substation"` is appended once per distinct unnamed substation.
+/// Omits unnamed endpoints on 1-substation stubs, labels them `"Substation"` on
+/// 2-substation links or single-unnamed circuits, and collapses 2+ unnamed endpoints
+/// on 3+-substation circuits into `"N substations"` / `"N unnamed substations"`.
 pub(super) fn collect_endpoint_substation_names(
     named: impl IntoIterator<Item = String>,
     distinct_subs: usize,
@@ -28,11 +29,13 @@ pub(super) fn collect_endpoint_substation_names(
     let mut names: Vec<String> = named.into_iter().filter(|n| !n.is_empty()).collect();
     names.sort();
     names.dedup();
-    if distinct_subs >= 2 {
-        names.extend(std::iter::repeat_n(
-            UNNAMED_SUBSTATION_LABEL.to_owned(),
-            unnamed_count,
-        ));
+    if distinct_subs >= 2 && unnamed_count > 0 {
+        match (distinct_subs, unnamed_count, names.is_empty()) {
+            (2, n, _) => names.extend(std::iter::repeat_n(UNNAMED_SUBSTATION_LABEL.to_owned(), n)),
+            (_, 1, _) => names.push(UNNAMED_SUBSTATION_LABEL.to_owned()),
+            (_, n, true) => names.push(format!("{n} substations")),
+            (_, n, false) => names.push(format!("{n} unnamed substations")),
+        }
     }
     names
 }
@@ -358,7 +361,6 @@ impl<'a> Stage1Ctx<'a> {
                 link_kind: kind,
                 via_osm_type: via_type,
                 via_osm_id: via_id,
-                is_intertie: false,
             });
         }
     }
@@ -511,9 +513,7 @@ impl<'a> Stage1Ctx<'a> {
 
         // Centralize all unsplit `'L'` member emission (`part_idx = -1`) here
         // so mapped, open synthetic, and unsplit run ways share one emission path.
-        let n = self.lines.len();
-        let mut line_circuits: Vec<Vec<i64>> = vec![Vec::new(); n];
-        for (idx, line_slot) in line_circuits.iter_mut().enumerate() {
+        for idx in 0..self.lines.len() {
             let cids = if !self.line_all_mapped_circuits[idx].is_empty() {
                 std::mem::take(&mut self.line_all_mapped_circuits[idx])
             } else if !self.line_open_ac[idx].is_empty() {
@@ -534,7 +534,7 @@ impl<'a> Stage1Ctx<'a> {
                 }
                 cids
             };
-            for &cid in &cids {
+            for cid in cids {
                 self.members.push(SolvedCircuitMember {
                     circuit_id: cid,
                     member_kind: 'L',
@@ -543,7 +543,6 @@ impl<'a> Stage1Ctx<'a> {
                     part_idx: -1,
                 });
             }
-            *line_slot = cids;
         }
 
         let mut seen_members: HashSet<(i64, char, char, i64, i64)> =
@@ -572,7 +571,6 @@ impl<'a> Stage1Ctx<'a> {
             line_runs,
             line_run_range: self.line_run_range,
             run_circuits,
-            line_circuits,
             freq_blocked_nodes: self.freq_blocked_nodes,
             freq_blocked_subs: self.freq_blocked_subs,
             multi_circuit_ways: self.multi_circuit_ways,
@@ -610,7 +608,7 @@ pub fn solve_circuits(
 
     let t = Instant::now();
     ctx.synthesize_fine_substation_buses();
-    let fine_bus_ms = t.elapsed().as_millis() as u64;
+    let detailed_path_ms = t.elapsed().as_millis() as u64;
 
     let t = Instant::now();
     ctx.synthesize_inter_substation_circuits();
@@ -626,7 +624,7 @@ pub fn solve_circuits(
 
     let t = Instant::now();
     ctx.synthesize_coarse_substation_buses();
-    let coarse_bus_ms = t.elapsed().as_millis() as u64;
+    let coarse_path_ms = t.elapsed().as_millis() as u64;
 
     let t = Instant::now();
     ctx.emit_edges();
@@ -641,11 +639,11 @@ pub fn solve_circuits(
             init_ms,
             mapped_ms,
             split_ms,
-            fine_bus_ms,
+            detailed_path_ms,
             syn_ac_ms,
             syn_dc_ms,
             syn_open_ms,
-            coarse_bus_ms,
+            coarse_path_ms,
             edges_ms,
             finish_ms,
             total_ms = t_total.elapsed().as_millis() as u64,

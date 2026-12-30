@@ -15,13 +15,12 @@ use super::types::*;
 /// `power_circuit_summary.circuits` / `power_grid_line_split.circuits` MVT JSON.
 pub(crate) const MAX_SUMMARY_EDGES: usize = 25;
 
-/// Maximum number of internal anomalies serialized into `power_solved_circuit.anomalies`.
-pub(crate) const MAX_PERSISTED_ANOMALIES: usize = 15;
+/// Maximum number of provenance notes serialized into `power_solved_circuit.notes`.
+pub(crate) const MAX_PERSISTED_NOTES: usize = 15;
 
 const SOLVED_CIRCUIT_NON_PK_COLS: &[&str] = &[
     "kind",
     "is_synthetic",
-    "mode_reason",
     "non_bridging",
     "non_bridging_reason",
     "non_bridging_via_node_id",
@@ -38,8 +37,7 @@ const SOLVED_CIRCUIT_NON_PK_COLS: &[&str] = &[
     "effective_km",
     "substation_names",
     "bbox",
-    "anomaly_count",
-    "anomalies",
+    "notes",
 ];
 
 fn qualified_cols(prefix: &str, cols: &[&str]) -> String {
@@ -115,12 +113,11 @@ pub(crate) fn solved_circuit_jsonb_expr() -> String {
             'k', sc.kind,
             'syn', NULLIF(sc.is_synthetic, false),
             'g', sc.grid_id,
-            'mr', sc.mode_reason,
             'bi', sc.bus_index,
             'bc', sc.bus_count,
             'nbr', sc.non_bridging_reason,
             'nbnid', sc.non_bridging_via_node_id,
-            'anoms', sc.anomalies,
+            'notes', sc.notes,
             'ec', CASE WHEN ce.edge_count > {MAX_SUMMARY_EDGES} THEN ce.edge_count END,
             'edges', ce.edges,
             'name', pc.name,
@@ -487,31 +484,27 @@ impl TsvBuf {
     }
 }
 
-fn format_anomalies_json(anomalies: &[BoundarySplit]) -> Option<String> {
-    if anomalies.is_empty() {
+fn format_notes_json(notes: &[CircuitNote]) -> Option<String> {
+    if notes.is_empty() {
         return None;
     }
-    let mut seen: HashSet<i64> = HashSet::new();
+    let mut seen: HashSet<(CircuitNoteKind, i64)> = HashSet::new();
     let mut out = String::from("[");
     let mut count = 0usize;
-    for a in anomalies {
-        if a.node_id <= 0 || !seen.insert(a.node_id) {
+    for n in notes {
+        if n.node_id <= 0 || !seen.insert((n.kind, n.node_id)) {
             continue;
         }
         if count > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"nid\":{},\"k\":\"unsplit_substation_line\"",
-            a.node_id
-        );
-        if a.way_id > 0 {
-            let _ = write!(out, ",\"w\":[{}]", a.way_id);
+        let _ = write!(out, "{{\"k\":\"{}\",\"nid\":{}", n.kind.as_str(), n.node_id);
+        if n.way_id > 0 {
+            let _ = write!(out, ",\"w\":{}", n.way_id);
         }
         out.push('}');
         count += 1;
-        if count >= MAX_PERSISTED_ANOMALIES {
+        if count >= MAX_PERSISTED_NOTES {
             break;
         }
     }
@@ -526,30 +519,14 @@ pub(crate) async fn copy_solved_circuits<'a>(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     table: &str,
     circuits: impl IntoIterator<Item = &'a SolvedCircuit>,
-    substations: &[SolvedSubstation],
     mut grid_id_for: impl FnMut(&SolvedCircuit) -> Option<&'a str>,
 ) -> Result<()> {
-    let sub_notes: HashMap<(char, i64), Option<SubstationSolverNote>> = substations
-        .iter()
-        .map(|s| ((s.osm_type, s.osm_id), s.note))
-        .collect();
     let mut tsv = TsvBuf::with_capacity(1024);
     for c in circuits {
-        let anoms_json = format_anomalies_json(&c.anomalies);
-        let mode_reason: Option<&str> = match c.kind {
-            SolvedCircuitKind::SyntheticBusCoarse => Some("no_internal_wiring"),
-            SolvedCircuitKind::SyntheticBusFine => c
-                .substation_osm_type
-                .zip(c.substation_osm_id)
-                .and_then(|k| sub_notes.get(&k).copied().flatten())
-                .map(|n| n.as_str())
-                .or(Some("internal_wiring")),
-            _ => None,
-        };
+        let notes_json = format_notes_json(&c.notes);
         tsv.raw(c.circuit_id)
             .raw(c.kind.as_str())
             .bool_col(c.kind.is_synthetic())
-            .opt_raw(mode_reason)
             .bool_col(c.is_non_bridging())
             .opt_raw(c.non_bridging_reason.map(|r| r.as_str()))
             .opt_raw(c.non_bridging_via_node_id)
@@ -566,8 +543,7 @@ pub(crate) async fn copy_solved_circuits<'a>(
             .raw(format_args!("{:.3}", c.effective_km))
             .opt_text_array(Some(c.substation_names.as_slice()))
             .f64_array(&c.bbox)
-            .raw(c.anomalies.len())
-            .opt_str(anoms_json.as_deref())
+            .opt_str(notes_json.as_deref())
             .end_row();
     }
     let cols = solved_circuit_all_cols();
@@ -627,7 +603,7 @@ pub(crate) async fn copy_solved_circuit_members<'a>(
 }
 
 /// Resolve exact WGS84 coordinates for edge junctions (`via_lon`, `via_lat`)
-/// and circuit QA anomalies (`anomalies[*].pt`) via PK lookups against
+/// and circuit provenance notes (`notes[*].pt`) via PK lookups against
 /// `power_line` (using exact 1-based vertex positions already known in Rust
 /// memory), falling back to `power_point` / `power_polygon` only when needed.
 pub(crate) async fn enrich_stage1_coordinates<'a>(
@@ -646,11 +622,11 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
         }
     }
     for c in circuits {
-        let mut seen_in_circuit: HashSet<i64> = HashSet::new();
-        for a in &c.anomalies {
-            if a.node_id > 0 && seen_in_circuit.insert(a.node_id) {
-                wanted_nodes.entry(a.node_id).or_insert(None);
-                if seen_in_circuit.len() >= MAX_PERSISTED_ANOMALIES {
+        let mut seen_in_circuit: HashSet<(CircuitNoteKind, i64)> = HashSet::new();
+        for n in &c.notes {
+            if n.node_id > 0 && seen_in_circuit.insert((n.kind, n.node_id)) {
+                wanted_nodes.entry(n.node_id).or_insert(None);
+                if seen_in_circuit.len() >= MAX_PERSISTED_NOTES {
                     break;
                 }
             }
@@ -758,7 +734,7 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
         sqlx::raw_sql(resolve_nodes_sql)
             .execute(&mut **conn)
             .await
-            .context("resolving node WGS84 coordinates for edges and anomalies")?;
+            .context("resolving node WGS84 coordinates for edges and boundary splits")?;
     }
 
     let node_updates_sql = if wanted_nodes.is_empty() {
@@ -772,7 +748,7 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
              WHERE e.via_osm_type = 'N' AND nc.nid = e.via_osm_id;
 
              UPDATE {circuit_table} c
-             SET anomalies = (
+             SET notes = (
                  SELECT jsonb_agg(
                      CASE
                          WHEN nc.lon IS NOT NULL THEN
@@ -783,10 +759,10 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
                      END
                      ORDER BY ord
                  )
-                 FROM jsonb_array_elements(c.anomalies) WITH ORDINALITY AS t(elem, ord)
+                 FROM jsonb_array_elements(c.notes) WITH ORDINALITY AS t(elem, ord)
                  LEFT JOIN tmp_node_coords nc ON nc.nid = (elem->>'nid')::bigint
              )
-             WHERE c.anomalies IS NOT NULL;"
+             WHERE c.notes IS NOT NULL;"
         )
     };
 
@@ -820,7 +796,7 @@ pub(crate) async fn enrich_stage1_coordinates<'a>(
     sqlx::raw_sql(AssertSqlSafe(enrich_sql))
         .execute(&mut **conn)
         .await
-        .context("enriching edge junction coordinates and anomaly points")?;
+        .context("enriching edge junction coordinates and boundary split points")?;
 
     Ok(())
 }
@@ -1002,7 +978,6 @@ pub(crate) async fn stage_and_commit_full_solve(
         conn,
         "power_solved_circuit_stage",
         &circuit_out.circuits,
-        &circuit_out.substations,
         |c| {
             stage2
                 .circuit_grid_ids
@@ -1715,11 +1690,21 @@ mod tests {
     }
 
     #[test]
-    fn inactive_summary_emits_nb_and_solved_omits_unread_anom_count() {
+    fn summary_json_emits_notes_and_omits_dropped_fields() {
         let solved = solved_circuit_jsonb_expr();
-        assert!(solved.contains("'anoms'"));
-        assert!(solved.contains("'mr'"));
+        assert!(solved.contains("'notes'"));
+        assert!(!solved.contains("'anoms'"));
+        assert!(!solved.contains("'splits'"));
+        assert!(!solved.contains("'mr'"));
         assert!(!solved.contains("'anom',"));
+        assert_eq!(
+            format_notes_json(&[CircuitNote {
+                kind: CircuitNoteKind::BoundarySplit,
+                node_id: 3,
+                way_id: 101
+            }]),
+            Some(r#"[{"k":"boundary_split","nid":3,"w":101}]"#.to_owned())
+        );
 
         let summary = circuit_summary_insert_sql(
             "power_circuit_summary",

@@ -104,7 +104,7 @@ async fn run_fast_stage2_locked(
             anchor_osm_id: sub_id.unwrap_or(cid.abs()),
             anchor_is_split: false,
             way_ids: Vec::new(),
-            anomalies: Vec::new(),
+            notes: Vec::new(),
         });
     }
 
@@ -180,9 +180,10 @@ async fn run_fast_stage2_locked(
     .await
     .context("loading power_solved_circuit_edge for fast Stage 2")?;
 
-    let edges: Vec<SolvedCircuitEdge> = edge_rows
-        .into_iter()
-        .map(|r| SolvedCircuitEdge {
+    let mut edges = Vec::with_capacity(edge_rows.len());
+    let mut old_intertie = Vec::with_capacity(edge_rows.len());
+    for r in edge_rows {
+        edges.push(SolvedCircuitEdge {
             circuit_a: r.get("circuit_a"),
             circuit_b: r.get("circuit_b"),
             link_kind: CircuitLinkKind::from_db_str(r.get("link_kind")),
@@ -190,9 +191,9 @@ async fn run_fast_stage2_locked(
                 .get::<Option<String>, _>("vt")
                 .and_then(|s| s.chars().next()),
             via_osm_id: r.get("via_osm_id"),
-            is_intertie: r.get("is_intertie"),
-        })
-        .collect();
+        });
+        old_intertie.push(r.get::<bool, _>("is_intertie"));
+    }
 
     // 2. Run the shared pure-graph Stage 2 solver (`lines = &[]`).
     let load_ms = start.elapsed().as_millis() as u64;
@@ -205,12 +206,12 @@ async fn run_fast_stage2_locked(
     let mut intertie_lk = Vec::new();
     let mut intertie_vid = Vec::new();
     let mut intertie_flag = Vec::new();
-    for e in &edges {
+    for (e, was_it) in edges.iter().zip(old_intertie) {
         let now_it =
             stage2
                 .intertie_edges
                 .contains(&(e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id));
-        if now_it != e.is_intertie {
+        if now_it != was_it {
             intertie_ca.push(e.circuit_a);
             intertie_cb.push(e.circuit_b);
             intertie_lk.push(e.link_kind.as_str().to_owned());

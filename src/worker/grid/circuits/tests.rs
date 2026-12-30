@@ -199,7 +199,7 @@ fn fine_substation_splits_busbar_at_open_breaker_into_two_buses_and_coarse_subst
     let fine_buses: Vec<&SolvedCircuit> = out
         .circuits
         .iter()
-        .filter(|c| c.kind == SolvedCircuitKind::SyntheticBusFine)
+        .filter(|c| c.kind == SolvedCircuitKind::InternalPathDetailed)
         .collect();
     assert_eq!(fine_buses.len(), 2);
     assert_eq!(fine_buses[0].bus_index, Some(1));
@@ -216,7 +216,7 @@ fn fine_substation_splits_busbar_at_open_breaker_into_two_buses_and_coarse_subst
     let coarse_buses: Vec<&SolvedCircuit> = out
         .circuits
         .iter()
-        .filter(|c| c.kind == SolvedCircuitKind::SyntheticBusCoarse)
+        .filter(|c| c.kind == SolvedCircuitKind::InternalPathCoarse)
         .collect();
     assert_eq!(coarse_buses.len(), 1);
     let coarse_edges: Vec<&SolvedCircuitEdge> = out
@@ -269,7 +269,7 @@ fn coarse_substation_suppresses_redundant_shared_node_bypass_edge() {
     assert_eq!(
         out.circuits
             .iter()
-            .filter(|c| c.kind == SolvedCircuitKind::SyntheticBusCoarse)
+            .filter(|c| c.kind == SolvedCircuitKind::InternalPathCoarse)
             .count(),
         1
     );
@@ -330,7 +330,7 @@ fn covered_internal_way_inside_coarse_substation_is_absorbed_with_consistent_mem
     let coarse = out
         .circuits
         .iter()
-        .find(|c| c.kind == SolvedCircuitKind::SyntheticBusCoarse)
+        .find(|c| c.kind == SolvedCircuitKind::InternalPathCoarse)
         .expect("expected coarse bus");
     assert_eq!(coarse.way_ids, vec![1393]);
     assert!((coarse.length_km - 0.4).abs() < 1e-6);
@@ -395,7 +395,7 @@ fn fine_bus_and_synthetic_circuit_report_all_distinct_voltages_descending() {
     let bus = out
         .circuits
         .iter()
-        .find(|c| c.kind == SolvedCircuitKind::SyntheticBusFine)
+        .find(|c| c.kind == SolvedCircuitKind::InternalPathDetailed)
         .expect("expected 1 fine bus");
     assert_eq!(bus.max_voltage, Some(345_000));
     assert_eq!(
@@ -597,7 +597,7 @@ fn mapped_circuit_propagates_single_circuit_open_and_switchable_ways_without_ope
 }
 
 #[test]
-fn unsplit_line_entering_detailed_substation_splits_and_emits_qa_anomaly() {
+fn unsplit_line_entering_detailed_substation_splits_and_records_boundary_split() {
     let sub_key = ('W', 51799304);
     let mut unsplit = make_line(101, Some(230_000), &[1, 2, 3, 4, 5, 6]);
     unsplit.length_km = 10.0;
@@ -657,13 +657,14 @@ fn unsplit_line_entering_detailed_substation_splits_and_emits_qa_anomaly() {
     let sections: Vec<&SolvedCircuit> = out
         .circuits
         .iter()
-        .filter(|c| c.kind == SolvedCircuitKind::SyntheticBusFine)
+        .filter(|c| c.kind == SolvedCircuitKind::InternalPathDetailed)
         .collect();
     assert_eq!(sections.len(), 1);
-    assert!(sections[0].anomalies.contains(&BoundarySplit {
+    assert!(sections[0].notes.contains(&CircuitNote {
+        kind: CircuitNoteKind::BoundarySplit,
         node_id: 3,
         way_id: 101
-    }),);
+    }));
 
     let ext_cid = out.run_circuits[rs].expect("external run circuit");
     let ext_c = out
@@ -677,10 +678,11 @@ fn unsplit_line_entering_detailed_substation_splits_and_emits_qa_anomaly() {
             .substation_names
             .contains(&"Ross Substation".to_owned())
     );
-    assert!(ext_c.anomalies.contains(&BoundarySplit {
+    assert!(ext_c.notes.contains(&CircuitNote {
+        kind: CircuitNoteKind::BoundarySplit,
         node_id: 3,
         way_id: 101
-    }),);
+    }));
 
     assert_eq!(out.line_run_range[2].1 - out.line_run_range[2].0, 1);
     assert_eq!(out.line_run_range[3].1 - out.line_run_range[3].0, 1);
@@ -934,4 +936,23 @@ fn endpoint_substation_names_include_placeholder_only_for_multi_substation_circu
         .find(|c| c.substation_osm_id == Some(101))
         .unwrap();
     assert!(unnamed_bus.substation_names.is_empty());
+
+    // 3+ substation collapsing rules for giant tapped circuits.
+    let s = |v: &[&str]| v.iter().map(|&x| x.to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        collect_endpoint_substation_names(s(&[]), 2, 2),
+        s(&["Substation", "Substation"])
+    );
+    assert_eq!(
+        collect_endpoint_substation_names(s(&[]), 3, 3),
+        s(&["3 substations"])
+    );
+    assert_eq!(
+        collect_endpoint_substation_names(s(&["Beta", "Alpha"]), 3, 1),
+        s(&["Alpha", "Beta", "Substation"])
+    );
+    assert_eq!(
+        collect_endpoint_substation_names(s(&["Beta", "Alpha"]), 5, 3),
+        s(&["Alpha", "Beta", "3 unnamed substations"])
+    );
 }

@@ -3,14 +3,14 @@ use super::seeds::{CORE_MIN_VOLTAGE, LineFreq};
 /// Four-type atomic circuit classification produced by Stage 1:
 /// - `MappedCircuit`: explicit OSM `power=circuit` / `route=power` relation
 /// - `SyntheticCircuit`: inferred inter-substation circuit over unmapped ways
-/// - `SyntheticBusFine`: electrical bus island inside a finely mapped substation
-/// - `SyntheticBusCoarse`: implicit single bus bridging a coarsely mapped substation
+/// - `InternalPathDetailed`: electrical bus island inside a finely mapped substation
+/// - `InternalPathCoarse`: implicit single bus bridging a coarsely mapped substation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SolvedCircuitKind {
     MappedCircuit,
     SyntheticCircuit,
-    SyntheticBusFine,
-    SyntheticBusCoarse,
+    InternalPathDetailed,
+    InternalPathCoarse,
 }
 
 impl SolvedCircuitKind {
@@ -18,8 +18,8 @@ impl SolvedCircuitKind {
         match self {
             Self::MappedCircuit => "mapped_circuit",
             Self::SyntheticCircuit => "synthetic_circuit",
-            Self::SyntheticBusFine => "synthetic_bus_fine",
-            Self::SyntheticBusCoarse => "synthetic_bus_coarse",
+            Self::InternalPathDetailed => "synthetic_bus_fine",
+            Self::InternalPathCoarse => "synthetic_bus_coarse",
         }
     }
 
@@ -27,8 +27,8 @@ impl SolvedCircuitKind {
         match s {
             "mapped_circuit" => Some(Self::MappedCircuit),
             "synthetic_circuit" => Some(Self::SyntheticCircuit),
-            "synthetic_bus_fine" => Some(Self::SyntheticBusFine),
-            "synthetic_bus_coarse" => Some(Self::SyntheticBusCoarse),
+            "synthetic_bus_fine" => Some(Self::InternalPathDetailed),
+            "synthetic_bus_coarse" => Some(Self::InternalPathCoarse),
             _ => None,
         }
     }
@@ -37,8 +37,8 @@ impl SolvedCircuitKind {
         !matches!(self, Self::MappedCircuit)
     }
 
-    pub fn is_substation_bus(self) -> bool {
-        matches!(self, Self::SyntheticBusFine | Self::SyntheticBusCoarse)
+    pub fn is_internal_path(self) -> bool {
+        matches!(self, Self::InternalPathDetailed | Self::InternalPathCoarse)
     }
 }
 
@@ -327,10 +327,26 @@ impl MappedCircuitInput {
     }
 }
 
-/// Recorded QA boundary split (`unsplit_substation_line`) where an unmapped bulk
-/// AC way entered a `Detailed` substation polygon without being split at the fence.
+/// Kind of informational solver provenance note attached to a solved circuit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CircuitNoteKind {
+    /// An unmapped bulk AC way entered a `Detailed` substation polygon without
+    /// being split at the fence, so the solver split it at `node_id`.
+    BoundarySplit,
+}
+
+impl CircuitNoteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BoundarySplit => "boundary_split",
+        }
+    }
+}
+
+/// Informational solver provenance note serialized into `power_solved_circuit.notes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoundarySplit {
+pub struct CircuitNote {
+    pub kind: CircuitNoteKind,
     pub node_id: i64,
     pub way_id: i64,
 }
@@ -353,7 +369,6 @@ pub struct SolvedCircuitEdge {
     pub link_kind: CircuitLinkKind,
     pub via_osm_type: Option<char>,
     pub via_osm_id: i64,
-    pub is_intertie: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -383,7 +398,7 @@ pub struct SolvedCircuit {
     pub anchor_is_split: bool,
     /// Distinct way OSM IDs owned by this circuit (used for grid stats & projection).
     pub way_ids: Vec<i64>,
-    pub anomalies: Vec<BoundarySplit>,
+    pub notes: Vec<CircuitNote>,
 }
 
 impl SolvedCircuit {
@@ -409,7 +424,7 @@ impl SolvedCircuit {
         {
             return false;
         }
-        self.kind.is_substation_bus() || self.max_voltage.is_none_or(|v| v >= CORE_MIN_VOLTAGE)
+        self.kind.is_internal_path() || self.max_voltage.is_none_or(|v| v >= CORE_MIN_VOLTAGE)
     }
 }
 
@@ -441,8 +456,6 @@ pub struct CircuitSolveOutput {
     pub line_run_range: Vec<(usize, usize)>,
     /// For each unmapped run index `0..run_circuits.len()`, the `circuit_id` that owns it.
     pub run_circuits: Vec<Option<i64>>,
-    /// For each line index, the `circuit_id`s covering it when unsplit (mapped or synthetic).
-    pub line_circuits: Vec<Vec<i64>>,
     pub freq_blocked_nodes: usize,
     pub freq_blocked_subs: usize,
     pub multi_circuit_ways: usize,
