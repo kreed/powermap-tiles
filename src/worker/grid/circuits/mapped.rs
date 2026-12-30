@@ -311,7 +311,7 @@ impl Stage1Ctx<'_> {
                     anchor_osm_id,
                     anchor_is_split: false,
                     way_ids: way_ids_present,
-                    anomalies: Vec::new(),
+                    notes: Vec::new(),
                 },
                 Vec::new(),
             );

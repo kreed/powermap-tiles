@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::seeds::{CORE_MIN_VOLTAGE, Dsu, LineFreq};
 use super::{
-    BarrierKind, BoundarySplit, CircuitLinkKind, NonBridgingReason, RunBoundarySplit,
-    SolvedCircuit, SolvedCircuitKind, SolvedSubstation, Stage1Ctx, SubKey, SubstationBoundarySpan,
-    SubstationDetail, SubstationRole, SubstationSolverNote, SyntheticIdTag, WayRun,
-    alloc_synthetic_id, collect_endpoint_substation_names, format_voltage_pretty,
+    BarrierKind, CircuitLinkKind, CircuitNote, CircuitNoteKind, NonBridgingReason,
+    RunBoundarySplit, SolvedCircuit, SolvedCircuitKind, SolvedSubstation, Stage1Ctx, SubKey,
+    SubstationBoundarySpan, SubstationDetail, SubstationRole, SubstationSolverNote, SyntheticIdTag,
+    WayRun, alloc_synthetic_id, collect_endpoint_substation_names, format_voltage_pretty,
     format_voltages_pretty, has_freq_conflict_iter, merge_bbox, merge_freq, push_line_voltages,
     run_length_km, way_end_nodes,
 };
@@ -206,7 +206,7 @@ impl Stage1Ctx<'_> {
                             (Some(sub_a), Some(sub_b)) => {
                                 // Adjacent detailed substation spans on the same unsplit way:
                                 // close `sub_a` through boundary vertex `pos` (shared with `sub_b`
-                                // for gap-free geometry) and record boundary split anomalies on both runs.
+                                // for gap-free geometry) and record boundary splits on both runs.
                                 open.bnds.push((nid, sub_a));
                                 raw_runs.push(RawRun {
                                     start: open.start,
@@ -361,7 +361,7 @@ impl Stage1Ctx<'_> {
         self.collect_sorted_run_components(run_indices, &mut dsu)
     }
 
-    /// Emit a synthetic circuit (`SyntheticBusFine`, `SyntheticCircuit` AC/DC/open)
+    /// Emit a synthetic circuit (`InternalPathDetailed`, `SyntheticCircuit` AC/DC/open)
     /// from either a sorted list of global run indices (`is_runs = true`) or whole
     /// line indices (`is_runs = false`, used by `synthesize_open_circuits`).
     fn emit_synthetic_circuit(
@@ -390,8 +390,8 @@ impl Stage1Ctx<'_> {
         let mut freqs = Vec::with_capacity(indices.len());
         let mut freq_raw: Option<String> = None;
         let mut touched_sub_indices = Vec::new();
-        let mut anomalies: Vec<BoundarySplit> = Vec::new();
-        let mut seen_anom_nodes: HashSet<i64> = HashSet::new();
+        let mut notes: Vec<CircuitNote> = Vec::new();
+        let mut seen_split_nodes: HashSet<i64> = HashSet::new();
 
         for &idx in &indices {
             let (li, len, at_start, at_end) = if is_runs {
@@ -437,8 +437,9 @@ impl Stage1Ctx<'_> {
                     {
                         touched_sub_indices.push(sidx);
                     }
-                    if seen_anom_nodes.insert(bnid) {
-                        anomalies.push(BoundarySplit {
+                    if seen_split_nodes.insert(bnid) {
+                        notes.push(CircuitNote {
+                            kind: CircuitNoteKind::BoundarySplit,
                             node_id: bnid,
                             way_id: l.osm_id,
                         });
@@ -448,7 +449,7 @@ impl Stage1Ctx<'_> {
         }
         way_ids_set.sort_unstable();
         way_ids_set.dedup();
-        anomalies.sort_unstable_by_key(|a| a.node_id);
+        notes.sort_unstable_by_key(|n| n.node_id);
 
         let (sub_names, lat, lon, eff_max_voltage, voltage_pretty) = if let Some(sub) = sub_ref {
             let sub_key = (sub.osm_type, sub.osm_id);
@@ -523,7 +524,7 @@ impl Stage1Ctx<'_> {
                 anchor_osm_id: anchor_way,
                 anchor_is_split,
                 way_ids: way_ids_set,
-                anomalies,
+                notes,
             },
             if is_runs { indices } else { Vec::new() },
         );
@@ -594,7 +595,7 @@ impl Stage1Ctx<'_> {
                     true,
                     SyntheticCircuitSpec {
                         cid,
-                        kind: SolvedCircuitKind::SyntheticBusFine,
+                        kind: SolvedCircuitKind::InternalPathDetailed,
                         is_dc: false,
                         non_bridging_reason: None,
                         substation_idx: Some(sidx),
@@ -1065,7 +1066,7 @@ impl Stage1Ctx<'_> {
             self.push_circuit(
                 SolvedCircuit {
                     circuit_id: bus_cid,
-                    kind: SolvedCircuitKind::SyntheticBusCoarse,
+                    kind: SolvedCircuitKind::InternalPathCoarse,
                     non_bridging_reason: None,
                     non_bridging_via_node_id: None,
                     substation_osm_type: Some(sub.osm_type),
@@ -1090,7 +1091,7 @@ impl Stage1Ctx<'_> {
                     anchor_osm_id: sub.osm_id,
                     anchor_is_split: false,
                     way_ids: coarse_way_ids,
-                    anomalies: Vec::new(),
+                    notes: Vec::new(),
                 },
                 coarse_runs,
             );

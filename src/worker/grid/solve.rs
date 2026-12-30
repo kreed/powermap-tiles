@@ -737,45 +737,27 @@ pub fn project_child_memberships(
     let mut line_splits: Vec<LineSplitPart> = Vec::new();
     let mut split_members: Vec<SolvedCircuitMember> = Vec::new();
     let mut way_ids_set: HashSet<i64> = HashSet::with_capacity(lines.len());
+    let mut no_run_ways: HashSet<i64> = HashSet::new();
 
     for (li, l) in lines.iter().enumerate() {
         way_ids_set.insert(l.osm_id);
         let (rs, re) = circuit_out.line_run_range[li];
-        let num_runs = re - rs;
-        if num_runs <= 1 {
-            let grids = if num_runs == 1 {
-                resolve_circuit_grid_set(circuit_out.run_circuits[rs], circuit_grid_ids)
-            } else {
-                resolve_circuit_grid_set(
-                    circuit_out.line_circuits[li].iter().copied(),
-                    circuit_grid_ids,
-                )
-            };
-            if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
-                memberships.push(GridMembership {
-                    osm_type: 'W',
-                    osm_id: l.osm_id,
-                    grid_id,
-                    grid_ids,
-                });
-            }
+        if rs == re {
+            no_run_ways.insert(l.osm_id);
             continue;
         }
-
         let run_cids = &circuit_out.run_circuits[rs..re];
-        if run_cids.iter().all(|c| c == &run_cids[0]) {
-            let grids = resolve_circuit_grid_set(run_cids[0], circuit_grid_ids);
-            if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
+        if re - rs == 1 || run_cids.iter().all(|c| c == &run_cids[0]) {
+            if let Some(gid) = run_cids[0].and_then(|c| circuit_grid_ids.get(&c)) {
                 memberships.push(GridMembership {
                     osm_type: 'W',
                     osm_id: l.osm_id,
-                    grid_id,
-                    grid_ids,
+                    grid_id: gid.clone(),
+                    grid_ids: None,
                 });
             }
             continue;
         }
-
         let (parts, members) = build_split_way_parts(
             l.osm_id,
             l.nodes.len(),
@@ -793,27 +775,33 @@ pub fn project_child_memberships(
         .filter(|s| s.is_grid_excluded())
         .map(|s| (s.osm_type, s.osm_id))
         .collect();
-    let mut sub_cids: HashMap<(char, i64), Vec<i64>> = HashMap::new();
+    let mut entity_cids: HashMap<(char, i64), Vec<i64>> = HashMap::new();
     for m in &circuit_out.members {
-        if m.member_kind == 'S' {
-            sub_cids
+        let include = if m.member_kind == 'L' {
+            m.osm_type == 'W' && m.part_idx == -1 && no_run_ways.contains(&m.osm_id)
+        } else {
+            m.member_kind == 'S'
+                && !excluded_subs.contains(&(m.osm_type, m.osm_id))
+                && !(m.osm_type == 'W' && way_ids_set.contains(&m.osm_id))
+        };
+        if include {
+            entity_cids
                 .entry((m.osm_type, m.osm_id))
                 .or_default()
                 .push(m.circuit_id);
         }
     }
-    let mut sub_keys: Vec<(char, i64)> = sub_cids.keys().copied().collect();
-    sub_keys.sort_unstable();
-    for (stype, sid) in sub_keys {
-        if excluded_subs.contains(&(stype, sid)) || (stype == 'W' && way_ids_set.contains(&sid)) {
-            continue;
-        }
-        let grids =
-            resolve_circuit_grid_set(sub_cids[&(stype, sid)].iter().copied(), circuit_grid_ids);
+    let mut keys: Vec<(char, i64)> = entity_cids.keys().copied().collect();
+    keys.sort_unstable();
+    for (osm_type, osm_id) in keys {
+        let grids = resolve_circuit_grid_set(
+            entity_cids[&(osm_type, osm_id)].iter().copied(),
+            circuit_grid_ids,
+        );
         if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
             memberships.push(GridMembership {
-                osm_type: stype,
-                osm_id: sid,
+                osm_type,
+                osm_id,
                 grid_id,
                 grid_ids,
             });
@@ -1789,7 +1777,7 @@ mod tests {
             anchor_osm_id: 100,
             anchor_is_split: false,
             way_ids: vec![100],
-            anomalies: vec![],
+            notes: vec![],
         };
         let dist = circuit_min_dist_to_point(&c, &[], &HashMap::new(), 30.65, -97.70);
         assert!(dist < 1e-6);

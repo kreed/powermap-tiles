@@ -230,9 +230,9 @@ impl Stage1Ctx<'_> {
             .min_by_key(|&cid| {
                 let rank = self.circuit_id_to_idx.get(&cid).map_or(4u8, |&ci| {
                     match self.circuits[ci].kind {
-                        SolvedCircuitKind::SyntheticBusFine => 0,
+                        SolvedCircuitKind::InternalPathDetailed => 0,
                         SolvedCircuitKind::MappedCircuit => 1,
-                        SolvedCircuitKind::SyntheticBusCoarse => 2,
+                        SolvedCircuitKind::InternalPathCoarse => 2,
                         SolvedCircuitKind::SyntheticCircuit => 3,
                     }
                 });

@@ -92,7 +92,7 @@ pub(crate) fn classify_owned_circuits(
                     || c.way_ids.iter().any(|w| owned_ways.contains(w))
             }
             SolvedCircuitKind::SyntheticCircuit => c.way_ids.iter().any(|w| owned_ways.contains(w)),
-            SolvedCircuitKind::SyntheticBusFine | SolvedCircuitKind::SyntheticBusCoarse => c
+            SolvedCircuitKind::InternalPathDetailed | SolvedCircuitKind::InternalPathCoarse => c
                 .substation_osm_type
                 .zip(c.substation_osm_id)
                 .is_some_and(|k| owned_subs.contains(&k)),
@@ -542,7 +542,7 @@ async fn run_delta_circuit_pass_locked(
         let max_v: Option<i32> = r.get("max_voltage");
         let active_ac = !non_bridging
             && !matches!(freq, LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed)
-            && (kind.is_some_and(SolvedCircuitKind::is_substation_bus)
+            && (kind.is_some_and(SolvedCircuitKind::is_internal_path)
                 || max_v.is_none_or(|v| v >= CORE_MIN_VOLTAGE));
         old_sigs.push(CircuitTopoSig {
             circuit_id: cid,
@@ -678,7 +678,6 @@ async fn run_delta_circuit_pass_locked(
         conn,
         "tmp_delta_new_circuit",
         new_owned_circuits.iter().copied(),
-        &circuit_out.substations,
         |c| {
             if c.is_active_ac() || c.is_active_dc() {
                 existing_grid_ids.get(&c.circuit_id).map(String::as_str)

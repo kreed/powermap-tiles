@@ -41,7 +41,6 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit (
     circuit_id          bigint PRIMARY KEY,
     kind                text NOT NULL,
     is_synthetic        boolean NOT NULL,
-    mode_reason         text,
     non_bridging             boolean NOT NULL DEFAULT false,
     non_bridging_reason      text,
     non_bridging_via_node_id bigint,
@@ -58,8 +57,7 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit (
     effective_km        double precision NOT NULL DEFAULT 0.0,
     substation_names    text[],
     bbox                double precision[],
-    anomaly_count       integer NOT NULL DEFAULT 0,
-    anomalies           jsonb
+    notes               jsonb
 );
 
 CREATE INDEX IF NOT EXISTS power_solved_circuit_grid_idx
