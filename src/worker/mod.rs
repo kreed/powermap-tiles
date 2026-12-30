@@ -6,7 +6,7 @@ pub mod query;
 pub(crate) mod replication;
 pub mod status;
 
-pub use grid::{circuits, delta, seams};
+pub use grid::{circuits, delta};
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -157,7 +157,7 @@ pub enum Command {
         #[arg(long, env = "METRICS_ADDR", default_value = "0.0.0.0:9101")]
         metrics_addr: SocketAddr,
     },
-    /// Operational maintenance and diagnostics (`status`, `query`, `backfill`, `compute-grids`, `refresh-lowzoom`, `sync-history`, `cluster-history`, `trace-seams`)
+    /// Operational maintenance and diagnostics (`status`, `query`, `backfill`, `compute-grids`, `refresh-lowzoom`, `sync-history`, `cluster-history`)
     Ctl(CtlArgs),
     /// OSM full-history (.osh.pbf) ETL subcommands (`build`, `extract`, `load`)
     History(crate::history::CliArgs),
@@ -214,27 +214,6 @@ pub enum CtlCommand {
         /// Which history table(s) to cluster: all, lines, points, or polygons
         #[arg(long, value_enum, default_value_t = history_sync::HistoryClusterTarget::All)]
         table: history_sync::HistoryClusterTarget,
-    },
-    /// Find exact minimum-cut OSM ways/nodes/substations bridging colliding grid anchors
-    TraceSeams {
-        /// Optional first curated grid seed ID (e.g. ERCOT)
-        #[arg(long, conflicts_with = "coord_a")]
-        seed_a: Option<String>,
-        /// Optional second curated grid seed ID (e.g. Eastern)
-        #[arg(long, conflicts_with = "coord_b")]
-        seed_b: Option<String>,
-        /// Optional first custom anchor coordinate as "lat,lon" (e.g. "39.74,-104.99")
-        #[arg(long, allow_hyphen_values = true, conflicts_with = "seed_a")]
-        coord_a: Option<String>,
-        /// Optional second custom anchor coordinate as "lat,lon" (e.g. "37.69,-97.34")
-        #[arg(long, allow_hyphen_values = true, conflicts_with = "seed_b")]
-        coord_b: Option<String>,
-        /// Search radius (km) around custom --coord-a / --coord-b anchors
-        #[arg(long, default_value_t = 80.0)]
-        radius_km: f64,
-        /// Maximum cut size to search before reporting broadly meshed
-        #[arg(long, default_value_t = 25)]
-        max_cut: usize,
     },
     /// Backfill or reprocess specific OSM features through flex/power.lua via osm2pgsql --append
     Backfill {
@@ -760,26 +739,6 @@ async fn run_ctl(database_url: Option<String>, flex_lua_path: PathBuf, ctl: CtlA
                 osm_cfg,
             };
             backfill::run_backfill(pool.as_ref(), &opts).await?;
-        }
-        CtlCommand::TraceSeams {
-            seed_a,
-            seed_b,
-            coord_a,
-            coord_b,
-            radius_km,
-            max_cut,
-        } => {
-            let client = connect_ctl_db(database_url.as_deref()).await?;
-            seams::trace_grid_seams(
-                &client,
-                seed_a.as_deref(),
-                seed_b.as_deref(),
-                coord_a.as_deref(),
-                coord_b.as_deref(),
-                radius_km,
-                max_cut,
-            )
-            .await?;
         }
     }
     Ok(())

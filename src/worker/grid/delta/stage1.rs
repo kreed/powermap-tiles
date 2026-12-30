@@ -807,24 +807,21 @@ async fn run_delta_circuit_pass_locked(
          ON CONFLICT (circuit_id, member_kind, osm_type, osm_id, part_idx) DO NOTHING;
 
          INSERT INTO power_solved_circuit_edge (
-             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, weight, is_intertie
+             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, is_intertie
          )
-         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, weight, is_intertie
+         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, is_intertie
          FROM tmp_delta_new_edge
          ON CONFLICT (circuit_a, circuit_b, link_kind, via_osm_id) DO UPDATE
          SET via_osm_type = EXCLUDED.via_osm_type,
              via_lon = EXCLUDED.via_lon,
              via_lat = EXCLUDED.via_lat,
-             weight = EXCLUDED.weight,
              is_intertie = EXCLUDED.is_intertie
          WHERE (
              power_solved_circuit_edge.via_osm_type, power_solved_circuit_edge.via_lon,
-             power_solved_circuit_edge.via_lat, power_solved_circuit_edge.weight,
-             power_solved_circuit_edge.is_intertie
+             power_solved_circuit_edge.via_lat, power_solved_circuit_edge.is_intertie
          ) IS DISTINCT FROM (
              EXCLUDED.via_osm_type, EXCLUDED.via_lon,
-             EXCLUDED.via_lat, EXCLUDED.weight,
-             EXCLUDED.is_intertie
+             EXCLUDED.via_lat, EXCLUDED.is_intertie
          );
 
          DELETE FROM power_solved_substation s

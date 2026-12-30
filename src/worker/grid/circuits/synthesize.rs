@@ -1107,7 +1107,6 @@ impl Stage1Ctx<'_> {
                         CircuitLinkKind::SubstationEndpoint,
                         Some(sub_key.0),
                         sub_key.1,
-                        1,
                     );
                 } else {
                     for nid in end_nids {
@@ -1117,7 +1116,6 @@ impl Stage1Ctx<'_> {
                             CircuitLinkKind::SubstationEndpoint,
                             Some('N'),
                             nid,
-                            1,
                         );
                     }
                 }

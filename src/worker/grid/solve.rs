@@ -2,11 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use tracing::warn;
 
-use super::circuits::UNNAMED_SUBSTATION_LABEL;
-use super::seams::{
-    SeamAnchor, SeamCut, SeamElement, find_weighted_circuit_seams, match_anchor_circuit,
-};
-use super::seeds::{Dsu, GridSeed, MAX_PERSISTED_SEAM_CORRIDORS, MIN_UNNAMED_KM, haversine_km};
+use super::seeds::{Dsu, GridSeed, MIN_UNNAMED_KM, haversine_km};
 use super::types::*;
 
 #[derive(Debug, Clone)]
@@ -17,7 +13,6 @@ pub struct GridStatRow {
     pub approx_km: f64,
     pub max_voltage: Option<i32>,
     pub colliding_seeds: Option<Vec<String>>,
-    pub seams_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,23 +37,6 @@ pub struct LineSplitPart {
     pub circuit_id: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct PersistedSeamRow {
-    pub seed_a: String,
-    pub seed_b: String,
-    pub corridor_idx: i32,
-    pub hop_idx: i32,
-    pub element_kind: String,
-    pub circuit_id: Option<i64>,
-    pub osm_type: Option<char>,
-    pub osm_id: Option<i64>,
-    pub reason: String,
-    pub label: Option<String>,
-    pub lat: f64,
-    pub lon: f64,
-    pub bbox: [f64; 4],
-}
-
 /// Pure circuit-graph Stage 2 output (shared by full Stage 2 and fast non-spatial Stage 2).
 #[derive(Debug, Clone)]
 pub struct GraphSolveOutput {
@@ -66,7 +44,6 @@ pub struct GraphSolveOutput {
     pub intertie_edges: HashSet<(i64, i64, CircuitLinkKind, i64)>,
     pub hvdc_circuits_tagged: usize,
     pub stats: Vec<GridStatRow>,
-    pub seams: Vec<PersistedSeamRow>,
     pub seed_collisions: usize,
 }
 
@@ -79,7 +56,6 @@ pub struct Stage2Output {
     pub line_splits: Vec<LineSplitPart>,
     pub split_members: Vec<SolvedCircuitMember>,
     pub stats: Vec<GridStatRow>,
-    pub seams: Vec<PersistedSeamRow>,
     pub seed_collisions: usize,
 }
 
@@ -92,28 +68,100 @@ pub struct GridRunSummary {
     pub elapsed_ms: u64,
 }
 
-pub(crate) struct CompAcc {
-    pub way_count: usize,
-    pub approx_km: f64,
-    pub max_voltage: Option<i32>,
-    pub anchor_is_split: bool,
-    pub anchor_voltage: i32,
-    pub anchor_osm_id: i64,
+struct CompAcc {
+    way_count: usize,
+    approx_km: f64,
+    max_voltage: Option<i32>,
+    anchor_is_split: bool,
+    anchor_voltage: i32,
+    anchor_osm_id: i64,
 }
 
-pub(crate) struct Stage2Topology<'a> {
-    pub dsu: Dsu,
-    pub comps: HashMap<usize, CompAcc>,
-    pub root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>>,
-    pub cid_to_idx: HashMap<i64, usize>,
-    pub way_to_idx: HashMap<i64, usize>,
+struct Stage2Topology<'a> {
+    dsu: Dsu,
+    comps: HashMap<usize, CompAcc>,
+    root_seeds: HashMap<usize, Vec<&'a GridSeed>>,
+    cid_to_idx: HashMap<i64, usize>,
+}
+
+/// Minimum haversine distance (km) from any member way of `circuit` (when `lines`
+/// is populated) or from its clamped bounding box (when `lines` is empty in fast Stage 2)
+/// to `(lat, lon)`.
+fn circuit_min_dist_to_point(
+    c: &SolvedCircuit,
+    lines: &[LineInput],
+    way_to_idx: &HashMap<i64, usize>,
+    lat: f64,
+    lon: f64,
+) -> f64 {
+    if !lines.is_empty() {
+        let mut best = f64::INFINITY;
+        for wid in &c.way_ids {
+            if let Some(&li) = way_to_idx.get(wid) {
+                let l = &lines[li];
+                let d = haversine_km(lat, lon, l.lat, l.lon);
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+        if best.is_finite() {
+            return best;
+        }
+    }
+    if c.bbox != [0.0, 0.0, 0.0, 0.0] {
+        let clamped_lon = lon.clamp(c.bbox[0], c.bbox[2]);
+        let clamped_lat = lat.clamp(c.bbox[1], c.bbox[3]);
+        return haversine_km(lat, lon, clamped_lat, clamped_lon);
+    }
+    if c.lat == 0.0 && c.lon == 0.0 {
+        f64::INFINITY
+    } else {
+        haversine_km(lat, lon, c.lat, c.lon)
+    }
+}
+
+/// Match a curated `GridSeed` anchor circle to the root of the largest compatible
+/// Stage 2 connected component within `seed.radius_km`.
+fn match_seed_root(
+    circuits: &[SolvedCircuit],
+    lines: &[LineInput],
+    way_to_idx: &HashMap<i64, usize>,
+    dsu: &mut Dsu,
+    comps: &HashMap<usize, CompAcc>,
+    seed: &GridSeed,
+) -> Option<usize> {
+    let mut best: Option<(usize, f64, i32, f64)> = None;
+    for (cidx, c) in circuits.iter().enumerate() {
+        if !c.is_active_ac() || c.freq.conflicts_with(seed.freq) {
+            continue;
+        }
+        let dist = circuit_min_dist_to_point(c, lines, way_to_idx, seed.lat, seed.lon);
+        if dist > seed.radius_km {
+            continue;
+        }
+        let root = dsu.find(cidx);
+        let comp_km = comps.get(&root).map_or(0.0, |acc| acc.approx_km);
+        let v = c.max_voltage.unwrap_or(0);
+        let better = match best {
+            None => true,
+            Some((_, best_km, best_v, best_d)) => {
+                comp_km > best_km
+                    || (comp_km == best_km && (v > best_v || (v == best_v && dist < best_d)))
+            }
+        };
+        if better {
+            best = Some((root, comp_km, v, dist));
+        }
+    }
+    best.map(|(root, _, _, _)| root)
 }
 
 /// Build the pure-circuit-graph Stage 2 connected components and seed anchors.
 ///
 /// Works identically for full solves (`lines` populated) and fast non-spatial
 /// Stage 2 solves (`lines` empty, matching anchors against persisted bboxes).
-pub(crate) fn build_stage2_topology<'a>(
+fn build_stage2_topology<'a>(
     circuits: &[SolvedCircuit],
     edges: &[SolvedCircuitEdge],
     lines: &[LineInput],
@@ -150,13 +198,10 @@ pub(crate) fn build_stage2_topology<'a>(
         .map(|(idx, l)| (l.osm_id, idx))
         .collect();
 
-    let mut root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>> = HashMap::new();
+    let mut root_seeds: HashMap<usize, Vec<&'a GridSeed>> = HashMap::new();
     for seed in seeds {
-        let anchor = SeamAnchor::from_seed(seed);
-        if let Some((root, cidx)) =
-            match_anchor_circuit(circuits, lines, &way_to_idx, &mut dsu, &comps, &anchor)
-        {
-            root_seeds.entry(root).or_default().push((seed, cidx));
+        if let Some(root) = match_seed_root(circuits, lines, &way_to_idx, &mut dsu, &comps, seed) {
+            root_seeds.entry(root).or_default().push(seed);
         }
     }
 
@@ -165,7 +210,6 @@ pub(crate) fn build_stage2_topology<'a>(
         comps,
         root_seeds,
         cid_to_idx,
-        way_to_idx,
     }
 }
 
@@ -338,89 +382,8 @@ pub(crate) fn build_split_way_parts(
     (parts, members)
 }
 
-pub(crate) fn format_seams_summary_json(seams: &[PersistedSeamRow]) -> Option<String> {
-    if seams.is_empty() {
-        return None;
-    }
-    let mut out = String::from("[");
-    let mut seen_corridors: HashSet<(&str, &str, i32)> = HashSet::new();
-    let mut count = 0usize;
-    for row in seams {
-        if !seen_corridors.insert((row.seed_a.as_str(), row.seed_b.as_str(), row.corridor_idx)) {
-            continue;
-        }
-        if count > 0 {
-            out.push(',');
-        }
-        use std::fmt::Write as _;
-        let _ = write!(
-            out,
-            "{{\"a\":{},\"b\":{},\"k\":{},\"r\":{},\"lat\":{:.5},\"lon\":{:.5},\"bbox\":[{:.5},{:.5},{:.5},{:.5}]",
-            crate::json_escape(&row.seed_a),
-            crate::json_escape(&row.seed_b),
-            crate::json_escape(&row.element_kind),
-            crate::json_escape(&row.reason),
-            row.lat,
-            row.lon,
-            row.bbox[0],
-            row.bbox[1],
-            row.bbox[2],
-            row.bbox[3],
-        );
-        if let Some(cid) = row.circuit_id {
-            let _ = write!(out, ",\"cid\":{cid}");
-        }
-        if let (Some(t), Some(id)) = (row.osm_type, row.osm_id) {
-            let _ = write!(out, ",\"ot\":\"{t}\",\"oid\":{id}");
-        }
-        if let Some(ref lbl) = row.label {
-            let _ = write!(out, ",\"l\":{}", crate::json_escape(lbl));
-        }
-        out.push('}');
-        count += 1;
-        if count >= 20 {
-            break;
-        }
-    }
-    out.push(']');
-    Some(out)
-}
-
-fn seam_element_label(
-    elem: &SeamElement,
-    circuits: &[SolvedCircuit],
-    cid_to_idx: &HashMap<i64, usize>,
-) -> Option<String> {
-    match elem {
-        SeamElement::Circuit {
-            circuit_id,
-            kind,
-            substation,
-            ..
-        } => {
-            if let Some(&cidx) = cid_to_idx.get(circuit_id)
-                && let Some(first_sub) = circuits[cidx]
-                    .substation_names
-                    .iter()
-                    .find(|s| !s.is_empty() && s.as_str() != UNNAMED_SUBSTATION_LABEL)
-            {
-                return Some(first_sub.clone());
-            }
-            match (kind, substation) {
-                (
-                    SolvedCircuitKind::SyntheticBusCoarse | SolvedCircuitKind::SyntheticBusFine,
-                    Some((t, id)),
-                ) => Some(format!("Substation {t}{id}")),
-                (SolvedCircuitKind::MappedCircuit, _) => Some(format!("Circuit #{circuit_id}")),
-                _ => None,
-            }
-        }
-        SeamElement::Node { osm_id, .. } => Some(format!("node/{osm_id}")),
-    }
-}
-
-/// Pure circuit-graph Stage 2 solver: synchronous AC components, weighted seams,
-/// intra-grid DC corridors, and intertie edge classification.
+/// Pure circuit-graph Stage 2 solver: synchronous AC components, seed collision
+/// detection, intra-grid DC corridors, and intertie edge classification.
 pub fn solve_circuit_graph(
     circuits: &[SolvedCircuit],
     edges: &[SolvedCircuitEdge],
@@ -429,11 +392,8 @@ pub fn solve_circuit_graph(
 ) -> GraphSolveOutput {
     let mut topo = build_stage2_topology(circuits, edges, lines, seeds);
 
-    // 1. Detect colliding seeds & compute weighted min-cut seam corridors automatically.
+    // 1. Detect colliding seeds on the same synchronous component.
     let mut seed_collisions = 0usize;
-    let mut persisted_seams: Vec<PersistedSeamRow> = Vec::new();
-    let mut root_seams_map: HashMap<usize, Vec<PersistedSeamRow>> = HashMap::new();
-
     let mut colliding_roots: Vec<usize> = topo
         .root_seeds
         .iter()
@@ -443,75 +403,14 @@ pub fn solve_circuit_graph(
     colliding_roots.sort_unstable();
 
     for root in colliding_roots {
-        let list = topo.root_seeds[&root].clone();
-        let mut pairs: Vec<(&GridSeed, &GridSeed, f64)> = Vec::new();
-        for i in 0..list.len() {
-            for j in (i + 1)..list.len() {
-                let (a, b) = (list[i].0, list[j].0);
-                pairs.push((a, b, haversine_km(a.lat, a.lon, b.lat, b.lon)));
-            }
-        }
-        pairs.sort_by(|x, y| x.2.total_cmp(&y.2));
+        let list = &topo.root_seeds[&root];
         seed_collisions += list.len().saturating_sub(1);
-
-        for (seed_a, seed_b, _) in pairs {
-            let cut = find_weighted_circuit_seams(
-                circuits,
-                edges,
-                lines,
-                &mut topo,
-                root,
-                &SeamAnchor::from_seed(seed_a),
-                &SeamAnchor::from_seed(seed_b),
-                MAX_PERSISTED_SEAM_CORRIDORS,
-            );
-            match cut {
-                SeamCut::MinCut(corridors) => {
-                    warn!(
-                        seed_a = seed_a.grid_id,
-                        seed_b = seed_b.grid_id,
-                        corridors = corridors.len(),
-                        "synchronous grid seed collision detected (weighted seams computed)"
-                    );
-                    let (sa, sb) = if seed_a.grid_id <= seed_b.grid_id {
-                        (seed_a.grid_id, seed_b.grid_id)
-                    } else {
-                        (seed_b.grid_id, seed_a.grid_id)
-                    };
-                    for (corridor_idx, corridor) in corridors.iter().enumerate() {
-                        for (hop_idx, elem) in corridor.hops.iter().enumerate() {
-                            let (osm_type, osm_id) = elem.osm_ref();
-                            let (lat, lon) = elem.coords();
-                            let row = PersistedSeamRow {
-                                seed_a: sa.to_owned(),
-                                seed_b: sb.to_owned(),
-                                corridor_idx: corridor_idx as i32,
-                                hop_idx: hop_idx as i32,
-                                element_kind: elem.element_kind().to_owned(),
-                                circuit_id: elem.circuit_id(),
-                                osm_type,
-                                osm_id,
-                                reason: elem.reason().to_owned(),
-                                label: seam_element_label(elem, circuits, &topo.cid_to_idx),
-                                lat,
-                                lon,
-                                bbox: elem.bbox(),
-                            };
-                            root_seams_map.entry(root).or_default().push(row.clone());
-                            persisted_seams.push(row);
-                        }
-                    }
-                }
-                other => {
-                    warn!(
-                        seed_a = seed_a.grid_id,
-                        seed_b = seed_b.grid_id,
-                        cut = ?other,
-                        "synchronous grid seed collision detected"
-                    );
-                }
-            }
-        }
+        let mut seed_ids: Vec<&str> = list.iter().map(|s| s.grid_id).collect();
+        seed_ids.sort_unstable();
+        warn!(
+            seeds = ?seed_ids,
+            "synchronous grid seed collision detected"
+        );
     }
 
     // 2. Assign final (grid_id, display_name) to qualifying components in deterministic order.
@@ -531,11 +430,11 @@ pub fn solve_circuit_graph(
     for (root, acc) in ordered_comps {
         let (grid_id, name, colliding_seeds) = if let Some(seeds_here) = topo.root_seeds.get(&root)
         {
-            let s = seeds_here[0].0;
+            let s = seeds_here[0];
             let colliding = if seeds_here.len() > 1 {
                 let mut ids: Vec<String> = seeds_here
                     .iter()
-                    .map(|(seed, _)| seed.grid_id.to_owned())
+                    .map(|seed| seed.grid_id.to_owned())
                     .collect();
                 ids.sort();
                 Some(ids)
@@ -563,10 +462,6 @@ pub fn solve_circuit_graph(
         };
         used_ids.insert(grid_id.clone());
 
-        let seams_json = root_seams_map
-            .get(&root)
-            .and_then(|rows| format_seams_summary_json(rows));
-
         stats.push(GridStatRow {
             grid_id: grid_id.clone(),
             name,
@@ -574,7 +469,6 @@ pub fn solve_circuit_graph(
             approx_km: (acc.approx_km * 10.0).round() / 10.0,
             max_voltage: acc.max_voltage,
             colliding_seeds,
-            seams_json,
         });
         root_label.insert(root, grid_id);
     }
@@ -610,7 +504,6 @@ pub fn solve_circuit_graph(
         intertie_edges,
         hvdc_circuits_tagged,
         stats,
-        seams: persisted_seams,
         seed_collisions,
     }
 }
@@ -634,7 +527,6 @@ pub fn solve_grids_from_circuits(
         line_splits,
         split_members,
         stats: graph.stats,
-        seams: graph.seams,
         seed_collisions: graph.seed_collisions,
     }
 }
@@ -1090,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_seed_collision_persists_seams_and_assigns_deterministic_unnamed_ids() {
+    fn detects_seed_collision_and_assigns_deterministic_unnamed_ids() {
         let lines = vec![
             make_line(10, Some(345_000), LineFreq::Hz60, 30.65, -97.70, &[1, 500]),
             make_line(11, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[500, 2]),
@@ -1874,79 +1766,32 @@ mod tests {
     }
 
     #[test]
-    fn seam_element_label_skips_unnamed_substation_placeholder() {
-        let lines = vec![
-            make_line(1, Some(230_000), LineFreq::Hz60, 45.0, -122.0, &[10, 11]),
-            make_line(2, Some(230_000), LineFreq::Hz60, 45.1, -122.0, &[20, 21]),
-        ];
-        let mut s1 = make_sub(
-            'W',
-            100,
-            SubstationRole::Standard,
-            SubstationDetail::Coarse,
-            vec![(1, Some(true))],
-        );
-        let mut s2 = make_sub(
-            'W',
-            101,
-            SubstationRole::Standard,
-            SubstationDetail::Coarse,
-            vec![(1, Some(false))],
-        );
-        let mut s3 = make_sub(
-            'W',
-            102,
-            SubstationRole::Standard,
-            SubstationDetail::Coarse,
-            vec![(2, Some(true))],
-        );
-        let mut s4 = make_sub(
-            'W',
-            103,
-            SubstationRole::Standard,
-            SubstationDetail::Coarse,
-            vec![(2, Some(false))],
-        );
-        s1.name = None;
-        s2.name = None;
-        s3.name = Some("Columbia Substation".to_owned());
-        s4.name = None;
-        let out = solve_circuits(
-            &lines,
-            &HashMap::new(),
-            &HashSet::new(),
-            &[s1, s2, s3, s4],
-            &[],
-        );
-        let cid_to_idx: HashMap<i64, usize> = out
-            .circuits
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (c.circuit_id, i))
-            .collect();
-        let label_for = |wid: i64| {
-            let c = out
-                .circuits
-                .iter()
-                .find(|c| c.way_ids == vec![wid])
-                .unwrap();
-            seam_element_label(
-                &SeamElement::Circuit {
-                    circuit_id: c.circuit_id,
-                    kind: c.kind,
-                    substation: None,
-                    max_voltage: c.max_voltage,
-                    way_ids: vec![wid],
-                    reason: String::new(),
-                    lat: 0.0,
-                    lon: 0.0,
-                    bbox: [0.0; 4],
-                },
-                &out.circuits,
-                &cid_to_idx,
-            )
+    fn fast_stage2_clamped_bbox_distance_matches_seed_within_bbox() {
+        let c = SolvedCircuit {
+            circuit_id: -42,
+            kind: SolvedCircuitKind::SyntheticCircuit,
+            non_bridging_reason: None,
+            non_bridging_via_node_id: None,
+            substation_osm_type: None,
+            substation_osm_id: None,
+            bus_index: None,
+            bus_count: None,
+            max_voltage: Some(345_000),
+            voltage_pretty: Some("345 kV".to_owned()),
+            freq: LineFreq::Hz60,
+            frequency_raw: Some("60".to_owned()),
+            length_km: 500.0,
+            effective_km: 500.0,
+            lat: 34.0,
+            lon: -97.7,
+            bbox: [-98.0, 30.0, -97.0, 38.0],
+            substation_names: vec![],
+            anchor_osm_id: 100,
+            anchor_is_split: false,
+            way_ids: vec![100],
+            anomalies: vec![],
         };
-        assert_eq!(label_for(1), None);
-        assert_eq!(label_for(2), Some("Columbia Substation".to_owned()));
+        let dist = circuit_min_dist_to_point(&c, &[], &HashMap::new(), 30.65, -97.70);
+        assert!(dist < 1e-6);
     }
 }

@@ -2,7 +2,6 @@ pub mod circuits;
 pub mod delta;
 pub mod fetch;
 pub mod persist;
-pub mod seams;
 pub mod seeds;
 pub mod solve;
 pub mod types;
@@ -15,8 +14,8 @@ use tracing::{info, warn};
 
 pub use seeds::{GRID_SEEDS, GRID_SOLVE_ADVISORY_LOCK_KEY, GridSeed, LineFreq, classify_frequency};
 pub use solve::{
-    GraphSolveOutput, GridMembership, GridRunSummary, GridStatRow, LineSplitPart, PersistedSeamRow,
-    Stage2Output, project_child_memberships, solve_circuit_graph, solve_grids_from_circuits,
+    GraphSolveOutput, GridMembership, GridRunSummary, GridStatRow, LineSplitPart, Stage2Output,
+    project_child_memberships, solve_circuit_graph, solve_grids_from_circuits,
 };
 
 /// Acquire the global grid-solver PostgreSQL advisory lock, run `f`, roll back
@@ -67,9 +66,9 @@ where
 }
 
 /// Compute Stage 1 electrical connectivity (mapped + synthetic circuits &
-/// substation buses) and Stage 2 synchronous AC grid membership + weighted
-/// seams, then atomically diff-upsert all sidecar tables without taking
-/// `ACCESS EXCLUSIVE` locks on Martin's read tables.
+/// substation buses) and Stage 2 synchronous AC grid membership, then
+/// atomically diff-upsert all sidecar tables without taking `ACCESS EXCLUSIVE`
+/// locks on Martin's read tables.
 pub async fn try_compute_and_store_grids(pool: &PgPool) -> Result<Option<GridRunSummary>> {
     with_grid_advisory_lock(pool, "compute-grids", |conn| {
         Box::pin(compute_and_store_grids_locked(conn))
@@ -147,7 +146,6 @@ async fn compute_and_store_grids_locked(
         split_ways = counts.staged_split_ways,
         split_parts = counts.staged_split_parts,
         collisions = stage2.seed_collisions,
-        persisted_seam_hops = stage2.seams.len(),
         freq_blocked_nodes = circuit_out.freq_blocked_nodes,
         freq_blocked_subs = circuit_out.freq_blocked_subs,
         fetch_ms,

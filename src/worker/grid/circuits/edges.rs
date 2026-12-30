@@ -211,7 +211,7 @@ impl Stage1Ctx<'_> {
         }
     }
 
-    /// Passes 6 & 7: Emit weighted conducting shared-node edges and non-synchronous
+    /// Passes 6 & 7: Emit conducting shared-node edges and non-synchronous
     /// boundary edges (`dc_converter`, `async_tie`, `open_tie`, `frequency_barrier`)
     /// from one shared node incidence pass.
     pub(super) fn emit_edges(&mut self) {
@@ -239,23 +239,6 @@ impl Stage1Ctx<'_> {
                 (rank, cid)
             })
             .unwrap_or(cids[0])
-    }
-
-    fn is_high_conf_circuit(&self, cid: i64) -> bool {
-        self.circuit_id_to_idx.get(&cid).is_some_and(|&ci| {
-            matches!(
-                self.circuits[ci].kind,
-                SolvedCircuitKind::MappedCircuit | SolvedCircuitKind::SyntheticBusFine
-            )
-        })
-    }
-
-    fn shared_node_edge_weight(&self, a: i64, b: i64) -> u32 {
-        if self.is_high_conf_circuit(a) && self.is_high_conf_circuit(b) {
-            20
-        } else {
-            5
-        }
     }
 
     fn emit_shared_node_edges(&mut self, incidence: &NodeIncidence) {
@@ -298,7 +281,7 @@ impl Stage1Ctx<'_> {
                 }
             }
 
-            // Suppress redundant higher-weight SharedNode bypass across a coarse substation.
+            // Suppress redundant SharedNode bypass across a coarse substation.
             if let Some(bus_ids) = self.coarse_sub_terminal_buses.get(&nid)
                 && bus_ids.iter().any(|bid| {
                     self.coarse_bus_members
@@ -323,15 +306,7 @@ impl Stage1Ctx<'_> {
             let hub = self.pick_shared_node_hub(&distinct_cids);
             for &other in &distinct_cids {
                 if other != hub {
-                    let weight = self.shared_node_edge_weight(hub, other);
-                    self.push_edge(
-                        hub,
-                        other,
-                        CircuitLinkKind::SharedNode,
-                        Some('N'),
-                        nid,
-                        weight,
-                    );
+                    self.push_edge(hub, other, CircuitLinkKind::SharedNode, Some('N'), nid);
                 }
             }
         }
@@ -349,7 +324,7 @@ impl Stage1Ctx<'_> {
             let hub = self.pick_shared_node_hub(&cids);
             for &other in &cids {
                 if other != hub {
-                    self.push_edge(hub, other, CircuitLinkKind::SharedNode, Some('N'), nid, 5);
+                    self.push_edge(hub, other, CircuitLinkKind::SharedNode, Some('N'), nid);
                 }
             }
         }
@@ -390,7 +365,6 @@ impl Stage1Ctx<'_> {
                                     CircuitLinkKind::DcConverter,
                                     Some('N'),
                                     nid,
-                                    0,
                                 );
                             }
                         }
@@ -400,21 +374,13 @@ impl Stage1Ctx<'_> {
                             CircuitLinkKind::AsyncTie,
                             Some('N'),
                             nid,
-                            0,
                             12,
                         );
                     }
                 }
                 BarrierKind::Switch | BarrierKind::JumperNo => {
                     if ac.len() >= 2 {
-                        self.emit_pairwise_edges(
-                            &ac,
-                            CircuitLinkKind::OpenTie,
-                            Some('N'),
-                            nid,
-                            0,
-                            8,
-                        );
+                        self.emit_pairwise_edges(&ac, CircuitLinkKind::OpenTie, Some('N'), nid, 8);
                     }
                 }
                 BarrierKind::OpaqueConverterYard => {}
@@ -469,7 +435,6 @@ impl Stage1Ctx<'_> {
                             CircuitLinkKind::DcConverter,
                             Some(sub_key.0),
                             sub_key.1,
-                            0,
                         );
                     }
                 }
@@ -479,7 +444,6 @@ impl Stage1Ctx<'_> {
                     CircuitLinkKind::AsyncTie,
                     Some(sub_key.0),
                     sub_key.1,
-                    0,
                     12,
                 );
             }
@@ -501,7 +465,7 @@ impl Stage1Ctx<'_> {
             open_cids.dedup();
             for &open_cid in &open_cids {
                 for &a_cid in &ac {
-                    self.push_edge(open_cid, a_cid, CircuitLinkKind::OpenTie, Some('N'), nid, 0);
+                    self.push_edge(open_cid, a_cid, CircuitLinkKind::OpenTie, Some('N'), nid);
                 }
             }
         }
@@ -524,7 +488,6 @@ impl Stage1Ctx<'_> {
                     CircuitLinkKind::OpenTie,
                     Some('W'),
                     l.osm_id,
-                    0,
                     8,
                 );
             }

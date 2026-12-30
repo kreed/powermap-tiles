@@ -229,7 +229,6 @@ fn fine_substation_splits_busbar_at_open_breaker_into_two_buses_and_coarse_subst
         })
         .collect();
     assert_eq!(coarse_edges.len(), 2);
-    assert!(coarse_edges.iter().all(|e| e.weight == 1));
     let mut coarse_vias: Vec<(Option<char>, i64)> = coarse_edges
         .iter()
         .map(|e| (e.via_osm_type, e.via_osm_id))
@@ -787,7 +786,7 @@ fn detailed_converter_station_does_not_emit_cartesian_polygon_dc_converter_edges
 fn shared_node_star_hub_prefers_mapped_circuit_over_negative_synthetic_id() {
     // Two positive MappedCircuits (1001, 1002) and one negative SyntheticCircuit (way 30)
     // meet at shared node 50. The hub must be MappedCircuit 1001 (not the negative synthetic ID),
-    // so 1001<->1002 gets a direct high-confidence weight-20 edge.
+    // so 1001<->1002 gets a direct edge.
     let lines = vec![
         make_line(10, Some(345_000), &[1, 50]),
         make_line(20, Some(345_000), &[2, 50]),
@@ -807,19 +806,18 @@ fn shared_node_star_hub_prefers_mapped_circuit_over_negative_synthetic_id() {
         .circuit_id;
     assert!(syn_cid < 0);
 
-    let mapped_edge = out
-        .edges
-        .iter()
-        .find(|e| e.circuit_a == 1001 && e.circuit_b == 1002 && e.via_osm_id == 50)
-        .expect("mapped circuits 1001 and 1002 must connect directly via hub 1001");
-    assert_eq!(mapped_edge.weight, 20);
-
-    let syn_edge = out
-        .edges
-        .iter()
-        .find(|e| e.circuit_a == syn_cid && e.circuit_b == 1001 && e.via_osm_id == 50)
-        .expect("synthetic circuit must attach to mapped hub 1001");
-    assert_eq!(syn_edge.weight, 5);
+    assert!(
+        out.edges
+            .iter()
+            .any(|e| e.circuit_a == 1001 && e.circuit_b == 1002 && e.via_osm_id == 50),
+        "mapped circuits 1001 and 1002 must connect directly via hub 1001"
+    );
+    assert!(
+        out.edges
+            .iter()
+            .any(|e| e.circuit_a == syn_cid && e.circuit_b == 1001 && e.via_osm_id == 50),
+        "synthetic circuit must attach to mapped hub 1001"
+    );
     assert!(
         !out.edges
             .iter()

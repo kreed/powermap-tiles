@@ -40,16 +40,6 @@ impl SolvedCircuitKind {
     pub fn is_substation_bus(self) -> bool {
         matches!(self, Self::SyntheticBusFine | Self::SyntheticBusCoarse)
     }
-
-    /// Confidence tier for weighted min-cut seam detection.
-    pub fn min_cut_weight(self, has_anomalies: bool) -> u32 {
-        match self {
-            Self::SyntheticBusCoarse => 1,
-            Self::SyntheticCircuit if has_anomalies => 2,
-            Self::SyntheticCircuit => 5,
-            Self::MappedCircuit | Self::SyntheticBusFine => 20,
-        }
-    }
 }
 
 /// Namespace tag folded into FNV-1a synthetic circuit IDs so distinct
@@ -156,7 +146,7 @@ impl CircuitLinkKind {
     }
 
     /// True for conducting edges that couple same-domain circuits in Stage 2
-    /// (synchronous AC Union-Find + min-cut seams, and DC-to-DC corridor Union-Find).
+    /// (synchronous AC Union-Find and DC-to-DC corridor Union-Find).
     pub fn is_conducting(self) -> bool {
         matches!(self, Self::SharedNode | Self::SubstationEndpoint)
     }
@@ -363,7 +353,6 @@ pub struct SolvedCircuitEdge {
     pub link_kind: CircuitLinkKind,
     pub via_osm_type: Option<char>,
     pub via_osm_id: i64,
-    pub weight: u32,
     pub is_intertie: bool,
 }
 

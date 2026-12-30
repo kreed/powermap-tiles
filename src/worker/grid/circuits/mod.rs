@@ -346,7 +346,6 @@ impl<'a> Stage1Ctx<'a> {
         kind: CircuitLinkKind,
         via_type: Option<char>,
         via_id: i64,
-        weight: u32,
     ) {
         if a == b {
             return;
@@ -359,7 +358,6 @@ impl<'a> Stage1Ctx<'a> {
                 link_kind: kind,
                 via_osm_type: via_type,
                 via_osm_id: via_id,
-                weight,
                 is_intertie: false,
             });
         }
@@ -374,7 +372,6 @@ impl<'a> Stage1Ctx<'a> {
         kind: CircuitLinkKind,
         via_type: Option<char>,
         via_id: i64,
-        weight: u32,
         max_clique: usize,
     ) {
         if cids.len() < 2 {
@@ -383,13 +380,13 @@ impl<'a> Stage1Ctx<'a> {
         if cids.len() <= max_clique {
             for i in 0..cids.len() {
                 for j in (i + 1)..cids.len() {
-                    self.push_edge(cids[i], cids[j], kind, via_type, via_id, weight);
+                    self.push_edge(cids[i], cids[j], kind, via_type, via_id);
                 }
             }
         } else {
             let hub = cids[0];
             for &other in &cids[1..] {
-                self.push_edge(hub, other, kind, via_type, via_id, weight);
+                self.push_edge(hub, other, kind, via_type, via_id);
             }
         }
     }
@@ -422,7 +419,7 @@ impl<'a> Stage1Ctx<'a> {
         if cids.len() <= max_clique {
             for &a in &hz50 {
                 for &b in &hz60 {
-                    self.push_edge(a, b, CircuitLinkKind::FrequencyBarrier, via_type, via_id, 0);
+                    self.push_edge(a, b, CircuitLinkKind::FrequencyBarrier, via_type, via_id);
                 }
             }
         } else {
@@ -435,7 +432,6 @@ impl<'a> Stage1Ctx<'a> {
                     CircuitLinkKind::FrequencyBarrier,
                     via_type,
                     via_id,
-                    0,
                 );
             }
             for &a in &hz50[1..] {
@@ -445,7 +441,6 @@ impl<'a> Stage1Ctx<'a> {
                     CircuitLinkKind::FrequencyBarrier,
                     via_type,
                     via_id,
-                    0,
                 );
             }
         }

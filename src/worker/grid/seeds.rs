@@ -14,9 +14,6 @@ pub const GRID_SOLVE_ADVISORY_LOCK_KEY: i64 = 0x504D_4752_4944_534C;
 /// a deterministic `#<osm_id>` grid identifier (drops isolated substation busbar stubs).
 pub(crate) const MIN_UNNAMED_KM: f64 = 10.0;
 
-/// Maximum weighted min-cut corridors persisted per colliding seed pair.
-pub(crate) const MAX_PERSISTED_SEAM_CORRIDORS: usize = 25;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LineFreq {
     Dc,

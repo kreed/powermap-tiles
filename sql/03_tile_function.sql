@@ -57,7 +57,6 @@ BEGIN
                 round(gs.approx_km)::integer AS grid_km,
                 gs.name AS grid_name,
                 power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
-                gs.seams::text AS grid_seams,
                 ST_AsMVTGeom(ST_Simplify(f.geom, simplify_tol), bounds, 8192, buf, true) AS geom
             FROM filtered f
             LEFT JOIN power_grid_stats gs
@@ -106,7 +105,6 @@ BEGIN
             round(gs.approx_km)::integer AS grid_km,
             gs.name AS grid_name,
             power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
-            gs.seams::text AS grid_seams,
             COALESCE(sp.circuit_ids, cs.circuit_ids) AS circuit_ids,
             CASE WHEN z >= 13 THEN COALESCE(sp.circuits, cs.circuits) END AS circuit_rels,
             ST_AsMVTGeom(
@@ -259,7 +257,6 @@ BEGIN
                 round(gs.approx_km)::integer AS grid_km,
                 gs.name AS grid_name,
                 power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
-                gs.seams::text AS grid_seams,
                 cs.circuit_ids,
                 CASE WHEN z >= 13 THEN cs.circuits END AS circuit_rels,
                 CASE
@@ -398,7 +395,6 @@ BEGIN
             NULL::integer AS grid_km,
             NULL::text AS grid_name,
             NULL::text AS grid_colliding_seeds,
-            NULL::text AS grid_seams,
             NULL::text AS circuit_ids,
             NULL::text AS circuit_rels,
             NULL::text AS sub_solver,
@@ -450,7 +446,6 @@ BEGIN
             round(gs.approx_km)::integer AS grid_km,
             gs.name AS grid_name,
             power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
-            gs.seams::text AS grid_seams,
             cs.circuit_ids
         FROM power_polygon poly
         LEFT JOIN power_point p
@@ -489,7 +484,6 @@ BEGIN
                     grid_km,
                     grid_name,
                     grid_colliding_seeds,
-                    grid_seams,
                     circuit_ids,
                     ST_AsMVTGeom(
                         simp_geom,
@@ -753,62 +747,6 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
--- Layer 6: power-seam (z0-z14 persisted weighted min-cut seam corridors for
--- colliding synchronous grid seeds; empty / 0 bytes when no seeds collide)
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION power_tile_seams(
-    z integer,
-    bounds geometry
-)
-RETURNS bytea
-LANGUAGE plpgsql
-STABLE
-PARALLEL SAFE
-AS $$
-DECLARE
-    mvt bytea;
-BEGIN
-    IF z < 0 OR z > 14 THEN
-        RETURN NULL;
-    END IF;
-
-    SELECT ST_AsMVT(q, 'power-seam', 8192, 'geom') INTO mvt
-    FROM (
-        SELECT
-            s.seed_a,
-            s.seed_b,
-            s.corridor_idx,
-            s.hop_idx,
-            s.element_kind,
-            s.circuit_id,
-            s.osm_type,
-            s.osm_id,
-            s.reason,
-            s.label,
-            CASE
-                WHEN s.bbox IS NOT NULL AND cardinality(s.bbox) = 4
-                THEN jsonb_build_array(
-                    round(s.bbox[1]::numeric, 5),
-                    round(s.bbox[2]::numeric, 5),
-                    round(s.bbox[3]::numeric, 5),
-                    round(s.bbox[4]::numeric, 5)
-                )::text
-            END AS bbox,
-            ST_AsMVTGeom(
-                CASE WHEN z < 11 THEN ST_PointOnSurface(s.geom) ELSE s.geom END,
-                bounds, 8192, 64, true
-            ) AS geom
-        FROM power_grid_seams s
-        WHERE s.geom && bounds
-        ORDER BY s.seed_a, s.seed_b, s.corridor_idx, s.hop_idx
-    ) q
-    WHERE q.geom IS NOT NULL;
-
-    RETURN mvt;
-END;
-$$;
-
--- ---------------------------------------------------------------------------
 -- Entry point published by Martin at /power/{z}/{x}/{y}
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION power_tile(z integer, x integer, y integer)
@@ -831,8 +769,7 @@ BEGIN
     RETURN COALESCE(power_tile_lines(z, bounds, mvt_unit), ''::bytea)
         || COALESCE(power_tile_points(z, bounds), ''::bytea)
         || COALESCE(power_tile_polygons(z, bounds), ''::bytea)
-        || COALESCE(power_tile_junctions(z, bounds), ''::bytea)
-        || COALESCE(power_tile_seams(z, bounds), ''::bytea);
+        || COALESCE(power_tile_junctions(z, bounds), ''::bytea);
 END;
 $$;
 
@@ -846,7 +783,6 @@ COMMENT ON FUNCTION power_tile(integer, integer, integer) IS $tj${
     {"id": "power-point", "minzoom": 5, "maxzoom": 14, "fields": {}},
     {"id": "power-polygon", "minzoom": 11, "maxzoom": 14, "fields": {}},
     {"id": "power-polygon-outline", "minzoom": 11, "maxzoom": 14, "fields": {}},
-    {"id": "power-junction", "minzoom": 14, "maxzoom": 14, "fields": {}},
-    {"id": "power-seam", "minzoom": 0, "maxzoom": 14, "fields": {}}
+    {"id": "power-junction", "minzoom": 14, "maxzoom": 14, "fields": {}}
   ]
 }$tj$;

@@ -6,10 +6,9 @@ use sqlx::{AssertSqlSafe, PgPool, Row};
 use tracing::info;
 
 use super::super::persist::{
-    circuit_edges_agg_select_sql, circuit_summary_insert_sql, copy_and_materialize_seams,
-    copy_grid_memberships, copy_grid_stats, create_edges_agg_table_sql,
-    create_stats_and_seams_staging_tables_sql, diff_upsert_grid_stats_sql, diff_upsert_seams_sql,
-    split_circuits_subquery_sql,
+    circuit_edges_agg_select_sql, circuit_summary_insert_sql, copy_grid_memberships,
+    copy_grid_stats, create_edges_agg_table_sql, create_stats_staging_table_sql,
+    diff_upsert_grid_stats_sql, split_circuits_subquery_sql,
 };
 use super::super::seeds::{GRID_SEEDS, LineFreq, classify_frequency};
 use super::super::solve::{GridMembership, solve_circuit_graph};
@@ -26,9 +25,9 @@ pub struct FastStage2Summary {
 }
 
 const DROP_FAST_STAGE2_TEMP_TABLES_SQL: &str = "\
-    DROP TABLE IF EXISTS tmp_fast_stats, tmp_fast_seams_raw, tmp_fast_seams_stage, \
-                         tmp_fast_mem, tmp_fast_dropped_mem, tmp_fast_changed_circuits, \
-                         tmp_fast_split_updates, tmp_fast_intertie_updates;";
+    DROP TABLE IF EXISTS tmp_fast_stats, tmp_fast_mem, tmp_fast_dropped_mem, \
+                         tmp_fast_changed_circuits, tmp_fast_split_updates, \
+                         tmp_fast_intertie_updates;";
 
 /// Fast non-spatial Stage 2 synchronous grid solve reading strictly from
 /// `power_solved_circuit*` and delegating to `solve_circuit_graph`.
@@ -44,7 +43,7 @@ async fn run_fast_stage2_locked(
 ) -> Result<FastStage2Summary> {
     let start = Instant::now();
 
-    // 1. Load scalar Stage 1 circuits, anomalies, members, edges, and excluded substations.
+    // 1. Load scalar Stage 1 circuits, members, edges, and excluded substations.
     let circuit_rows = sqlx::query(
         "SELECT circuit_id, kind, non_bridging, grid_id,
                 substation_osm_type::text AS sub_type, substation_osm_id,
@@ -107,31 +106,6 @@ async fn run_fast_stage2_locked(
             way_ids: Vec::new(),
             anomalies: Vec::new(),
         });
-    }
-
-    let anomaly_rows = sqlx::query(
-        "SELECT sc.circuit_id,
-                (e->>'nid')::bigint AS nid,
-                COALESCE((e->'w'->>0)::bigint, 0) AS way_id
-         FROM power_solved_circuit sc
-         CROSS JOIN LATERAL jsonb_array_elements(sc.anomalies) AS e
-         WHERE sc.anomalies IS NOT NULL
-           AND e->>'k' = 'unsplit_substation_line'",
-    )
-    .fetch_all(&mut **conn)
-    .await
-    .context("loading circuit anomalies for fast Stage 2")?;
-    for r in anomaly_rows {
-        let cid: i64 = r.get("circuit_id");
-        let nid: i64 = r.get("nid");
-        if let Some(&cidx) = cid_to_idx.get(&cid)
-            && nid > 0
-        {
-            circuits[cidx].anomalies.push(BoundarySplit {
-                node_id: nid,
-                way_id: r.get("way_id"),
-            });
-        }
     }
 
     let member_rows = sqlx::query(
@@ -199,7 +173,7 @@ async fn run_fast_stage2_locked(
     .collect();
 
     let edge_rows = sqlx::query(
-        "SELECT circuit_a, circuit_b, link_kind, via_osm_type::text AS vt, via_osm_id, weight, is_intertie
+        "SELECT circuit_a, circuit_b, link_kind, via_osm_type::text AS vt, via_osm_id, is_intertie
          FROM power_solved_circuit_edge",
     )
     .fetch_all(&mut **conn)
@@ -216,7 +190,6 @@ async fn run_fast_stage2_locked(
                 .get::<Option<String>, _>("vt")
                 .and_then(|s| s.chars().next()),
             via_osm_id: r.get("via_osm_id"),
-            weight: r.get::<i32, _>("weight").max(0) as u32,
             is_intertie: r.get("is_intertie"),
         })
         .collect();
@@ -336,11 +309,7 @@ async fn run_fast_stage2_locked(
     sqlx::raw_sql(DROP_FAST_STAGE2_TEMP_TABLES_SQL)
         .execute(&mut **conn)
         .await?;
-    let stats_seams_ddl = create_stats_and_seams_staging_tables_sql(
-        "tmp_fast_stats",
-        "tmp_fast_seams_raw",
-        "tmp_fast_seams_stage",
-    );
+    let stats_ddl = create_stats_staging_table_sql("tmp_fast_stats");
     let create_sql = format!(
         "CREATE TEMP TABLE tmp_fast_intertie_updates (
              circuit_a bigint NOT NULL, circuit_b bigint NOT NULL,
@@ -348,7 +317,7 @@ async fn run_fast_stage2_locked(
              is_intertie boolean NOT NULL,
              PRIMARY KEY (circuit_a, circuit_b, link_kind, via_osm_id)
          );
-         {stats_seams_ddl}
+         {stats_ddl}
          CREATE TEMP TABLE tmp_fast_mem (
              osm_type char(1) NOT NULL, osm_id bigint NOT NULL,
              grid_id text NOT NULL, grid_ids text[],
@@ -371,13 +340,6 @@ async fn run_fast_stage2_locked(
         .await?;
 
     copy_grid_stats(conn, "tmp_fast_stats", &stage2.stats).await?;
-    copy_and_materialize_seams(
-        conn,
-        "tmp_fast_seams_raw",
-        "tmp_fast_seams_stage",
-        &stage2.seams,
-    )
-    .await?;
     copy_grid_memberships(conn, "tmp_fast_mem", &updated_mems).await?;
 
     if !dropped_ids.is_empty() {
@@ -453,7 +415,6 @@ async fn run_fast_stage2_locked(
         "tmp_fast_edges",
     );
     let upsert_stats = diff_upsert_grid_stats_sql("tmp_fast_stats");
-    let upsert_seams = diff_upsert_seams_sql("tmp_fast_seams_stage");
     let commit_sql = format!(
         "BEGIN;
          UPDATE power_solved_circuit sc
@@ -529,7 +490,6 @@ async fn run_fast_stage2_locked(
          WHERE sp.osm_id = u.osm_id AND sp.part_idx = u.part_idx;
 
          {upsert_stats};
-         {upsert_seams};
          {fast_summary_upsert};
          COMMIT;"
     );
