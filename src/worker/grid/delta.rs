@@ -3,23 +3,23 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sqlx::{AssertSqlSafe, PgPool, Row};
-use tracing::{info, warn};
+use tracing::info;
 
 use super::circuits::{
     AnomalyKind, CircuitAnomaly, CircuitLinkKind, CircuitSolveOutput, SolvedCircuit,
-    SolvedCircuitEdge, SolvedCircuitKind, SolvedCircuitMember, solve_circuits,
+    SolvedCircuitEdge, SolvedCircuitKind, solve_circuits,
 };
 use super::fetch::{FetchScope, fetch_circuit_graph_scoped};
 use super::persist::{
-    SPLIT_CIRCUIT_JSONB_EXPR, circuit_edges_agg_select_sql, circuit_summary_insert_sql,
-    copy_and_materialize_split_lines, copy_grid_memberships, copy_grid_stats, copy_seams_raw,
-    copy_solved_circuit_edges, copy_solved_circuit_members, copy_solved_circuits,
-    copy_solved_substations, enrich_stage1_coordinates, seams_materialize_select_sql,
+    circuit_edges_agg_select_sql, circuit_summary_insert_sql, copy_and_materialize_split_lines,
+    copy_grid_memberships, copy_grid_stats, copy_seams_raw, copy_solved_circuit_edges,
+    copy_solved_circuit_members, copy_solved_circuits, copy_solved_substations,
+    diff_upsert_grid_stats_sql, diff_upsert_seams_sql, enrich_stage1_coordinates,
+    seams_materialize_select_sql, split_circuit_jsonb_expr, upsert_solved_circuit_sql,
 };
-use super::seeds::{
-    CORE_MIN_VOLTAGE, GRID_SEEDS, GRID_SOLVE_ADVISORY_LOCK_KEY, LineFreq, classify_frequency,
-};
-use super::solve::{GridMembership, partition_split_way, solve_grids_from_circuits};
+use super::seeds::{CORE_MIN_VOLTAGE, GRID_SEEDS, LineFreq, classify_frequency};
+use super::solve::{GridMembership, build_split_way_parts, solve_grids_from_circuits};
+use super::with_grid_advisory_lock;
 
 /// Maximum number of pending `power_grid_dirty` rows before skipping local
 /// delta expansion and falling back directly to a full Stage 1 + Stage 2 pass.
@@ -133,52 +133,38 @@ pub async fn pending_dirty_count(pool: &PgPool) -> Result<u64> {
     Ok(count.max(0) as u64)
 }
 
+const DROP_DELTA_TEMP_TABLES_SQL: &str = "\
+    DROP TABLE IF EXISTS tmp_delta_params, tmp_delta_dirty, tmp_delta_seed_ways, tmp_delta_seed_subs, \
+                         tmp_delta_owned_ways, tmp_delta_owned_subs, tmp_delta_owned_mapped, \
+                         tmp_delta_old_owned, tmp_delta_halo_cids, \
+                         tmp_delta_scope_ways, tmp_delta_scope_subs, tmp_delta_scope_mapped, \
+                         tmp_delta_new_circuit, tmp_delta_new_member, tmp_delta_new_edge, \
+                         tmp_delta_new_substation, tmp_delta_split_raw, tmp_delta_split_stage;";
+
+const DROP_FAST_STAGE2_TEMP_TABLES_SQL: &str = "\
+    DROP TABLE IF EXISTS tmp_fast_stats, tmp_fast_seams_raw, tmp_fast_seams_stage, \
+                         tmp_fast_mem, tmp_fast_dropped_mem, tmp_fast_changed_circuits, \
+                         tmp_fast_split_updates, tmp_fast_intertie_updates;";
+
 /// Execute a real-time Stage 1 delta pass for pending rows in `power_grid_dirty`.
 pub async fn try_run_delta_circuit_pass(pool: &PgPool) -> Result<DeltaCircuitOutcome> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .context("acquiring connection for Stage 1 delta pass")?;
-
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
-        .fetch_one(&mut *conn)
-        .await
-        .context("acquiring advisory lock for Stage 1 delta pass")?;
-    if !locked {
-        return Ok(DeltaCircuitOutcome::Locked);
-    }
-
-    let result = run_delta_circuit_pass_locked(&mut conn).await;
-    if result.is_err() {
-        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
-    }
-    if let Err(err) = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
-        .execute(&mut *conn)
-        .await
+    match with_grid_advisory_lock(pool, "Stage 1 delta pass", |conn| {
+        Box::pin(run_delta_circuit_pass_locked(conn))
+    })
+    .await?
     {
-        warn!(%err, "failed to release advisory lock after delta pass; closing connection");
-        let _ = conn.close().await;
+        Some(outcome) => Ok(outcome),
+        None => Ok(DeltaCircuitOutcome::Locked),
     }
-    result
 }
 
 async fn expand_delta_scope(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     delta_started_at: &str,
 ) -> Result<i64> {
-    sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_delta_params, tmp_delta_dirty, tmp_delta_seed_ways, tmp_delta_seed_subs,
-                              tmp_delta_owned_ways, tmp_delta_owned_subs, tmp_delta_owned_mapped,
-                              tmp_delta_old_owned, tmp_delta_halo_cids,
-                              tmp_delta_scope_ways, tmp_delta_scope_subs, tmp_delta_scope_mapped,
-                              tmp_delta_new_circuit, tmp_delta_new_member, tmp_delta_new_edge,
-                              tmp_delta_new_substation,
-                              tmp_delta_split_raw, tmp_delta_split_stage;",
-    )
-    .execute(&mut **conn)
-    .await?;
+    sqlx::raw_sql(DROP_DELTA_TEMP_TABLES_SQL)
+        .execute(&mut **conn)
+        .await?;
 
     sqlx::query(
         "CREATE TEMP TABLE tmp_delta_params AS
@@ -275,7 +261,7 @@ async fn expand_delta_scope(
         "-- Bounded transitive closure across shared-node unmapped ways (stopping at mapped circuits).
          WITH RECURSIVE unmapped_walk(osm_id, depth) AS (
              SELECT ow.osm_id, 0 FROM tmp_delta_owned_ways ow
-             UNION
+             UNION ALL
              SELECT l2.osm_id, uw.depth + 1
              FROM unmapped_walk uw
              JOIN power_line l1 ON l1.osm_id = uw.osm_id
@@ -294,13 +280,26 @@ async fn expand_delta_scope(
                    JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
                    WHERE m.member_kind = 'L' AND m.osm_type = 'W' AND m.osm_id = l2.osm_id AND NOT sc.is_synthetic
                )
-         )
+         ) CYCLE osm_id SET is_cycle USING path
          INSERT INTO tmp_delta_owned_ways (osm_id)
          SELECT DISTINCT osm_id FROM unmapped_walk
+         WHERE NOT is_cycle
          LIMIT (SELECT max_ways + 1 FROM tmp_delta_params)
-         ON CONFLICT DO NOTHING;
+         ON CONFLICT DO NOTHING;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("walking unmapped delta neighborhood")?;
 
-         INSERT INTO tmp_delta_old_owned (circuit_id)
+    let post_walk_ways: i64 = sqlx::query_scalar("SELECT count(*) FROM tmp_delta_owned_ways")
+        .fetch_one(&mut **conn)
+        .await?;
+    if post_walk_ways as usize > MAX_DELTA_WAYS {
+        return Ok(post_walk_ways);
+    }
+
+    sqlx::raw_sql(
+        "INSERT INTO tmp_delta_old_owned (circuit_id)
          SELECT DISTINCT m.circuit_id
          FROM power_solved_circuit_member m
          JOIN tmp_delta_owned_ways ow ON m.member_kind = 'L' AND m.osm_type = 'W' AND m.osm_id = ow.osm_id
@@ -466,6 +465,9 @@ async fn run_delta_circuit_pass_locked(
 
     let scope_way_count = expand_delta_scope(conn, &delta_started_at).await?;
     if scope_way_count as usize > MAX_DELTA_WAYS {
+        let _ = sqlx::raw_sql(DROP_DELTA_TEMP_TABLES_SQL)
+            .execute(&mut **conn)
+            .await;
         return Ok(DeltaCircuitOutcome::NeedsFullSolve {
             reason: "delta_scope_exceeded_limit",
         });
@@ -511,7 +513,11 @@ async fn run_delta_circuit_pass_locked(
         let kind_str: &str = r.get("kind");
         let non_bridging: bool = r.get("non_bridging");
         let is_dc: bool = r.get("is_dc");
-        let freq = classify_frequency(r.get::<Option<&str>, _>("frequency"));
+        let freq = if is_dc {
+            LineFreq::Dc
+        } else {
+            classify_frequency(r.get::<Option<&str>, _>("frequency"))
+        };
         let max_v: Option<i32> = r.get("max_voltage");
         let active_ac = !non_bridging
             && !is_dc
@@ -530,22 +536,36 @@ async fn run_delta_circuit_pass_locked(
         }
     }
 
-    let old_edges: Vec<EdgeTopoSig> = sqlx::query(
-        "SELECT e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id
+    let old_edge_rows = sqlx::query(
+        "SELECT e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id, e.is_intertie
          FROM power_solved_circuit_edge e
          WHERE EXISTS (SELECT 1 FROM tmp_delta_old_owned oo WHERE oo.circuit_id = e.circuit_a)
-            OR EXISTS (SELECT 1 FROM tmp_delta_old_owned oo WHERE oo.circuit_id = e.circuit_b)",
+         UNION
+         SELECT e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id, e.is_intertie
+         FROM power_solved_circuit_edge e
+         WHERE EXISTS (SELECT 1 FROM tmp_delta_old_owned oo WHERE oo.circuit_id = e.circuit_b)",
     )
     .fetch_all(&mut **conn)
-    .await?
-    .into_iter()
-    .map(|r| EdgeTopoSig {
-        circuit_a: r.get("circuit_a"),
-        circuit_b: r.get("circuit_b"),
-        link_kind: r.get("link_kind"),
-        via_osm_id: r.get("via_osm_id"),
-    })
-    .collect();
+    .await?;
+
+    let mut old_edges = Vec::with_capacity(old_edge_rows.len());
+    let mut existing_intertie_edges: HashSet<(i64, i64, CircuitLinkKind, i64)> = HashSet::new();
+    for r in old_edge_rows {
+        let ca: i64 = r.get("circuit_a");
+        let cb: i64 = r.get("circuit_b");
+        let lk: String = r.get("link_kind");
+        let vid: i64 = r.get("via_osm_id");
+        let is_it: bool = r.get("is_intertie");
+        if is_it {
+            existing_intertie_edges.insert((ca, cb, CircuitLinkKind::from_db_str(&lk), vid));
+        }
+        old_edges.push(EdgeTopoSig {
+            circuit_a: ca,
+            circuit_b: cb,
+            link_kind: lk,
+            via_osm_id: vid,
+        });
+    }
 
     // Reuse the single shared Stage 1 loader scoped to the delta neighborhood + halo.
     let graph = fetch_circuit_graph_scoped(conn, FetchScope::Delta).await?;
@@ -602,36 +622,18 @@ async fn run_delta_circuit_pass_locked(
         if re - rs <= 1 {
             continue;
         }
-        let run_cids: Vec<Option<i64>> = circuit_out.run_circuits[rs..re].to_vec();
+        let run_cids = &circuit_out.run_circuits[rs..re];
         if run_cids.iter().all(|c| c == &run_cids[0]) {
             continue;
         }
-        let run_grids: Vec<Vec<String>> = run_cids
-            .iter()
-            .map(|cid| {
-                cid.and_then(|id| existing_grid_ids.get(&id).cloned())
-                    .into_iter()
-                    .collect()
-            })
-            .collect();
-        let parts = partition_split_way(
+        let (parts, members) = build_split_way_parts(
             l.osm_id,
             l.nodes.len(),
             &circuit_out.line_runs[rs..re],
-            &run_grids,
-            &run_cids,
+            run_cids,
+            &existing_grid_ids,
         );
-        for p in &parts {
-            if let Some(cid) = p.circuit_id {
-                split_members.push(SolvedCircuitMember {
-                    circuit_id: cid,
-                    member_kind: 'L',
-                    osm_type: 'W',
-                    osm_id: p.osm_id,
-                    part_idx: p.part_idx,
-                });
-            }
-        }
+        split_members.extend(members);
         split_parts.extend(parts);
     }
 
@@ -661,6 +663,7 @@ async fn run_delta_circuit_pass_locked(
         conn,
         "tmp_delta_new_circuit",
         new_owned_circuits.iter().copied(),
+        &circuit_out.substations,
         |c| {
             if c.is_active_ac() || (c.is_dc && !c.non_bridging) {
                 existing_grid_ids.get(&c.circuit_id).map(String::as_str)
@@ -684,7 +687,9 @@ async fn run_delta_circuit_pass_locked(
         conn,
         "tmp_delta_new_edge",
         new_owned_edges.iter().copied(),
-        |_| false,
+        |e| {
+            existing_intertie_edges.contains(&(e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id))
+        },
     )
     .await?;
     enrich_stage1_coordinates(
@@ -726,6 +731,8 @@ async fn run_delta_circuit_pass_locked(
         Some("tmp_delta_touched_keys"),
         false,
     );
+    let upsert_circuits = upsert_solved_circuit_sql("tmp_delta_new_circuit");
+    let split_jsonb_expr = split_circuit_jsonb_expr();
     let commit_sql = format!(
         "BEGIN;
          CREATE TEMP TABLE tmp_delta_touched_keys ON COMMIT DROP AS
@@ -736,16 +743,21 @@ async fn run_delta_circuit_pass_locked(
          UNION
          SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
          FROM power_solved_circuit_edge e
-         JOIN tmp_delta_old_owned oo ON oo.circuit_id = e.circuit_a OR oo.circuit_id = e.circuit_b
-         JOIN power_solved_circuit_member m
-           ON m.circuit_id = CASE WHEN oo.circuit_id = e.circuit_a THEN e.circuit_b ELSE e.circuit_a END
-          AND m.part_idx = -1
+         JOIN tmp_delta_old_owned oo ON oo.circuit_id = e.circuit_a
+         JOIN power_solved_circuit_member m ON m.circuit_id = e.circuit_b AND m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM power_solved_circuit_edge e
+         JOIN tmp_delta_old_owned oo ON oo.circuit_id = e.circuit_b
+         JOIN power_solved_circuit_member m ON m.circuit_id = e.circuit_a AND m.part_idx = -1
          UNION
          SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
          FROM tmp_delta_new_edge e
-         JOIN power_solved_circuit_member m
-           ON (m.circuit_id = e.circuit_a OR m.circuit_id = e.circuit_b)
-          AND m.part_idx = -1
+         JOIN power_solved_circuit_member m ON m.circuit_id = e.circuit_a AND m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM tmp_delta_new_edge e
+         JOIN power_solved_circuit_member m ON m.circuit_id = e.circuit_b AND m.part_idx = -1
          UNION
          SELECT DISTINCT member_kind, osm_type, osm_id FROM tmp_delta_new_member WHERE part_idx = -1
          UNION
@@ -762,33 +774,7 @@ async fn run_delta_circuit_pass_locked(
          WHERE EXISTS (SELECT 1 FROM tmp_delta_old_owned oo WHERE oo.circuit_id = c.circuit_id)
            AND NOT EXISTS (SELECT 1 FROM tmp_delta_new_circuit nc WHERE nc.circuit_id = c.circuit_id);
 
-         INSERT INTO power_solved_circuit (
-             circuit_id, kind, is_synthetic, mode_reason, non_bridging, non_bridging_reason,
-             non_bridging_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
-             max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
-             substation_names, bbox, anomaly_count, anomalies
-         )
-         SELECT
-             circuit_id, kind, is_synthetic, mode_reason, non_bridging, non_bridging_reason,
-             non_bridging_via_node_id, grid_id, substation_osm_type, substation_osm_id, bus_index, bus_count,
-             max_voltage, voltage_pretty, frequency, is_dc, length_km, effective_km,
-             substation_names, bbox, anomaly_count, anomalies
-         FROM tmp_delta_new_circuit
-         ON CONFLICT (circuit_id) DO UPDATE
-         SET kind = EXCLUDED.kind, is_synthetic = EXCLUDED.is_synthetic,
-             mode_reason = EXCLUDED.mode_reason, non_bridging = EXCLUDED.non_bridging,
-             non_bridging_reason = EXCLUDED.non_bridging_reason,
-             non_bridging_via_node_id = EXCLUDED.non_bridging_via_node_id,
-             grid_id = EXCLUDED.grid_id,
-             substation_osm_type = EXCLUDED.substation_osm_type,
-             substation_osm_id = EXCLUDED.substation_osm_id,
-             bus_index = EXCLUDED.bus_index, bus_count = EXCLUDED.bus_count,
-             max_voltage = EXCLUDED.max_voltage, voltage_pretty = EXCLUDED.voltage_pretty,
-             frequency = EXCLUDED.frequency, is_dc = EXCLUDED.is_dc,
-             length_km = EXCLUDED.length_km, effective_km = EXCLUDED.effective_km,
-             substation_names = EXCLUDED.substation_names,
-             bbox = EXCLUDED.bbox, anomaly_count = EXCLUDED.anomaly_count,
-             anomalies = EXCLUDED.anomalies;
+         {upsert_circuits};
 
          INSERT INTO power_solved_circuit_member (circuit_id, member_kind, osm_type, osm_id, part_idx)
          SELECT circuit_id, member_kind, osm_type, osm_id, part_idx FROM tmp_delta_new_member
@@ -803,7 +789,17 @@ async fn run_delta_circuit_pass_locked(
          SET via_osm_type = EXCLUDED.via_osm_type,
              via_lon = EXCLUDED.via_lon,
              via_lat = EXCLUDED.via_lat,
-             weight = EXCLUDED.weight;
+             weight = EXCLUDED.weight,
+             is_intertie = EXCLUDED.is_intertie
+         WHERE (
+             power_solved_circuit_edge.via_osm_type, power_solved_circuit_edge.via_lon,
+             power_solved_circuit_edge.via_lat, power_solved_circuit_edge.weight,
+             power_solved_circuit_edge.is_intertie
+         ) IS DISTINCT FROM (
+             EXCLUDED.via_osm_type, EXCLUDED.via_lon,
+             EXCLUDED.via_lat, EXCLUDED.weight,
+             EXCLUDED.is_intertie
+         );
 
          DELETE FROM power_solved_substation s
          WHERE EXISTS (
@@ -817,7 +813,9 @@ async fn run_delta_circuit_pass_locked(
          INSERT INTO power_solved_substation (osm_type, osm_id, role, detail, note)
          SELECT osm_type, osm_id, role, detail, note FROM tmp_delta_new_substation
          ON CONFLICT (osm_type, osm_id) DO UPDATE
-         SET role = EXCLUDED.role, detail = EXCLUDED.detail, note = EXCLUDED.note;
+         SET role = EXCLUDED.role, detail = EXCLUDED.detail, note = EXCLUDED.note
+         WHERE (power_solved_substation.role, power_solved_substation.detail, power_solved_substation.note)
+             IS DISTINCT FROM (EXCLUDED.role, EXCLUDED.detail, EXCLUDED.note);
 
          CREATE TEMP TABLE tmp_delta_edge_scope (circuit_id bigint PRIMARY KEY) ON COMMIT DROP;
          INSERT INTO tmp_delta_edge_scope (circuit_id)
@@ -848,7 +846,7 @@ async fn run_delta_circuit_pass_locked(
          SELECT
              sp.osm_id, sp.part_idx, sp.grid_id, sp.grid_ids, sp.circuit_ids,
              (
-                 SELECT jsonb_agg({SPLIT_CIRCUIT_JSONB_EXPR} ORDER BY sc.circuit_id)::text
+                 SELECT jsonb_agg({split_jsonb_expr} ORDER BY sc.circuit_id)::text
                  FROM power_solved_circuit_member m
                  JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
                  LEFT JOIN tmp_delta_edges ce ON ce.circuit_id = sc.circuit_id
@@ -859,13 +857,19 @@ async fn run_delta_circuit_pass_locked(
          FROM tmp_delta_split_stage sp;
 
          DELETE FROM power_grid_membership m
-         WHERE (
-             (m.osm_type = 'W' AND EXISTS (SELECT 1 FROM tmp_delta_owned_ways ow WHERE ow.osm_id = m.osm_id))
-             OR EXISTS (SELECT 1 FROM tmp_delta_owned_subs os WHERE os.osm_type = m.osm_type AND os.osm_id = m.osm_id)
-         )
+         WHERE m.osm_type = 'W'
+           AND EXISTS (SELECT 1 FROM tmp_delta_owned_ways ow WHERE ow.osm_id = m.osm_id)
            AND NOT EXISTS (
                SELECT 1 FROM power_solved_circuit_member cm
-               WHERE cm.osm_type = m.osm_type AND cm.osm_id = m.osm_id
+               WHERE cm.member_kind = 'L' AND cm.osm_type = 'W'
+                 AND cm.osm_id = m.osm_id AND cm.part_idx = -1
+           );
+         DELETE FROM power_grid_membership m
+         WHERE EXISTS (SELECT 1 FROM tmp_delta_owned_subs os WHERE os.osm_type = m.osm_type AND os.osm_id = m.osm_id)
+           AND NOT EXISTS (
+               SELECT 1 FROM power_solved_circuit_member cm
+               WHERE cm.member_kind = 'S' AND cm.osm_type = m.osm_type
+                 AND cm.osm_id = m.osm_id AND cm.part_idx = -1
            );
 
          DELETE FROM power_circuit_summary cs
@@ -883,6 +887,11 @@ async fn run_delta_circuit_pass_locked(
         .execute(&mut **conn)
         .await
         .context("applying scoped Stage 1 delta diff-upsert")?;
+
+    sqlx::raw_sql(DROP_DELTA_TEMP_TABLES_SQL)
+        .execute(&mut **conn)
+        .await
+        .context("dropping Stage 1 delta temp tables")?;
 
     let summary = DeltaCircuitSummary {
         dirty_rows: dirty_rows as usize,
@@ -909,33 +918,10 @@ async fn run_delta_circuit_pass_locked(
 /// Fast non-spatial Stage 2 synchronous grid solve reading strictly from
 /// `power_solved_circuit*` and delegating to the shared `solve_grids_from_circuits`.
 pub async fn try_run_fast_stage2_solve(pool: &PgPool) -> Result<Option<FastStage2Summary>> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .context("acquiring connection for fast Stage 2 solve")?;
-
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
-        .fetch_one(&mut *conn)
-        .await
-        .context("acquiring advisory lock for fast Stage 2 solve")?;
-    if !locked {
-        return Ok(None);
-    }
-
-    let result = run_fast_stage2_locked(&mut conn).await;
-    if result.is_err() {
-        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
-    }
-    if let Err(err) = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
-        .execute(&mut *conn)
-        .await
-    {
-        warn!(%err, "failed to release advisory lock after fast Stage 2; closing connection");
-        let _ = conn.close().await;
-    }
-    result.map(Some)
+    with_grid_advisory_lock(pool, "fast Stage 2 solve", |conn| {
+        Box::pin(run_fast_stage2_locked(conn))
+    })
+    .await
 }
 
 async fn run_fast_stage2_locked(
@@ -943,12 +929,13 @@ async fn run_fast_stage2_locked(
 ) -> Result<FastStage2Summary> {
     let start = Instant::now();
 
-    // 1. Load scalar Stage 1 circuits, members, and edges (zero geometry scans).
+    // 1. Load scalar Stage 1 circuits, anomalies, members, edges, and excluded substations
+    //    (zero geometry scans).
     let circuit_rows = sqlx::query(
         "SELECT circuit_id, kind, non_bridging, grid_id,
                 substation_osm_type::text AS sub_type, substation_osm_id,
                 max_voltage, frequency, is_dc, length_km, effective_km,
-                substation_names, bbox, anomaly_count
+                substation_names, bbox
          FROM power_solved_circuit",
     )
     .fetch_all(&mut **conn)
@@ -980,21 +967,11 @@ async fn run_fast_stage2_locked(
             _ => [0.0; 4],
         };
         let sub_id: Option<i64> = r.get("substation_osm_id");
-        let anomalies = if r.get::<i32, _>("anomaly_count") > 0 {
-            vec![CircuitAnomaly {
-                node_id: 0,
-                kind: AnomalyKind::UnmarkedCrossing,
-                incident_ways: Vec::new(),
-            }]
-        } else {
-            Vec::new()
-        };
         old_grid_ids.insert(cid, r.get("grid_id"));
         cid_to_idx.insert(cid, circuits.len());
         circuits.push(SolvedCircuit {
             circuit_id: cid,
             kind,
-            mode_reason: None,
             non_bridging: r.get("non_bridging"),
             non_bridging_reason: None,
             non_bridging_via_node_id: None,
@@ -1020,9 +997,38 @@ async fn run_fast_stage2_locked(
             anchor_osm_id: sub_id.unwrap_or(cid.abs()),
             anchor_is_split: false,
             way_ids: Vec::new(),
-            way_runs: Vec::new(),
-            anomalies,
+            anomalies: Vec::new(),
         });
+    }
+
+    // Load real persisted QA anomalies so weighted min-cut seams in fast Stage 2
+    // expand to the exact same anomaly nodes as full Stage 2.
+    let anomaly_rows = sqlx::query(
+        "SELECT sc.circuit_id,
+                (e->>'nid')::bigint AS nid,
+                e->>'k' AS kind,
+                ARRAY(SELECT jsonb_array_elements_text(COALESCE(e->'w', '[]'::jsonb))::bigint) AS ways
+         FROM power_solved_circuit sc
+         CROSS JOIN LATERAL jsonb_array_elements(sc.anomalies) AS e
+         WHERE sc.anomalies IS NOT NULL",
+    )
+    .fetch_all(&mut **conn)
+    .await
+    .context("loading circuit anomalies for fast Stage 2")?;
+    for r in anomaly_rows {
+        let cid: i64 = r.get("circuit_id");
+        let nid: i64 = r.get("nid");
+        let kind_str: &str = r.get("kind");
+        if let (Some(&cidx), Some(kind)) =
+            (cid_to_idx.get(&cid), AnomalyKind::from_db_str(kind_str))
+            && nid > 0
+        {
+            circuits[cidx].anomalies.push(CircuitAnomaly {
+                node_id: nid,
+                kind,
+                incident_ways: r.get::<Option<Vec<i64>>, _>("ways").unwrap_or_default(),
+            });
+        }
     }
 
     let member_rows = sqlx::query(
@@ -1035,6 +1041,7 @@ async fn run_fast_stage2_locked(
 
     let mut way_circuits_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut split_part_circuits: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+    let mut split_ways: HashSet<i64> = HashSet::new();
     let mut sub_circuits_map: HashMap<(char, i64), Vec<i64>> = HashMap::new();
 
     for r in member_rows {
@@ -1052,6 +1059,7 @@ async fn run_fast_stage2_locked(
                 }
             }
             if part_idx >= 0 {
+                split_ways.insert(oid);
                 split_part_circuits
                     .entry((oid, part_idx))
                     .or_default()
@@ -1063,6 +1071,31 @@ async fn run_fast_stage2_locked(
             sub_circuits_map.entry((ot, oid)).or_default().push(cid);
         }
     }
+    for c in &mut circuits {
+        if !c.way_ids.is_empty() && split_ways.contains(&c.anchor_osm_id) {
+            c.anchor_is_split = true;
+        }
+    }
+
+    // Match full Stage 2 substation membership exclusion: coarse converter yards and
+    // frequency-conflicted coarse substations must not be assigned a grid_id.
+    let excluded_subs: HashSet<(char, i64)> = sqlx::query(
+        "SELECT osm_type::text AS ot, osm_id
+         FROM power_solved_substation
+         WHERE (role = 'converter' AND detail = 'coarse')
+            OR note = 'frequency_conflict'",
+    )
+    .fetch_all(&mut **conn)
+    .await
+    .context("loading excluded substations for fast Stage 2")?
+    .into_iter()
+    .filter_map(|r| {
+        Some((
+            r.get::<String, _>("ot").chars().next()?,
+            r.get::<i64, _>("osm_id"),
+        ))
+    })
+    .collect();
 
     let edge_rows = sqlx::query(
         "SELECT circuit_a, circuit_b, link_kind, via_osm_type::text AS vt, via_osm_id, weight, is_intertie
@@ -1130,36 +1163,31 @@ async fn run_fast_stage2_locked(
         }
     }
 
-    // Compute exact diff against persisted `grid_id`s and collect every grid whose
-    // circuit membership actually changed so unaffected grids keep their exact
-    // full-solve stats (including shared-pylon split route lengths).
+    // Compute exact diff against persisted `grid_id`s.
     let mut changed_cids = Vec::new();
     let mut changed_gids = Vec::new();
-    let mut affected_grid_set: HashSet<String> = HashSet::new();
     for c in &circuit_out_view.circuits {
         let new_gid = stage2.circuit_grid_ids.get(&c.circuit_id).cloned();
         let prev = old_grid_ids.get(&c.circuit_id).and_then(|o| o.as_deref());
         if prev != new_gid.as_deref() {
-            if let Some(p) = prev {
-                affected_grid_set.insert(p.to_string());
-            }
-            if let Some(ref g) = new_gid {
-                affected_grid_set.insert(g.clone());
-            }
             changed_cids.push(c.circuit_id);
             changed_gids.push(new_gid);
         }
     }
     let changed_set: HashSet<i64> = changed_cids.iter().copied().collect();
-    let affected_grids: Vec<String> = affected_grid_set.into_iter().collect();
 
     let mut updated_mems: Vec<GridMembership> = Vec::new();
     let mut dropped_types: Vec<String> = Vec::new();
     let mut dropped_ids: Vec<i64> = Vec::new();
 
     if !changed_set.is_empty() {
-        let mut collect_member = |osm_type: char, osm_id: i64, cids: &[i64]| {
+        let mut collect_member = |osm_type: char, osm_id: i64, cids: &[i64], excluded: bool| {
             if !cids.iter().any(|c| changed_set.contains(c)) {
+                return;
+            }
+            if excluded {
+                dropped_types.push(osm_type.to_string());
+                dropped_ids.push(osm_id);
                 return;
             }
             let mut grids: Vec<String> = cids
@@ -1182,11 +1210,29 @@ async fn run_fast_stage2_locked(
             }
         };
         for (&wid, cids) in &way_circuits_map {
-            collect_member('W', wid, cids);
+            collect_member('W', wid, cids, false);
         }
         for (&(stype, sid), cids) in &sub_circuits_map {
             if !(stype == 'W' && way_circuits_map.contains_key(&sid)) {
-                collect_member(stype, sid, cids);
+                collect_member(stype, sid, cids, excluded_subs.contains(&(stype, sid)));
+            }
+        }
+    }
+
+    // Collect split-way parts whose own circuit changed OR whose neighbor circuit /
+    // intertie edge changed (so their embedded `circuits` JSON edges stay fresh).
+    let mut split_refresh_cids: HashSet<i64> = changed_set.clone();
+    for (&ca, &cb) in intertie_ca.iter().zip(intertie_cb.iter()) {
+        split_refresh_cids.insert(ca);
+        split_refresh_cids.insert(cb);
+    }
+    if !changed_set.is_empty() {
+        for e in &circuit_out_view.edges {
+            if changed_set.contains(&e.circuit_a) {
+                split_refresh_cids.insert(e.circuit_b);
+            }
+            if changed_set.contains(&e.circuit_b) {
+                split_refresh_cids.insert(e.circuit_a);
             }
         }
     }
@@ -1195,7 +1241,7 @@ async fn run_fast_stage2_locked(
     let mut split_part_idxs = Vec::new();
     let mut split_gids = Vec::new();
     for (&(wid, part_idx), cids) in &split_part_circuits {
-        if cids.iter().any(|c| changed_set.contains(c)) {
+        if cids.iter().any(|c| split_refresh_cids.contains(c)) {
             split_way_ids.push(wid);
             split_part_idxs.push(part_idx);
             split_gids.push(
@@ -1206,11 +1252,11 @@ async fn run_fast_stage2_locked(
     }
 
     // 3. Stage & commit minimal diff-upsert transaction using shared COPY helpers.
+    sqlx::raw_sql(DROP_FAST_STAGE2_TEMP_TABLES_SQL)
+        .execute(&mut **conn)
+        .await?;
     sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_fast_stats, tmp_fast_affected_grids, tmp_fast_seams_raw,
-                              tmp_fast_mem, tmp_fast_dropped_mem, tmp_fast_changed_circuits,
-                              tmp_fast_split_updates, tmp_fast_intertie_updates;
-         CREATE TEMP TABLE tmp_fast_intertie_updates (
+        "CREATE TEMP TABLE tmp_fast_intertie_updates (
              circuit_a bigint NOT NULL, circuit_b bigint NOT NULL,
              link_kind text NOT NULL, via_osm_id bigint NOT NULL,
              is_intertie boolean NOT NULL,
@@ -1221,9 +1267,6 @@ async fn run_fast_stage2_locked(
              approx_km double precision NOT NULL, max_voltage integer,
              colliding_seeds text[], seams jsonb
          );
-         CREATE TEMP TABLE tmp_fast_affected_grids (
-             grid_id text PRIMARY KEY
-         );
          CREATE TEMP TABLE tmp_fast_seams_raw (
              seed_a text NOT NULL, seed_b text NOT NULL,
              corridor_idx integer NOT NULL, hop_idx integer NOT NULL,
@@ -1233,6 +1276,8 @@ async fn run_fast_stage2_locked(
              lat double precision NOT NULL, lon double precision NOT NULL,
              bbox double precision[]
          );
+         CREATE TEMP TABLE tmp_fast_seams_stage (LIKE power_grid_seams);
+         ALTER TABLE tmp_fast_seams_stage ADD PRIMARY KEY (seed_a, seed_b, corridor_idx, hop_idx);
          CREATE TEMP TABLE tmp_fast_mem (
              osm_type char(1) NOT NULL, osm_id bigint NOT NULL,
              grid_id text NOT NULL, grid_ids text[],
@@ -1254,19 +1299,21 @@ async fn run_fast_stage2_locked(
     .await?;
 
     copy_grid_stats(conn, "tmp_fast_stats", &stage2.stats).await?;
-    copy_seams_raw(conn, "tmp_fast_seams_raw", &stage2.seams).await?;
-    copy_grid_memberships(conn, "tmp_fast_mem", &updated_mems).await?;
-
-    if !affected_grids.is_empty() {
-        sqlx::query(
-            "INSERT INTO tmp_fast_affected_grids (grid_id)
-             SELECT grid_id FROM unnest($1::text[]) AS u(grid_id)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(&affected_grids)
-        .execute(&mut **conn)
-        .await?;
+    if !stage2.seams.is_empty() {
+        copy_seams_raw(conn, "tmp_fast_seams_raw", &stage2.seams).await?;
+        let seams_mat_sql = format!(
+            "INSERT INTO tmp_fast_seams_stage (
+                 seed_a, seed_b, corridor_idx, hop_idx, element_kind, circuit_id,
+                 osm_type, osm_id, reason, label, geom, bbox
+             ) {};",
+            seams_materialize_select_sql("tmp_fast_seams_raw")
+        );
+        sqlx::raw_sql(AssertSqlSafe(seams_mat_sql))
+            .execute(&mut **conn)
+            .await
+            .context("materializing tmp_fast_seams_stage geometries")?;
     }
+    copy_grid_memberships(conn, "tmp_fast_mem", &updated_mems).await?;
 
     if !dropped_ids.is_empty() {
         sqlx::query(
@@ -1318,7 +1365,6 @@ async fn run_fast_stage2_locked(
         .await?;
     }
 
-    let seams_select = seams_materialize_select_sql("tmp_fast_seams_raw");
     let fast_edges_select = circuit_edges_agg_select_sql(
         "power_solved_circuit",
         "power_solved_circuit_edge",
@@ -1332,6 +1378,9 @@ async fn run_fast_stage2_locked(
         Some("tmp_fast_affected_keys"),
         true,
     );
+    let split_jsonb_expr = split_circuit_jsonb_expr();
+    let upsert_stats = diff_upsert_grid_stats_sql("tmp_fast_stats");
+    let upsert_seams = diff_upsert_seams_sql("tmp_fast_seams_stage");
     let commit_sql = format!(
         "BEGIN;
          UPDATE power_solved_circuit sc
@@ -1366,16 +1415,21 @@ async fn run_fast_stage2_locked(
          UNION
          SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
          FROM power_solved_circuit_edge e
-         JOIN tmp_fast_changed_circuits fc ON fc.circuit_id = e.circuit_a OR fc.circuit_id = e.circuit_b
-         JOIN power_solved_circuit_member m
-           ON m.circuit_id = CASE WHEN fc.circuit_id = e.circuit_a THEN e.circuit_b ELSE e.circuit_a END
-          AND m.part_idx = -1
+         JOIN tmp_fast_changed_circuits fc ON fc.circuit_id = e.circuit_a
+         JOIN power_solved_circuit_member m ON m.circuit_id = e.circuit_b AND m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM power_solved_circuit_edge e
+         JOIN tmp_fast_changed_circuits fc ON fc.circuit_id = e.circuit_b
+         JOIN power_solved_circuit_member m ON m.circuit_id = e.circuit_a AND m.part_idx = -1
          UNION
          SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
          FROM tmp_fast_intertie_updates iu
-         JOIN power_solved_circuit_member m
-           ON (m.circuit_id = iu.circuit_a OR m.circuit_id = iu.circuit_b)
-          AND m.part_idx = -1;
+         JOIN power_solved_circuit_member m ON m.circuit_id = iu.circuit_a AND m.part_idx = -1
+         UNION
+         SELECT DISTINCT m.member_kind, m.osm_type, m.osm_id
+         FROM tmp_fast_intertie_updates iu
+         JOIN power_solved_circuit_member m ON m.circuit_id = iu.circuit_b AND m.part_idx = -1;
 
          CREATE TEMP TABLE tmp_fast_edge_scope (circuit_id bigint PRIMARY KEY) ON COMMIT DROP;
          INSERT INTO tmp_fast_edge_scope (circuit_id)
@@ -1402,7 +1456,7 @@ async fn run_fast_stage2_locked(
          UPDATE power_grid_line_split sp
          SET grid_id = u.grid_id,
              circuits = (
-                 SELECT jsonb_agg({SPLIT_CIRCUIT_JSONB_EXPR} ORDER BY sc.circuit_id)::text
+                 SELECT jsonb_agg({split_jsonb_expr} ORDER BY sc.circuit_id)::text
                  FROM power_solved_circuit_member m
                  JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
                  LEFT JOIN tmp_fast_edges ce ON ce.circuit_id = sc.circuit_id
@@ -1412,44 +1466,8 @@ async fn run_fast_stage2_locked(
          FROM tmp_fast_split_updates u
          WHERE sp.osm_id = u.osm_id AND sp.part_idx = u.part_idx;
 
-         DELETE FROM power_grid_stats st
-         WHERE NOT EXISTS (SELECT 1 FROM tmp_fast_stats s WHERE s.grid_id = st.grid_id);
-         INSERT INTO power_grid_stats (
-             grid_id, name, way_count, approx_km, max_voltage, colliding_seeds, seams, updated_at
-         )
-         SELECT grid_id, name, way_count, approx_km, max_voltage, colliding_seeds, seams, now()
-         FROM tmp_fast_stats
-         ON CONFLICT (grid_id) DO UPDATE
-         SET name = EXCLUDED.name,
-             way_count = CASE
-                 WHEN EXISTS (SELECT 1 FROM tmp_fast_affected_grids ag WHERE ag.grid_id = EXCLUDED.grid_id)
-                 THEN EXCLUDED.way_count
-                 ELSE power_grid_stats.way_count
-             END,
-             approx_km = CASE
-                 WHEN EXISTS (SELECT 1 FROM tmp_fast_affected_grids ag WHERE ag.grid_id = EXCLUDED.grid_id)
-                 THEN EXCLUDED.approx_km
-                 ELSE power_grid_stats.approx_km
-             END,
-             max_voltage = CASE
-                 WHEN EXISTS (SELECT 1 FROM tmp_fast_affected_grids ag WHERE ag.grid_id = EXCLUDED.grid_id)
-                 THEN EXCLUDED.max_voltage
-                 ELSE power_grid_stats.max_voltage
-             END,
-             colliding_seeds = EXCLUDED.colliding_seeds,
-             seams = EXCLUDED.seams,
-             updated_at = now()
-         WHERE EXISTS (SELECT 1 FROM tmp_fast_affected_grids ag WHERE ag.grid_id = EXCLUDED.grid_id)
-            OR power_grid_stats.name IS DISTINCT FROM EXCLUDED.name
-            OR power_grid_stats.colliding_seeds IS DISTINCT FROM EXCLUDED.colliding_seeds
-            OR power_grid_stats.seams IS DISTINCT FROM EXCLUDED.seams;
-
-         DELETE FROM power_grid_seams;
-         INSERT INTO power_grid_seams (
-             seed_a, seed_b, corridor_idx, hop_idx, element_kind, circuit_id,
-             osm_type, osm_id, reason, label, geom, bbox
-         ) {seams_select};
-
+         {upsert_stats};
+         {upsert_seams};
          {fast_summary_upsert};
          COMMIT;"
     );
@@ -1457,6 +1475,11 @@ async fn run_fast_stage2_locked(
         .execute(&mut **conn)
         .await
         .context("committing fast Stage 2 circuit-graph solve")?;
+
+    sqlx::raw_sql(DROP_FAST_STAGE2_TEMP_TABLES_SQL)
+        .execute(&mut **conn)
+        .await
+        .context("dropping fast Stage 2 temp tables")?;
 
     let summary = FastStage2Summary {
         circuits: circuit_count,
@@ -1576,9 +1599,7 @@ mod tests {
             bbox: [-97.71, 30.69, -97.69, 30.71],
             role: SubstationRole::Standard,
             detail: SubstationDetail::Coarse,
-            has_internal_wiring: false,
-            has_barriers: false,
-            inferred_converter: false,
+            note: None,
             way_ends: vec![(10, Some(false)), (20, Some(true))],
         }];
 

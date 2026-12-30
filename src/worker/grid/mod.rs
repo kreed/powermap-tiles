@@ -19,27 +19,39 @@ pub use solve::{
     solve_grids_from_circuits,
 };
 
-/// Compute Stage 1 electrical connectivity (mapped + synthetic circuits &
-/// substation buses) and Stage 2 synchronous AC grid membership + weighted
-/// seams, then atomically diff-upsert all sidecar tables without taking
-/// `ACCESS EXCLUSIVE` locks on Martin's read tables.
-pub async fn try_compute_and_store_grids(pool: &PgPool) -> Result<Option<GridRunSummary>> {
+/// Acquire the global grid-solver PostgreSQL advisory lock, run `f`, roll back
+/// on error, and cleanly release the lock (closing the connection if unlock fails).
+pub(crate) async fn with_grid_advisory_lock<T, F>(
+    pool: &PgPool,
+    label: &str,
+    f: F,
+) -> Result<Option<T>>
+where
+    F: for<'c> FnOnce(
+        &'c mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T>> + Send + 'c>,
+    >,
+{
     let mut conn = pool
         .acquire()
         .await
-        .context("acquiring connection for grid computation")?;
+        .with_context(|| format!("acquiring connection for {label}"))?;
 
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
         .fetch_one(&mut *conn)
         .await
-        .context("acquiring grid solver advisory lock")?;
+        .with_context(|| format!("acquiring grid solver advisory lock for {label}"))?;
     if !locked {
-        info!("another compute-grids pass holds the advisory lock; skipping");
+        info!(
+            pass = label,
+            "another grid solver pass holds the advisory lock; skipping"
+        );
         return Ok(None);
     }
 
-    let result = compute_and_store_grids_locked(&mut conn).await;
+    let result = f(&mut conn).await;
     if result.is_err() {
         let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
     }
@@ -48,10 +60,21 @@ pub async fn try_compute_and_store_grids(pool: &PgPool) -> Result<Option<GridRun
         .execute(&mut *conn)
         .await
     {
-        warn!(%err, "failed to release grid solver advisory lock; closing connection");
+        warn!(%err, pass = label, "failed to release grid solver advisory lock; closing connection");
         let _ = conn.close().await;
     }
     result.map(Some)
+}
+
+/// Compute Stage 1 electrical connectivity (mapped + synthetic circuits &
+/// substation buses) and Stage 2 synchronous AC grid membership + weighted
+/// seams, then atomically diff-upsert all sidecar tables without taking
+/// `ACCESS EXCLUSIVE` locks on Martin's read tables.
+pub async fn try_compute_and_store_grids(pool: &PgPool) -> Result<Option<GridRunSummary>> {
+    with_grid_advisory_lock(pool, "compute-grids", |conn| {
+        Box::pin(compute_and_store_grids_locked(conn))
+    })
+    .await
 }
 
 /// Unconditionally run a full Stage 1 + Stage 2 pass (wait if locked? skips if locked).

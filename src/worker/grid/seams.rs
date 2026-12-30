@@ -76,8 +76,9 @@ impl SeamAnchor {
     }
 }
 
-/// Minimum haversine distance (km) from any member way of `circuit` (or its
-/// centroid for wayless coarse substation buses) to `(lat, lon)`.
+/// Minimum haversine distance (km) from any member way of `circuit` (when `lines`
+/// is populated) or from its clamped bounding box (when `lines` is empty in fast Stage 2)
+/// to `(lat, lon)`.
 pub(crate) fn circuit_min_dist_to_point(
     c: &SolvedCircuit,
     lines: &[LineInput],
@@ -85,21 +86,67 @@ pub(crate) fn circuit_min_dist_to_point(
     lat: f64,
     lon: f64,
 ) -> f64 {
-    let mut best = f64::INFINITY;
-    for wid in &c.way_ids {
-        if let Some(&li) = way_to_idx.get(wid) {
-            let l = &lines[li];
-            let d = haversine_km(lat, lon, l.lat, l.lon);
-            if d < best {
-                best = d;
+    if !lines.is_empty() {
+        let mut best = f64::INFINITY;
+        for wid in &c.way_ids {
+            if let Some(&li) = way_to_idx.get(wid) {
+                let l = &lines[li];
+                let d = haversine_km(lat, lon, l.lat, l.lon);
+                if d < best {
+                    best = d;
+                }
             }
         }
+        if best.is_finite() {
+            return best;
+        }
     }
-    if best.is_finite() {
-        best
+    if c.bbox != [0.0, 0.0, 0.0, 0.0] {
+        let clamped_lon = lon.clamp(c.bbox[0], c.bbox[2]);
+        let clamped_lat = lat.clamp(c.bbox[1], c.bbox[3]);
+        return haversine_km(lat, lon, clamped_lat, clamped_lon);
+    }
+    if c.lat == 0.0 && c.lon == 0.0 {
+        f64::INFINITY
     } else {
         haversine_km(lat, lon, c.lat, c.lon)
     }
+}
+
+/// Match an anchor circle to the best `(root, cidx)` in the largest compatible
+/// Stage 2 connected component within `anchor.radius_km`.
+pub(crate) fn match_anchor_circuit(
+    circuit_out: &CircuitSolveOutput,
+    lines: &[LineInput],
+    way_to_idx: &HashMap<i64, usize>,
+    dsu: &mut super::seeds::Dsu,
+    comps: &HashMap<usize, super::solve::CompAcc>,
+    anchor: &SeamAnchor,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize, f64, i32, f64)> = None;
+    for (cidx, c) in circuit_out.circuits.iter().enumerate() {
+        if !c.is_active_ac() || c.freq.conflicts_with(anchor.freq) {
+            continue;
+        }
+        let dist = circuit_min_dist_to_point(c, lines, way_to_idx, anchor.lat, anchor.lon);
+        if dist > anchor.radius_km {
+            continue;
+        }
+        let root = dsu.find(cidx);
+        let comp_km = comps.get(&root).map_or(0.0, |acc| acc.approx_km);
+        let v = c.max_voltage.unwrap_or(0);
+        let better = match best {
+            None => true,
+            Some((_, _, best_km, best_v, best_d)) => {
+                comp_km > best_km
+                    || (comp_km == best_km && (v > best_v || (v == best_v && dist < best_d)))
+            }
+        };
+        if better {
+            best = Some((root, cidx, comp_km, v, dist));
+        }
+    }
+    best.map(|(root, cidx, _, _, _)| (root, cidx))
 }
 
 /// Match an anchor circle to the largest compatible Stage-2 connected component
@@ -110,35 +157,15 @@ pub(crate) fn match_anchor_root(
     topo: &mut Stage2Topology<'_>,
     anchor: &SeamAnchor,
 ) -> Option<usize> {
-    let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(lines.len());
-    for (idx, l) in lines.iter().enumerate() {
-        way_to_idx.insert(l.osm_id, idx);
-    }
-
-    let mut best: Option<(usize, f64, i32, f64)> = None;
-    for (cidx, c) in circuit_out.circuits.iter().enumerate() {
-        if !c.is_active_ac() || c.freq.conflicts_with(anchor.freq) {
-            continue;
-        }
-        let dist = circuit_min_dist_to_point(c, lines, &way_to_idx, anchor.lat, anchor.lon);
-        if dist > anchor.radius_km {
-            continue;
-        }
-        let root = topo.dsu.find(cidx);
-        let comp_km = topo.comps.get(&root).map_or(0.0, |acc| acc.approx_km);
-        let v = c.max_voltage.unwrap_or(0);
-        let better = match best {
-            None => true,
-            Some((_, best_km, best_v, best_d)) => {
-                comp_km > best_km
-                    || (comp_km == best_km && (v > best_v || (v == best_v && dist < best_d)))
-            }
-        };
-        if better {
-            best = Some((root, comp_km, v, dist));
-        }
-    }
-    best.map(|(root, _, _, _)| root)
+    match_anchor_circuit(
+        circuit_out,
+        lines,
+        &topo.way_to_idx,
+        &mut topo.dsu,
+        &topo.comps,
+        anchor,
+    )
+    .map(|(root, _)| root)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -352,46 +379,48 @@ fn edge_to_seam_element(
 }
 
 /// If a cut hop lands on a `SyntheticCircuit` with recorded internal anomalies
-/// (e.g., an unmarked 4-way crossing or voltage mismatch), expand it into the
-/// exact anomaly node(s) so triage points directly to the bad OSM node.
+/// (e.g., a voltage mismatch or operator mismatch), expand it into the exact
+/// anomaly node(s) so triage points directly to the bad OSM node.
 fn expand_circuit_hop(
     c: &SolvedCircuit,
     lines: &[LineInput],
     way_to_idx: &HashMap<i64, usize>,
 ) -> Vec<SeamElement> {
     if c.kind == SolvedCircuitKind::SyntheticCircuit && !c.anomalies.is_empty() {
-        // Prioritize unmarked crossings > voltage mismatches > operator mismatches > unsplit substation lines.
-        let best_priority = c
+        let anomaly_prio = |kind: &AnomalyKind| match kind {
+            AnomalyKind::VoltageMismatch => 0u8,
+            AnomalyKind::OperatorMismatch => 1u8,
+            AnomalyKind::UnsplitSubstationLine => 2u8,
+        };
+        // Prioritize voltage mismatches > operator mismatches > unsplit substation lines,
+        // ignoring placeholder entries without a real OSM node ID (`node_id <= 0`).
+        let Some(best_priority) = c
             .anomalies
             .iter()
-            .map(|a| match a.kind {
-                AnomalyKind::UnmarkedCrossing => 0u8,
-                AnomalyKind::VoltageMismatch => 1u8,
-                AnomalyKind::OperatorMismatch => 2u8,
-                AnomalyKind::UnsplitSubstationLine => 3u8,
-            })
+            .filter(|a| a.node_id > 0)
+            .map(|a| anomaly_prio(&a.kind))
             .min()
-            .unwrap_or(3);
+        else {
+            return vec![circuit_to_seam_element(c)];
+        };
 
         let mut out: Vec<SeamElement> = Vec::new();
         for anom in &c.anomalies {
-            let prio = match anom.kind {
-                AnomalyKind::UnmarkedCrossing => 0u8,
-                AnomalyKind::VoltageMismatch => 1u8,
-                AnomalyKind::OperatorMismatch => 2u8,
-                AnomalyKind::UnsplitSubstationLine => 3u8,
-            };
-            if prio != best_priority {
+            if anom.node_id <= 0 || anomaly_prio(&anom.kind) != best_priority {
                 continue;
             }
-            let (lat, lon) = anom
+            let (lat_sum, lon_sum, cnt) = anom
                 .incident_ways
                 .iter()
                 .filter_map(|wid| way_to_idx.get(wid).map(|&li| &lines[li]))
                 .fold((0.0_f64, 0.0_f64, 0usize), |(la, lo, cnt), l| {
                     (la + l.lat, lo + l.lon, cnt + 1)
-                })
-                .pipe_coords(c.lat, c.lon);
+                });
+            let (lat, lon) = if cnt > 0 {
+                (lat_sum / cnt as f64, lon_sum / cnt as f64)
+            } else {
+                (c.lat, c.lon)
+            };
 
             out.push(SeamElement::Node {
                 osm_id: anom.node_id,
@@ -410,20 +439,6 @@ fn expand_circuit_hop(
         }
     }
     vec![circuit_to_seam_element(c)]
-}
-
-trait AvgCoords {
-    fn pipe_coords(self, fallback_lat: f64, fallback_lon: f64) -> (f64, f64);
-}
-
-impl AvgCoords for (f64, f64, usize) {
-    fn pipe_coords(self, fallback_lat: f64, fallback_lon: f64) -> (f64, f64) {
-        if self.2 > 0 {
-            (self.0 / self.2 as f64, self.1 / self.2 as f64)
-        } else {
-            (fallback_lat, fallback_lon)
-        }
-    }
 }
 
 /// Compute a weighted vertex- and edge-capacitated multi-source / multi-sink
@@ -446,11 +461,6 @@ pub(crate) fn find_weighted_circuit_seams(
     anchor_b: &SeamAnchor,
     max_cut_corridors: usize,
 ) -> SeamCut {
-    let mut cid_to_idx: HashMap<i64, usize> = HashMap::with_capacity(circuit_out.circuits.len());
-    for (idx, c) in circuit_out.circuits.iter().enumerate() {
-        cid_to_idx.insert(c.circuit_id, idx);
-    }
-
     // 1. Collect active AC circuits in this colliding component.
     let mut comp_circuits: Vec<usize> = Vec::new();
     let mut global_to_local: HashMap<usize, usize> = HashMap::new();
@@ -467,10 +477,8 @@ pub(crate) fn find_weighted_circuit_seams(
     }
 
     // 2. Identify super-source (anchor_a) and super-sink (anchor_b) circuits.
-    let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(lines.len());
-    for (idx, l) in lines.iter().enumerate() {
-        way_to_idx.insert(l.osm_id, idx);
-    }
+    let cid_to_idx = &topo.cid_to_idx;
+    let way_to_idx = &topo.way_to_idx;
 
     let mut is_source = vec![false; m];
     let mut is_sink = vec![false; m];
@@ -480,14 +488,14 @@ pub(crate) fn find_weighted_circuit_seams(
     for (local, &cidx) in comp_circuits.iter().enumerate() {
         let c = &circuit_out.circuits[cidx];
         if !c.freq.conflicts_with(anchor_a.freq)
-            && circuit_min_dist_to_point(c, lines, &way_to_idx, anchor_a.lat, anchor_a.lon)
+            && circuit_min_dist_to_point(c, lines, way_to_idx, anchor_a.lat, anchor_a.lon)
                 <= anchor_a.radius_km
         {
             is_source[local] = true;
             source_count += 1;
         }
         if !c.freq.conflicts_with(anchor_b.freq)
-            && circuit_min_dist_to_point(c, lines, &way_to_idx, anchor_b.lat, anchor_b.lon)
+            && circuit_min_dist_to_point(c, lines, way_to_idx, anchor_b.lat, anchor_b.lon)
                 <= anchor_b.radius_km
         {
             is_sink[local] = true;
@@ -742,14 +750,7 @@ pub(crate) fn find_weighted_circuit_seams(
                 if hops.is_empty()
                     && let Some(kind) = split_by_in.get(&cur)
                 {
-                    append_split_hops(
-                        kind,
-                        circuit_out,
-                        lines,
-                        &way_to_idx,
-                        &cid_to_idx,
-                        &mut hops,
-                    );
+                    append_split_hops(kind, circuit_out, lines, way_to_idx, cid_to_idx, &mut hops);
                 }
                 break;
             };
@@ -760,14 +761,7 @@ pub(crate) fn find_weighted_circuit_seams(
             if next_node == cur + 1
                 && let Some(kind) = split_by_in.get(&cur)
             {
-                append_split_hops(
-                    kind,
-                    circuit_out,
-                    lines,
-                    &way_to_idx,
-                    &cid_to_idx,
-                    &mut hops,
-                );
+                append_split_hops(kind, circuit_out, lines, way_to_idx, cid_to_idx, &mut hops);
             }
 
             cur = next_node;
@@ -1020,14 +1014,7 @@ pub async fn trace_grid_seams(
     if !way_ids_needed.is_empty() {
         let ids: Vec<i64> = way_ids_needed.into_iter().collect();
         let rows = sqlx::query(
-            "SELECT
-                 osm_id,
-                 name,
-                 operator,
-                 max_voltage,
-                 line_subtype,
-                 ST_Y(ST_Transform(ST_PointOnSurface(geom), 4326)) AS lat,
-                 ST_X(ST_Transform(ST_PointOnSurface(geom), 4326)) AS lon
+            "SELECT osm_id, name, operator, max_voltage
              FROM power_line
              WHERE osm_id = ANY($1)",
         )
@@ -1055,11 +1042,8 @@ pub async fn trace_grid_seams(
             "SELECT
                  poly.osm_type::text AS osm_type,
                  poly.osm_id,
-                 poly.substation,
                  pt.name,
-                 pt.operator,
-                 ST_Y(ST_Transform(ST_PointOnSurface(poly.geom), 4326)) AS lat,
-                 ST_X(ST_Transform(ST_PointOnSurface(poly.geom), 4326)) AS lon
+                 pt.operator
              FROM power_polygon poly
              LEFT JOIN power_point pt
                ON pt.osm_type = poly.osm_type AND pt.osm_id = poly.osm_id
@@ -1087,13 +1071,6 @@ pub async fn trace_grid_seams(
             }
         }
     }
-
-    sqlx::raw_sql(
-        "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes, tmp_conv_polys, tmp_dc_subs;",
-    )
-    .execute(&mut *conn)
-    .await
-    .ok();
 
     for (anchor_a, anchor_b, dist_km, cut) in results {
         println!(
@@ -1239,7 +1216,7 @@ fn print_corridor(
 #[cfg(test)]
 mod tests {
     use super::super::circuits::{
-        MappedCircuitInput, MappedRelationKind, SubstationDetail, SubstationInput, SubstationRole,
+        CircuitAnomaly, MappedCircuitInput, SubstationDetail, SubstationInput, SubstationRole,
         format_voltage_pretty,
     };
     use super::*;
@@ -1289,15 +1266,12 @@ mod tests {
             bbox: [-91.51, 34.49, -91.49, 34.51],
             role: SubstationRole::Standard,
             detail: SubstationDetail::Coarse,
-            has_internal_wiring: false,
-            has_barriers: false,
-            inferred_converter: false,
+            note: None,
             way_ends: vec![(102, Some(false)), (202, Some(false))],
         }];
         let mapped = vec![
             MappedCircuitInput {
                 osm_id: 7001,
-                rel_kind: MappedRelationKind::Circuit,
                 non_bridging: false,
                 non_bridging_reason: None,
                 max_voltage: Some(345_000),
@@ -1311,7 +1285,6 @@ mod tests {
             },
             MappedCircuitInput {
                 osm_id: 7002,
-                rel_kind: MappedRelationKind::Circuit,
                 non_bridging: false,
                 non_bridging_reason: None,
                 max_voltage: Some(345_000),
@@ -1365,20 +1338,27 @@ mod tests {
     }
 
     #[test]
-    fn weighted_min_cut_pinpoints_unmarked_crossing_inside_synthetic_circuit() {
-        // ERCOT mapped circuit 7001 -> unmapped line 9001 crossing unmapped line 9002 at
-        // unmarked 4-way node 555 -> Eastern mapped circuit 7002.
-        // Local anomaly expansion must pinpoint node 555!
+    fn weighted_min_cut_pinpoints_voltage_mismatch_inside_synthetic_circuit() {
+        // ERCOT mapped circuit 7001 -> unmapped 345 kV line 9001 meeting unmapped 230 kV
+        // line 9002 at node 555 -> Eastern mapped circuit 7002.
+        // Local anomaly expansion must pinpoint voltage_mismatch node 555!
+        let mut line_230 = make_line(9002, 34.10, -92.00, &[201, 555, 202]);
+        line_230.max_voltage = Some(230_000);
+        line_230.voltages = vec![230_000];
+        line_230.voltage_pretty = Some("230 kV".to_owned());
+        let mut eastern_230 = make_line(201, 39.95, -82.99, &[200, 201]);
+        eastern_230.max_voltage = Some(230_000);
+        eastern_230.voltages = vec![230_000];
+        eastern_230.voltage_pretty = Some("230 kV".to_owned());
         let lines = vec![
             make_line(101, 30.65, -97.70, &[100, 101]),
             make_line(9001, 34.00, -92.00, &[101, 555, 102]),
-            make_line(9002, 34.10, -92.00, &[201, 555, 202]),
-            make_line(201, 39.95, -82.99, &[200, 201]),
+            line_230,
+            eastern_230,
         ];
         let mapped = vec![
             MappedCircuitInput {
                 osm_id: 7001,
-                rel_kind: MappedRelationKind::Circuit,
                 non_bridging: false,
                 non_bridging_reason: None,
                 max_voltage: Some(345_000),
@@ -1392,11 +1372,10 @@ mod tests {
             },
             MappedCircuitInput {
                 osm_id: 7002,
-                rel_kind: MappedRelationKind::Circuit,
                 non_bridging: false,
                 non_bridging_reason: None,
-                max_voltage: Some(345_000),
-                voltage_pretty: Some("345 kV".to_owned()),
+                max_voltage: Some(230_000),
+                voltage_pretty: Some("230 kV".to_owned()),
                 freq: LineFreq::Hz60,
                 frequency_raw: Some("60".to_owned()),
                 is_dc: false,
@@ -1428,11 +1407,62 @@ mod tests {
                 assert_eq!(corridors.len(), 1);
                 assert!(corridors[0].hops.iter().any(|h| matches!(
                     h,
-                    SeamElement::Node { osm_id: 555, reason, .. } if reason == "unmarked_crossing"
-                )), "expected unmarked_crossing node 555 in seam hops: {corridors:?}");
+                    SeamElement::Node { osm_id: 555, reason, .. } if reason == "voltage_mismatch"
+                )), "expected voltage_mismatch node 555 in seam hops: {corridors:?}");
             }
             other => panic!("expected MinCut pinpointing node 555, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn fast_stage2_clamped_bbox_distance_and_zero_node_anomaly_guard() {
+        // Long circuit whose centroid is ~350 km away from seed (30.65, -97.70) while its
+        // bounding box encloses the seed -> clamped bbox distance must be 0 km in fast Stage 2.
+        let c = SolvedCircuit {
+            circuit_id: -42,
+            kind: SolvedCircuitKind::SyntheticCircuit,
+            non_bridging: false,
+            non_bridging_reason: None,
+            non_bridging_via_node_id: None,
+            substation_osm_type: None,
+            substation_osm_id: None,
+            bus_index: None,
+            bus_count: None,
+            max_voltage: Some(345_000),
+            voltage_pretty: Some("345 kV".to_owned()),
+            freq: LineFreq::Hz60,
+            frequency_raw: Some("60".to_owned()),
+            is_dc: false,
+            length_km: 500.0,
+            effective_km: 500.0,
+            lat: 34.0,
+            lon: -97.7,
+            bbox: [-98.0, 30.0, -97.0, 38.0],
+            substation_names: vec![],
+            anchor_osm_id: 100,
+            anchor_is_split: false,
+            way_ids: vec![100],
+            anomalies: vec![CircuitAnomaly {
+                node_id: 0,
+                kind: AnomalyKind::VoltageMismatch,
+                incident_ways: vec![100],
+            }],
+        };
+        let dist = circuit_min_dist_to_point(&c, &[], &HashMap::new(), 30.65, -97.70);
+        assert!(
+            dist < 1e-6,
+            "expected clamped bbox distance ~0 km in fast Stage 2, got {dist}"
+        );
+
+        // Placeholder anomaly with `node_id == 0` must fall back to circuit element, never node/0.
+        let hops = expand_circuit_hop(&c, &[], &HashMap::new());
+        assert!(matches!(
+            hops.as_slice(),
+            [SeamElement::Circuit {
+                circuit_id: -42,
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -1457,7 +1487,6 @@ mod tests {
             .iter()
             .map(|l| MappedCircuitInput {
                 osm_id: l.osm_id + 10_000,
-                rel_kind: MappedRelationKind::Circuit,
                 non_bridging: false,
                 non_bridging_reason: None,
                 max_voltage: l.max_voltage,
