@@ -1991,6 +1991,51 @@ impl<'a> Stage1Ctx<'a> {
                 })
                 .or_else(|| max_voltage.map(format_voltage_pretty));
 
+            let coarse_runs = self
+                .fine_sub_runs
+                .get(&(sub.osm_type, sub.osm_id))
+                .cloned()
+                .unwrap_or_default();
+            let mut coarse_way_ids: Vec<i64> = Vec::new();
+            let mut coarse_way_runs: Vec<(usize, usize)> = Vec::new();
+            for &ridx in &coarse_runs {
+                self.runs[ridx].circuit_id = Some(bus_cid);
+                let r = &self.runs[ridx];
+                let li = r.line_idx;
+                let l = &self.lines[li];
+                if !coarse_way_ids.contains(&l.osm_id) {
+                    coarse_way_ids.push(l.osm_id);
+                }
+                let (rs, re) = self.line_run_range[li];
+                let is_split = (re - rs) > 1;
+                if is_split {
+                    coarse_way_runs.push((li, r.run_idx));
+                    self.members.push(SolvedCircuitMember {
+                        circuit_id: bus_cid,
+                        member_kind: 'L',
+                        osm_type: 'W',
+                        osm_id: l.osm_id,
+                        part_idx: r.run_idx as i64,
+                    });
+                } else {
+                    self.members.push(SolvedCircuitMember {
+                        circuit_id: bus_cid,
+                        member_kind: 'L',
+                        osm_type: 'W',
+                        osm_id: l.osm_id,
+                        part_idx: -1,
+                    });
+                }
+                for &nid in &l.nodes[r.start..r.end] {
+                    if !self.crossing_nodes.contains(&nid) {
+                        self.coarse_sub_terminal_buses
+                            .entry(nid)
+                            .or_default()
+                            .push(bus_cid);
+                    }
+                }
+            }
+
             let cidx = self.circuits.len();
             self.circuits.push(SolvedCircuit {
                 circuit_id: bus_cid,
@@ -2016,8 +2061,8 @@ impl<'a> Stage1Ctx<'a> {
                 substation_names: sub.name.clone().into_iter().collect(),
                 anchor_osm_id: sub.osm_id,
                 anchor_is_split: false,
-                way_ids: Vec::new(),
-                way_runs: Vec::new(),
+                way_ids: coarse_way_ids,
+                way_runs: coarse_way_runs,
                 anomalies: Vec::new(),
             });
             self.circuit_id_to_idx.insert(bus_cid, cidx);
@@ -2055,8 +2100,9 @@ impl<'a> Stage1Ctx<'a> {
                     }
                 }
             }
-            self.coarse_bus_members
-                .insert(bus_cid, ac_incident_cids.iter().copied().collect());
+            let mut members_set: HashSet<i64> = ac_incident_cids.iter().copied().collect();
+            members_set.insert(bus_cid);
+            self.coarse_bus_members.insert(bus_cid, members_set);
             for &(wid, is_start) in &sub.way_ends {
                 if let Some(&li) = self.way_to_idx.get(&wid) {
                     if self.lines[li].is_dc || self.lines[li].is_non_bridging() {
@@ -2971,6 +3017,81 @@ mod tests {
                 .iter()
                 .all(|e| e.link_kind == CircuitLinkKind::SubstationEndpoint),
             "expected only SubstationEndpoint edges through coarse bus, got {:?}",
+            out.edges
+        );
+        assert_eq!(out.edges.len(), 2);
+    }
+
+    #[test]
+    fn covered_internal_way_inside_coarse_substation_is_absorbed_without_spurious_crossing() {
+        // External 345 kV line starts at node 10 inside coarse substation W5179, passes through
+        // interior node 20 (still inside W5179) where a completely-covered internal U-loop way
+        // crosses it, then exits east to node 30. External 230 kV line terminates at node 10.
+        let mut internal_loop = make_line(1393, Some(345_000), &[11, 20, 12]);
+        internal_loop.in_substation = Some(('W', 5179));
+        let ext_345 = make_line(6110, Some(345_000), &[10, 20, 30]);
+        let ext_230 = make_line(5179, Some(230_000), &[40, 10]);
+
+        let subs = vec![SubstationInput {
+            osm_type: 'W',
+            osm_id: 5179,
+            name: Some("Transformer Yard".to_owned()),
+            max_voltage: Some(345_000),
+            voltage_pretty: Some("345 kV; 230 kV".to_owned()),
+            lat: 45.66,
+            lon: -122.655,
+            bbox: [-122.656, 45.659, -122.655, 45.660],
+            role: SubstationRole::Standard,
+            detail: SubstationDetail::Coarse,
+            has_internal_wiring: false,
+            has_barriers: false,
+            inferred_converter: false,
+            way_ends: vec![
+                (6110, Some(true)),
+                (5179, Some(false)),
+                (1393, Some(true)),
+                (1393, Some(false)),
+            ],
+        }];
+
+        let out = solve_circuits(
+            &[internal_loop, ext_345, ext_230],
+            &HashMap::new(),
+            &HashSet::new(),
+            &subs,
+            &[],
+        );
+
+        let ext_links: Vec<&SolvedCircuit> = out
+            .circuits
+            .iter()
+            .filter(|c| c.kind == SolvedCircuitKind::SyntheticCircuit)
+            .collect();
+        assert_eq!(ext_links.len(), 2);
+        assert!(
+            ext_links.iter().all(|c| c.anomalies.is_empty()),
+            "expected no spurious crossing anomaly inside coarse substation, got {:?}",
+            ext_links
+                .iter()
+                .map(|c| (&c.way_ids, &c.anomalies))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            ext_links.iter().all(|c| !c.way_ids.contains(&1393)),
+            "covered internal way 1393 must not leak into external synthetic links"
+        );
+
+        let coarse = out
+            .circuits
+            .iter()
+            .find(|c| c.kind == SolvedCircuitKind::SyntheticBusCoarse)
+            .expect("expected coarse bus");
+        assert_eq!(coarse.way_ids, vec![1393]);
+        assert!(
+            out.edges
+                .iter()
+                .all(|e| e.link_kind == CircuitLinkKind::SubstationEndpoint),
+            "expected only SubstationEndpoint edges, got {:?}",
             out.edges
         );
         assert_eq!(out.edges.len(), 2);

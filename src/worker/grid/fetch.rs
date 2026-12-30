@@ -45,7 +45,8 @@ pub(crate) async fn fetch_circuit_graph_scoped(
     materialize_barriers_and_converters(conn, scope, has_slim_ways).await?;
     let (blocked_nodes, crossing_nodes) =
         fetch_barrier_and_crossing_nodes(conn, has_slim_ways).await?;
-    let (substations, fine_types, fine_ids) = fetch_substations(conn, scope).await?;
+    let (substations, fine_types, fine_ids, coarse_types, coarse_ids) =
+        fetch_substations(conn, scope).await?;
 
     // Materialize `tmp_fine_subs` for tagging internal busbar/bay ways and
     // substation-contained ties (including across multipolygon yards / holes)
@@ -75,6 +76,33 @@ pub(crate) async fn fetch_circuit_graph_scoped(
     .await
     .context("indexing tmp_fine_subs")?;
 
+    // Materialize `tmp_coarse_subs` so unmapped internal ways completely covered
+    // by a coarse standard substation are absorbed into its coarse bus instead of
+    // leaking out as external synthetic circuits / spurious crossings.
+    sqlx::query(
+        "CREATE TEMP TABLE tmp_coarse_subs AS
+         SELECT
+             p.osm_type,
+             p.osm_id,
+             p.geom,
+             ST_Area(p.geom) AS area
+         FROM unnest($1::text[], $2::bigint[]) AS c(osm_type, osm_id)
+         JOIN power_polygon p
+           ON p.osm_type = c.osm_type::char(1) AND p.osm_id = c.osm_id",
+    )
+    .bind(&coarse_types)
+    .bind(&coarse_ids)
+    .execute(&mut **conn)
+    .await
+    .context("materializing tmp_coarse_subs")?;
+    sqlx::raw_sql(
+        "CREATE INDEX ON tmp_coarse_subs USING gist (geom);
+         ANALYZE tmp_coarse_subs;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("indexing tmp_coarse_subs")?;
+
     let lines = fetch_lines(conn, scope, has_slim_ways).await?;
     let mapped_circuits = fetch_mapped_circuits(conn, scope).await?;
 
@@ -94,7 +122,7 @@ async fn materialize_barriers_and_converters(
 ) -> Result<()> {
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
-                              tmp_conv_polys, tmp_inferred_conv_subs, tmp_fine_subs;",
+                              tmp_conv_polys, tmp_inferred_conv_subs, tmp_fine_subs, tmp_coarse_subs;",
     )
     .execute(&mut **conn)
     .await?;
@@ -430,7 +458,13 @@ async fn fetch_barrier_and_crossing_nodes(
 async fn fetch_substations(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     scope: FetchScope,
-) -> Result<(Vec<SubstationInput>, Vec<String>, Vec<i64>)> {
+) -> Result<(
+    Vec<SubstationInput>,
+    Vec<String>,
+    Vec<i64>,
+    Vec<String>,
+    Vec<i64>,
+)> {
     let way_scope_join = match scope {
         FetchScope::Full => "",
         FetchScope::Delta => "JOIN tmp_delta_scope_ways sw ON sw.osm_id = l.osm_id",
@@ -609,6 +643,8 @@ async fn fetch_substations(
     let mut substations = Vec::with_capacity(sub_rows.len());
     let mut fine_types = Vec::new();
     let mut fine_ids = Vec::new();
+    let mut coarse_types = Vec::new();
+    let mut coarse_ids = Vec::new();
 
     for r in sub_rows {
         let osm_type_str: String = r.get("osm_type");
@@ -644,6 +680,8 @@ async fn fetch_substations(
             fine_ids.push(osm_id);
             (SubstationRole::Standard, SubstationDetail::Detailed, false)
         } else {
+            coarse_types.push(osm_type_str.clone());
+            coarse_ids.push(osm_id);
             (SubstationRole::Standard, SubstationDetail::Coarse, false)
         };
         let way_ids: Vec<i64> = r.get("way_ids");
@@ -677,7 +715,7 @@ async fn fetch_substations(
         });
     }
 
-    Ok((substations, fine_types, fine_ids))
+    Ok((substations, fine_types, fine_ids, coarse_types, coarse_ids))
 }
 
 async fn fetch_lines(
@@ -744,8 +782,8 @@ async fn fetch_lines(
              ST_XMax(ST_Transform(ST_Envelope(l.geom), 4326)) AS east,
              ST_YMax(ST_Transform(ST_Envelope(l.geom), 4326)) AS north,
              {nodes_expr},
-             fs.sub_type,
-             fs.sub_id
+             COALESCE(fs.sub_type, cs.sub_type) AS sub_type,
+             COALESCE(fs.sub_id, cs.sub_id) AS sub_id
          FROM power_line l
          {way_scope_join}
          {slim_join}
@@ -766,6 +804,15 @@ async fn fetch_lines(
              ORDER BY f.area ASC
              LIMIT 1
          ) fs ON true
+         LEFT JOIN LATERAL (
+             SELECT c.osm_type::text AS sub_type, c.osm_id AS sub_id
+             FROM tmp_coarse_subs c
+             WHERE fs.sub_id IS NULL
+               AND NOT l.is_dc
+               AND ST_Covers(c.geom, l.geom)
+             ORDER BY c.area ASC
+             LIMIT 1
+         ) cs ON true
          WHERE l.kind IN ('line', 'cable')
            AND NOT l.disused AND NOT l.construction
            AND (
