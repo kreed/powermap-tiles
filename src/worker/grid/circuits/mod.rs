@@ -5,6 +5,9 @@ mod synthesize;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use tracing::info;
 
 use super::seeds::{Dsu, LineFreq};
 pub use super::types::*;
@@ -583,6 +586,7 @@ pub fn solve_circuits(
     substations: &[SubstationInput],
     mapped_circuits: &[MappedCircuitInput],
 ) -> CircuitSolveOutput {
+    let t_total = Instant::now();
     let mut ctx = Stage1Ctx::new(
         lines,
         blocked_nodes,
@@ -590,13 +594,59 @@ pub fn solve_circuits(
         substations,
         mapped_circuits.len(),
     );
+    let init_ms = t_total.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
     ctx.resolve_mapped_circuits(mapped_circuits);
+    let mapped_ms = t.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
     ctx.split_unmapped_ways();
+    let split_ms = t.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
     ctx.synthesize_fine_substation_buses();
+    let fine_bus_ms = t.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
     ctx.synthesize_inter_substation_circuits();
+    let syn_ac_ms = t.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
     ctx.synthesize_dc_circuits();
+    let syn_dc_ms = t.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
     ctx.synthesize_open_circuits();
+    let syn_open_ms = t.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
     ctx.synthesize_coarse_substation_buses();
+    let coarse_bus_ms = t.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
     ctx.emit_edges();
-    ctx.finish()
+    let edges_ms = t.elapsed().as_millis() as u64;
+
+    let t = Instant::now();
+    let out = ctx.finish();
+    let finish_ms = t.elapsed().as_millis() as u64;
+
+    if lines.len() >= 10_000 {
+        info!(
+            init_ms,
+            mapped_ms,
+            split_ms,
+            fine_bus_ms,
+            syn_ac_ms,
+            syn_dc_ms,
+            syn_open_ms,
+            coarse_bus_ms,
+            edges_ms,
+            finish_ms,
+            total_ms = t_total.elapsed().as_millis() as u64,
+            "Stage 1 pure-Rust pass breakdown"
+        );
+    }
+    out
 }

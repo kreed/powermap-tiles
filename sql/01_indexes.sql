@@ -175,8 +175,36 @@ CREATE INDEX IF NOT EXISTS power_point_z10_cap_idx
 CREATE INDEX IF NOT EXISTS power_point_geom_idx
     ON power_point USING gist (geom);
 
+CREATE INDEX IF NOT EXISTS power_point_barriers_idx
+    ON power_point USING gist (geom)
+    WHERE kind = 'converter'
+       OR (osm_type = 'N' AND ((normally_open AND kind = 'switch') OR lower(trim(COALESCE(jumper, ''))) = 'no'))
+       OR (
+           osm_type = 'N'
+           AND line_management IS NOT NULL
+           AND 'cross' = ANY(string_to_array(lower(replace(line_management, ' ', '')), ';'))
+       );
+
+CREATE INDEX IF NOT EXISTS power_point_equip_idx
+    ON power_point USING gist (geom)
+    WHERE kind IN ('switch', 'transformer', 'compensator')
+      AND NOT disused AND NOT construction;
+
+CREATE INDEX IF NOT EXISTS power_point_grid_attach_idx
+    ON power_point USING gist (geom)
+    WHERE kind IN ('substation', 'plant', 'generator')
+      AND NOT disused AND NOT construction;
+
 CREATE INDEX IF NOT EXISTS power_polygon_geom_idx
     ON power_polygon USING gist (geom);
+
+CREATE INDEX IF NOT EXISTS power_polygon_substation_idx
+    ON power_polygon USING gist (geom)
+    WHERE kind = 'substation' AND NOT disused AND NOT construction;
+
+CREATE INDEX IF NOT EXISTS power_polygon_plant_idx
+    ON power_polygon USING gist (geom)
+    WHERE kind = 'plant' AND NOT disused AND NOT construction;
 
 CREATE INDEX IF NOT EXISTS power_circuit_osm_id_idx
     ON power_circuit (osm_id);
