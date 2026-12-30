@@ -1523,7 +1523,7 @@ async fn commit_full_stage_transaction(
 
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_barrier_pts, tmp_conv_barrier_nodes,
-                              tmp_conv_polys, tmp_inferred_conv_subs, tmp_fine_subs, tmp_mapped_dc_ways,
+                              tmp_conv_polys, tmp_inferred_conv_subs, tmp_fine_subs, tmp_coarse_subs, tmp_mapped_dc_ways,
                               tmp_labeled_line_endpoints,
                               power_solved_circuit_stage, power_solved_circuit_member_stage,
                               power_solved_circuit_edge_stage, power_solved_substation_stage,
