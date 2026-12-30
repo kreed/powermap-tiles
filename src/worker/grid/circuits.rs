@@ -1803,9 +1803,42 @@ impl<'a> Stage1Ctx<'a> {
     fn synthesize_coarse_substation_buses(&mut self) {
         for sub in self.substations {
             let mut incident_cids: Vec<i64> = Vec::new();
+            let mut cid_to_end_nodes: HashMap<i64, Vec<i64>> = HashMap::new();
             for &(wid, is_start) in &sub.way_ends {
                 if let Some(&li) = self.way_to_idx.get(&wid) {
-                    incident_cids.extend(self.circuits_at_way_end(li, is_start));
+                    let nodes = &self.lines[li].nodes;
+                    let mut end_nids: Vec<i64> = Vec::with_capacity(2);
+                    match is_start {
+                        Some(true) => {
+                            if let Some(&nid) = nodes.first() {
+                                end_nids.push(nid);
+                            }
+                        }
+                        Some(false) => {
+                            if let Some(&nid) = nodes.last() {
+                                end_nids.push(nid);
+                            }
+                        }
+                        None => {
+                            if let Some(&nid) = nodes.first() {
+                                end_nids.push(nid);
+                            }
+                            if let Some(&nid) = nodes.last()
+                                && !end_nids.contains(&nid)
+                            {
+                                end_nids.push(nid);
+                            }
+                        }
+                    }
+                    for cid in self.circuits_at_way_end(li, is_start) {
+                        incident_cids.push(cid);
+                        if !end_nids.is_empty() {
+                            cid_to_end_nodes
+                                .entry(cid)
+                                .or_default()
+                                .extend(end_nids.iter().copied());
+                        }
+                    }
                 }
             }
             if sub.detail == SubstationDetail::Detailed
@@ -1997,14 +2030,30 @@ impl<'a> Stage1Ctx<'a> {
             });
 
             for &other_cid in &ac_incident_cids {
-                self.push_edge(
-                    bus_cid,
-                    other_cid,
-                    CircuitLinkKind::SubstationEndpoint,
-                    Some(sub.osm_type),
-                    sub.osm_id,
-                    1,
-                );
+                let mut end_nids = cid_to_end_nodes.remove(&other_cid).unwrap_or_default();
+                end_nids.sort_unstable();
+                end_nids.dedup();
+                if end_nids.is_empty() {
+                    self.push_edge(
+                        bus_cid,
+                        other_cid,
+                        CircuitLinkKind::SubstationEndpoint,
+                        Some(sub.osm_type),
+                        sub.osm_id,
+                        1,
+                    );
+                } else {
+                    for nid in end_nids {
+                        self.push_edge(
+                            bus_cid,
+                            other_cid,
+                            CircuitLinkKind::SubstationEndpoint,
+                            Some('N'),
+                            nid,
+                            1,
+                        );
+                    }
+                }
             }
             self.coarse_bus_members
                 .insert(bus_cid, ac_incident_cids.iter().copied().collect());
@@ -2871,6 +2920,12 @@ mod tests {
             .collect();
         assert_eq!(coarse_edges.len(), 2);
         assert!(coarse_edges.iter().all(|e| e.weight == 1));
+        let mut coarse_vias: Vec<(Option<char>, i64)> = coarse_edges
+            .iter()
+            .map(|e| (e.via_osm_type, e.via_osm_id))
+            .collect();
+        coarse_vias.sort_unstable();
+        assert_eq!(coarse_vias, vec![(Some('N'), 21), (Some('N'), 22)]);
     }
 
     #[test]

@@ -165,6 +165,8 @@ pub(crate) fn circuit_edges_agg_select_sql(
                      ORDER BY
                          (d.link_kind IN ('unmarked_crossing', 'voltage_mismatch') OR d.is_intertie) DESC,
                          COALESCE(npc.max_voltage, nsc.max_voltage) DESC NULLS LAST,
+                         (nsc.circuit_id < 0) ASC,
+                         COALESCE(nsc.length_km, 0.0) DESC,
                          d.peer_id,
                          d.link_kind,
                          d.via_osm_id
@@ -182,6 +184,7 @@ pub(crate) fn circuit_edges_agg_select_sql(
                      ),
                      'v', COALESCE(npc.voltage_pretty, nsc.voltage_pretty),
                      'mv', COALESCE(npc.max_voltage, nsc.max_voltage),
+                     'km', NULLIF(nsc.length_km, 0.0),
                      'g', nsc.grid_id,
                      'bi', CASE WHEN nsc.bus_count > 1 THEN nsc.bus_index END,
                      'bc', CASE WHEN nsc.bus_count > 1 THEN nsc.bus_count END,
