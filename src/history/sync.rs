@@ -174,19 +174,23 @@ const POLYGON_VISUAL_CHANGED_EXPR: &str = "(
 )";
 
 /// Line low-zoom eligibility predicate matching `sql/history/02_postload.sql`.
+/// Wrapped in `COALESCE(..., false)` so `RETURNING` decoded into `bool` never sees
+/// SQL `NULL` when `max_voltage` is `NULL` on non-DC lines.
 fn line_lowzoom_eligible(prefix: &str) -> String {
     format!(
-        "({prefix}kind IN ('line', 'cable') \
+        "COALESCE({prefix}kind IN ('line', 'cable') \
          AND ({prefix}max_voltage >= 40000 OR {prefix}is_dc) \
-         AND NOT {prefix}disused)"
+         AND NOT {prefix}disused, false)"
     )
 }
 
 /// Point low-zoom eligibility predicate matching `sql/history/02_postload.sql`.
+/// Wrapped in `COALESCE(..., false)` so `RETURNING` decoded into `bool` never sees
+/// SQL `NULL` when `max_voltage` or `capacity` is `NULL`.
 fn point_lowzoom_eligible(prefix: &str) -> String {
     format!(
-        "(({prefix}kind = 'substation' AND ({prefix}max_voltage >= 40000 OR {prefix}is_dc)) \
-         OR ({prefix}kind = 'plant' AND NOT {prefix}disused AND {prefix}capacity > 30000000))"
+        "COALESCE(({prefix}kind = 'substation' AND ({prefix}max_voltage >= 40000 OR {prefix}is_dc)) \
+         OR ({prefix}kind = 'plant' AND NOT {prefix}disused AND {prefix}capacity > 30000000), false)"
     )
 }
 
@@ -1093,4 +1097,22 @@ pub async fn reconcile_from_live(pool: &PgPool, batch_size: i64) -> Result<Recon
         polygons_enqueued,
         sync,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowzoom_predicates_coalesce_null_to_false() {
+        let line_expr = line_lowzoom_eligible("h.");
+        assert!(line_expr.starts_with("COALESCE("));
+        assert!(line_expr.ends_with(", false)"));
+        assert!(line_expr.contains("h.max_voltage >= 40000"));
+
+        let point_expr = point_lowzoom_eligible("l.");
+        assert!(point_expr.starts_with("COALESCE("));
+        assert!(point_expr.ends_with(", false)"));
+        assert!(point_expr.contains("l.capacity > 30000000"));
+    }
 }
