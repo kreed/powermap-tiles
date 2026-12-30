@@ -1409,9 +1409,28 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     assert!(
         split_feats_z8.iter().all(|props| {
             matches!(props.get("circuit_ids"), Some(Value::String(s)) if s.starts_with(';') && s.ends_with(';'))
+                && props.get("circuit_rels").is_none()
+        }),
+        "z8 split features for way 2015 should emit per-part circuit_ids and omit circuit_rels below z13"
+    );
+    let (x13_split, y13_split) = tile_coords(49.712, 6.312, 13);
+    let mvt_z13_split = fetch_tile(&pool, 13, x13_split, y13_split).await;
+    let lines_z13_split = layer_features(&mvt_z13_split, "power-line");
+    let split_feats_z13: Vec<_> = lines_z13_split
+        .iter()
+        .filter(|props| as_int(props.get("osm_id")) == Some(2015))
+        .collect();
+    assert_eq!(
+        split_feats_z13.len(),
+        2,
+        "z13 raw MVT should emit 2 split features for way 2015"
+    );
+    assert!(
+        split_feats_z13.iter().all(|props| {
+            matches!(props.get("circuit_ids"), Some(Value::String(s)) if s.starts_with(';') && s.ends_with(';'))
                 && matches!(props.get("circuit_rels"), Some(Value::String(s)) if s.contains("\"k\":"))
         }),
-        "z8 split features for way 2015 should emit per-part circuit_ids and circuit_rels"
+        "z13 split features for way 2015 should emit per-part circuit_ids and circuit_rels"
     );
 
     let (x11_sub, y11_sub) = tile_coords(49.712, 6.312, 11);
@@ -1780,8 +1799,9 @@ async fn circuit_views_and_tiles_work_end_to_end() {
         "z4 power-line missing circuit_ids containing ;1003;"
     );
 
-    // 4. z12 power_tile projects `circuit_ids` + `circuit_rels` on lines (modern + legacy +
-    //    multi-circuit), substation points, substation polygons, and substation outlines.
+    // 4. z12 power_tile keeps lightweight `circuit_ids` for highlighting while omitting
+    //    heavy `circuit_rels` / `sub_solver` JSON payloads; z13+ emits full `circuit_rels`
+    //    on canonical `power-line` and `power-point` layers (deduplicated out of `power-polygon`).
     let (x12, y12) = tile_coords(49.616, 6.136, 12);
     let mvt12 = fetch_tile(&pool, 12, x12, y12).await;
     let lines12 = layer_features(&mvt12, "power-line");
@@ -1789,51 +1809,45 @@ async fn circuit_views_and_tiles_work_end_to_end() {
     let polys12 = layer_features(&mvt12, "power-polygon");
     let outlines12 = layer_features(&mvt12, "power-polygon-outline");
 
-    let way2001 = lines12
+    let way2001_z12 = lines12
         .iter()
         .find(|p| as_int(p.get("osm_id")) == Some(2001))
         .expect("way 2001 missing from z12 power-line");
     assert!(matches!(
-        way2001.get("circuit_ids"),
+        way2001_z12.get("circuit_ids"),
         Some(Value::String(s)) if s.contains(";1003;")
     ));
-    let way2001_rels = match way2001.get("circuit_rels") {
-        Some(Value::String(s)) => s.as_str(),
-        other => panic!("expected circuit_rels string on way 2001, got {other:?}"),
-    };
     assert!(
-        way2001_rels.contains("1003")
-            && way2001_rels.contains("Test Grid Co")
-            && way2001_rels.contains("\"k\": \"mapped_circuit\"")
-            && way2001_rels.contains("\"g\":"),
-        "way 2001 circuit_rels missing full circuit 1003 metadata + kind + grid_id: {way2001_rels}"
+        way2001_z12.get("circuit_rels").is_none(),
+        "z12 power-line should omit circuit_rels below z13"
     );
 
-    let sub2009 = points12
+    let sub2009_z12 = points12
         .iter()
         .find(|p| as_int(p.get("osm_id")) == Some(2009))
         .expect("substation W2009 missing from z12 power-point");
     assert!(matches!(
-        sub2009.get("circuit_ids"),
+        sub2009_z12.get("circuit_ids"),
         Some(Value::String(s)) if s.contains(";1003;")
     ));
-    assert!(matches!(
-        sub2009.get("circuit_rels"),
-        Some(Value::String(s)) if s.contains("Test 400kV Circuit 1")
-    ));
+    assert!(
+        sub2009_z12.get("circuit_rels").is_none() && sub2009_z12.get("sub_solver").is_none(),
+        "z12 power-point should omit circuit_rels and sub_solver below z13"
+    );
 
-    let sub2009_poly = polys12
+    let sub2009_poly_z12 = polys12
         .iter()
         .find(|p| as_int(p.get("osm_id")) == Some(2009))
         .expect("substation W2009 missing from z12 power-polygon");
     assert!(matches!(
-        sub2009_poly.get("circuit_ids"),
+        sub2009_poly_z12.get("circuit_ids"),
         Some(Value::String(s)) if s.contains(";1003;")
     ));
-    assert!(matches!(
-        sub2009_poly.get("circuit_rels"),
-        Some(Value::String(s)) if s.contains("Test 400kV Circuit 1")
-    ));
+    assert!(
+        sub2009_poly_z12.get("circuit_rels").is_none()
+            && sub2009_poly_z12.get("sub_solver").is_none(),
+        "power-polygon should omit deduplicated circuit_rels and sub_solver"
+    );
 
     assert!(
         outlines12.iter().any(|p| matches!(
@@ -1843,14 +1857,68 @@ async fn circuit_views_and_tiles_work_end_to_end() {
         "z12 power-polygon-outline missing circuit_ids for substation W2009"
     );
 
-    // Legacy route=power relation 1004 on way 2029 is treated identically.
-    let (x29, y29) = tile_coords(49.6225, 6.150, 12);
-    let mvt29 = fetch_tile(&pool, 12, x29, y29).await;
+    // z13 emits full `circuit_rels` on lines and canonical substation points, while
+    // `power-polygon` stays deduplicated (circuit_ids only, no circuit_rels / sub_solver).
+    let (x13, y13) = tile_coords(49.616, 6.136, 13);
+    let mvt13 = fetch_tile(&pool, 13, x13, y13).await;
+    let lines13 = layer_features(&mvt13, "power-line");
+    let points13 = layer_features(&mvt13, "power-point");
+    let polys13 = layer_features(&mvt13, "power-polygon");
+
+    let way2001 = lines13
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(2001))
+        .expect("way 2001 missing from z13 power-line");
+    assert!(matches!(
+        way2001.get("circuit_ids"),
+        Some(Value::String(s)) if s.contains(";1003;")
+    ));
+    let way2001_rels = match way2001.get("circuit_rels") {
+        Some(Value::String(s)) => s.as_str(),
+        other => panic!("expected circuit_rels string on way 2001 at z13, got {other:?}"),
+    };
+    assert!(
+        way2001_rels.contains("1003")
+            && way2001_rels.contains("Test Grid Co")
+            && way2001_rels.contains("\"k\": \"mapped_circuit\"")
+            && way2001_rels.contains("\"g\":"),
+        "way 2001 circuit_rels missing full circuit 1003 metadata + kind + grid_id: {way2001_rels}"
+    );
+
+    let sub2009 = points13
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(2009))
+        .expect("substation W2009 missing from z13 power-point");
+    assert!(matches!(
+        sub2009.get("circuit_ids"),
+        Some(Value::String(s)) if s.contains(";1003;")
+    ));
+    assert!(matches!(
+        sub2009.get("circuit_rels"),
+        Some(Value::String(s)) if s.contains("Test 400kV Circuit 1")
+    ));
+
+    let sub2009_poly = polys13
+        .iter()
+        .find(|p| as_int(p.get("osm_id")) == Some(2009))
+        .expect("substation W2009 missing from z13 power-polygon");
+    assert!(matches!(
+        sub2009_poly.get("circuit_ids"),
+        Some(Value::String(s)) if s.contains(";1003;")
+    ));
+    assert!(
+        sub2009_poly.get("circuit_rels").is_none() && sub2009_poly.get("sub_solver").is_none(),
+        "z13 power-polygon should omit circuit_rels and sub_solver (canonical home is power-point)"
+    );
+
+    // Legacy route=power relation 1004 on way 2029 is treated identically at z13.
+    let (x29, y29) = tile_coords(49.6225, 6.150, 13);
+    let mvt29 = fetch_tile(&pool, 13, x29, y29).await;
     let lines29 = layer_features(&mvt29, "power-line");
     let way2029 = lines29
         .iter()
         .find(|p| as_int(p.get("osm_id")) == Some(2029))
-        .expect("way 2029 missing from z12 power-line");
+        .expect("way 2029 missing from z13 power-line");
     assert!(matches!(
         way2029.get("circuit_ids"),
         Some(Value::String(s)) if s.contains(";1004;")
@@ -1861,13 +1929,13 @@ async fn circuit_views_and_tiles_work_end_to_end() {
     ));
 
     // Multi-circuit shared-pylon way 2030 lists both circuits 1005 and 1006.
-    let (x30, y30) = tile_coords(49.660, 6.195, 12);
-    let mvt30 = fetch_tile(&pool, 12, x30, y30).await;
+    let (x30, y30) = tile_coords(49.660, 6.195, 13);
+    let mvt30 = fetch_tile(&pool, 13, x30, y30).await;
     let lines30 = layer_features(&mvt30, "power-line");
     let way2030 = lines30
         .iter()
         .find(|p| as_int(p.get("osm_id")) == Some(2030))
-        .expect("way 2030 missing from z12 power-line");
+        .expect("way 2030 missing from z13 power-line");
     assert!(matches!(
         way2030.get("circuit_ids"),
         Some(Value::String(s)) if s.contains(";1005;") && s.contains(";1006;")
