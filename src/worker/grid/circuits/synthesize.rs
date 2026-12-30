@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::seeds::{CORE_MIN_VOLTAGE, Dsu, LineFreq};
 use super::{
-    AnomalyKind, BarrierKind, BoundarySplit, CircuitAnomaly, CircuitLinkKind, NonBridgingReason,
-    SolvedCircuit, SolvedCircuitKind, SolvedCircuitMember, SolvedSubstation, Stage1Ctx, SubKey,
-    SubstationBoundarySpan, SubstationDetail, SubstationRole, SubstationSolverNote, WayRun,
+    BarrierKind, BoundarySplit, CircuitLinkKind, NonBridgingReason, RunBoundarySplit,
+    SolvedCircuit, SolvedCircuitKind, SolvedSubstation, Stage1Ctx, SubKey, SubstationBoundarySpan,
+    SubstationDetail, SubstationRole, SubstationSolverNote, SyntheticIdTag, WayRun,
     alloc_synthetic_id, format_voltage_pretty, format_voltages_pretty, has_freq_conflict_iter,
     merge_bbox, merge_freq, push_line_voltages, run_length_km, way_end_nodes,
 };
@@ -13,15 +13,25 @@ struct OpenRun {
     start: usize,
     geom_start: usize,
     sub: Option<SubKey>,
-    bnds: Vec<BoundarySplit>,
+    bnds: Vec<RunBoundarySplit>,
 }
 
-/// Shared descriptor for assembling a synthetic circuit from a sorted list of runs.
+struct RawRun {
+    start: usize,
+    end: usize,
+    geom_start: usize,
+    geom_end: usize,
+    is_start: bool,
+    is_end: bool,
+    in_substation: Option<SubKey>,
+    bnds: Vec<RunBoundarySplit>,
+}
+
+/// Shared descriptor for assembling a synthetic circuit from runs or whole lines.
 struct SyntheticCircuitSpec {
     cid: i64,
     kind: SolvedCircuitKind,
     is_dc: bool,
-    non_bridging: bool,
     non_bridging_reason: Option<NonBridgingReason>,
     substation_idx: Option<usize>,
     bus_index: Option<i32>,
@@ -35,7 +45,7 @@ impl Stage1Ctx<'_> {
     pub(super) fn split_unmapped_ways(&mut self) {
         let mut node_way_count: HashMap<i64, usize> = HashMap::new();
         for l in self.lines {
-            if l.is_dc {
+            if l.is_dc() {
                 continue;
             }
             let mut seen_in_way: HashSet<i64> = HashSet::with_capacity(l.nodes.len());
@@ -51,17 +61,12 @@ impl Stage1Ctx<'_> {
                 || !self.line_active_dc_mapped[idx].is_empty()
                 || self.line_has_open_mapped[idx]
                 || l.is_non_bridging()
+                || matches!(l.freq, LineFreq::Traction | LineFreq::Mixed)
             {
                 continue;
             }
-            if matches!(l.freq, LineFreq::Traction | LineFreq::Mixed) {
-                continue;
-            }
-            if l.is_dc {
-                if l.max_voltage.is_none_or(|v| v < CORE_MIN_VOLTAGE) {
-                    continue;
-                }
-            } else if l.in_substation.is_none()
+            let is_dc = l.is_dc();
+            if (is_dc || l.in_substation.is_none())
                 && l.max_voltage.is_none_or(|v| v < CORE_MIN_VOLTAGE)
             {
                 continue;
@@ -69,14 +74,14 @@ impl Stage1Ctx<'_> {
 
             let is_barrier_for_line = |nid: &i64| -> bool {
                 match self.blocked_nodes.get(nid) {
-                    Some(BarrierKind::OpaqueConverterYard) => !l.is_dc,
+                    Some(BarrierKind::OpaqueConverterYard) => !is_dc,
                     Some(_) => true,
                     None => false,
                 }
             };
 
             let qualified_spans: Vec<SubstationBoundarySpan> =
-                if !l.is_dc && l.in_substation.is_none() && !l.sub_spans.is_empty() {
+                if !is_dc && l.in_substation.is_none() && !l.sub_spans.is_empty() {
                     l.sub_spans
                         .iter()
                         .copied()
@@ -91,14 +96,12 @@ impl Stage1Ctx<'_> {
                             }
                             let lo = span.start_idx.max(1);
                             let hi = span.end_idx.min(l.nodes.len().saturating_sub(2));
-                            if lo > hi {
-                                return false;
-                            }
-                            (lo..=hi).any(|pos| {
-                                let nid = l.nodes[pos];
-                                node_way_count.get(&nid).copied().unwrap_or(0) > 1
-                                    || self.blocked_nodes.contains_key(&nid)
-                            })
+                            lo <= hi
+                                && (lo..=hi).any(|pos| {
+                                    let nid = l.nodes[pos];
+                                    node_way_count.get(&nid).copied().unwrap_or(0) > 1
+                                        || self.blocked_nodes.contains_key(&nid)
+                                })
                         })
                         .collect()
                 } else {
@@ -106,30 +109,27 @@ impl Stage1Ctx<'_> {
                 };
 
             let node_sub_at = |pos: usize| -> Option<SubKey> {
-                if l.in_substation.is_some() {
-                    return l.in_substation;
-                }
-                qualified_spans
-                    .iter()
-                    .find(|s| pos >= s.start_idx && pos <= s.end_idx)
-                    .map(|s| s.sub_key)
+                l.in_substation.or_else(|| {
+                    qualified_spans
+                        .iter()
+                        .find(|s| pos >= s.start_idx && pos <= s.end_idx)
+                        .map(|s| s.sub_key)
+                })
             };
-
-            type RawRun = (
-                usize,
-                usize,
-                usize,
-                usize,
-                bool,
-                bool,
-                Option<SubKey>,
-                Vec<BoundarySplit>,
-            );
 
             let run_range_start = self.runs.len();
             let mut raw_runs: Vec<RawRun> = Vec::new();
             if l.nodes.is_empty() {
-                raw_runs.push((0, 0, 0, 0, true, true, l.in_substation, Vec::new()));
+                raw_runs.push(RawRun {
+                    start: 0,
+                    end: 0,
+                    geom_start: 0,
+                    geom_end: 0,
+                    is_start: true,
+                    is_end: true,
+                    in_substation: l.in_substation,
+                    bnds: Vec::new(),
+                });
             } else {
                 let mut cur: Option<OpenRun> = None;
                 let mut pending_geom_start: Option<usize> = None;
@@ -137,16 +137,16 @@ impl Stage1Ctx<'_> {
                 for (pos, &nid) in l.nodes.iter().enumerate() {
                     if is_barrier_for_line(&nid) {
                         if let Some(open) = cur.take() {
-                            raw_runs.push((
-                                open.start,
-                                pos,
-                                open.geom_start,
-                                pos,
-                                open.start == 0,
-                                false,
-                                open.sub,
-                                open.bnds,
-                            ));
+                            raw_runs.push(RawRun {
+                                start: open.start,
+                                end: pos,
+                                geom_start: open.geom_start,
+                                geom_end: pos,
+                                is_start: open.start == 0,
+                                is_end: false,
+                                in_substation: open.sub,
+                                bnds: open.bnds,
+                            });
                         }
                         pending_geom_start = Some(pos);
                         continue;
@@ -154,10 +154,9 @@ impl Stage1Ctx<'_> {
                     let pos_sub = node_sub_at(pos);
                     match cur {
                         None => {
-                            let gs = pending_geom_start.take().unwrap_or(pos);
                             cur = Some(OpenRun {
                                 start: pos,
-                                geom_start: gs,
+                                geom_start: pending_geom_start.take().unwrap_or(pos),
                                 sub: pos_sub,
                                 bnds: Vec::new(),
                             });
@@ -165,16 +164,16 @@ impl Stage1Ctx<'_> {
                         Some(mut open) if open.sub != pos_sub => match (open.sub, pos_sub) {
                             (None, Some(sub_key)) => {
                                 open.bnds.push((nid, sub_key));
-                                raw_runs.push((
-                                    open.start,
-                                    pos + 1,
-                                    open.geom_start,
-                                    pos,
-                                    open.start == 0,
-                                    false,
-                                    None,
-                                    open.bnds,
-                                ));
+                                raw_runs.push(RawRun {
+                                    start: open.start,
+                                    end: pos + 1,
+                                    geom_start: open.geom_start,
+                                    geom_end: pos,
+                                    is_start: open.start == 0,
+                                    is_end: false,
+                                    in_substation: None,
+                                    bnds: open.bnds,
+                                });
                                 cur = Some(OpenRun {
                                     start: pos,
                                     geom_start: pos,
@@ -186,16 +185,16 @@ impl Stage1Ctx<'_> {
                                 let bpos = pos - 1;
                                 let bnid = l.nodes[bpos];
                                 open.bnds.push((bnid, sub_key));
-                                raw_runs.push((
-                                    open.start,
-                                    pos,
-                                    open.geom_start,
-                                    bpos,
-                                    open.start == 0,
-                                    false,
-                                    Some(sub_key),
-                                    open.bnds,
-                                ));
+                                raw_runs.push(RawRun {
+                                    start: open.start,
+                                    end: pos,
+                                    geom_start: open.geom_start,
+                                    geom_end: bpos,
+                                    is_start: open.start == 0,
+                                    is_end: false,
+                                    in_substation: Some(sub_key),
+                                    bnds: open.bnds,
+                                });
                                 cur = Some(OpenRun {
                                     start: bpos,
                                     geom_start: bpos,
@@ -205,19 +204,19 @@ impl Stage1Ctx<'_> {
                             }
                             (Some(sub_a), Some(sub_b)) => {
                                 // Adjacent detailed substation spans on the same unsplit way:
-                                // close `sub_a` at `pos - 1` (not overlapping into `sub_b`) and
-                                // record boundary split anomalies on both runs at `pos`.
+                                // close `sub_a` through boundary vertex `pos` (shared with `sub_b`
+                                // for gap-free geometry) and record boundary split anomalies on both runs.
                                 open.bnds.push((nid, sub_a));
-                                raw_runs.push((
-                                    open.start,
-                                    pos + 1,
-                                    open.geom_start,
-                                    pos,
-                                    open.start == 0,
-                                    false,
-                                    Some(sub_a),
-                                    open.bnds,
-                                ));
+                                raw_runs.push(RawRun {
+                                    start: open.start,
+                                    end: pos + 1,
+                                    geom_start: open.geom_start,
+                                    geom_end: pos,
+                                    is_start: open.start == 0,
+                                    is_end: false,
+                                    in_substation: Some(sub_a),
+                                    bnds: open.bnds,
+                                });
                                 cur = Some(OpenRun {
                                     start: pos,
                                     geom_start: pos,
@@ -227,47 +226,41 @@ impl Stage1Ctx<'_> {
                             }
                             (None, None) => unreachable!(),
                         },
-                        Some(open) => {
-                            cur = Some(open);
-                        }
+                        Some(open) => cur = Some(open),
                     }
                 }
                 if let Some(open) = cur {
-                    raw_runs.push((
-                        open.start,
-                        l.nodes.len(),
-                        open.geom_start,
-                        l.nodes.len() - 1,
-                        open.start == 0,
-                        true,
-                        open.sub,
-                        open.bnds,
-                    ));
+                    raw_runs.push(RawRun {
+                        start: open.start,
+                        end: l.nodes.len(),
+                        geom_start: open.geom_start,
+                        geom_end: l.nodes.len() - 1,
+                        is_start: open.start == 0,
+                        is_end: true,
+                        in_substation: open.sub,
+                        bnds: open.bnds,
+                    });
                 }
             }
 
-            for (
-                local_run_idx,
-                (start, end, geom_start, geom_end, is_start, is_end, in_sub, bnds),
-            ) in raw_runs.into_iter().enumerate()
-            {
+            for (local_run_idx, rr) in raw_runs.into_iter().enumerate() {
                 let global_idx = self.runs.len();
-                if !bnds.is_empty() {
-                    for &(bnid, _) in &bnds {
+                if !rr.bnds.is_empty() {
+                    for &(bnid, _) in &rr.bnds {
                         self.boundary_split_nodes.insert(bnid);
                     }
-                    self.run_boundary_splits.insert(global_idx, bnds);
+                    self.run_boundary_splits.insert(global_idx, rr.bnds);
                 }
                 self.runs.push(WayRun {
                     line_idx: idx,
                     run_idx: local_run_idx,
-                    start,
-                    end,
-                    geom_start,
-                    geom_end,
-                    is_start,
-                    is_end,
-                    in_substation: in_sub,
+                    start: rr.start,
+                    end: rr.end,
+                    geom_start: rr.geom_start,
+                    geom_end: rr.geom_end,
+                    is_start: rr.is_start,
+                    is_end: rr.is_end,
+                    in_substation: rr.in_substation,
                     circuit_id: None,
                 });
             }
@@ -285,12 +278,11 @@ impl Stage1Ctx<'_> {
                         .entry((line_idx, at_start))
                         .or_default()
                         .push(sidx);
-                    let end_node = if at_start {
+                    if let Some(&nid) = if at_start {
                         nodes.first()
                     } else {
                         nodes.last()
-                    };
-                    if let Some(&nid) = end_node {
+                    } {
                         self.sub_terminal_nodes.insert(nid);
                     }
                 };
@@ -306,13 +298,85 @@ impl Stage1Ctx<'_> {
         }
     }
 
-    /// Shared builder for `SyntheticBusFine`, `SyntheticCircuit` (AC & DC) from a sorted
-    /// non-empty list of global run indices.
-    fn emit_synthetic_circuit_from_runs(&mut self, rlist: Vec<usize>, spec: SyntheticCircuitSpec) {
-        let anchor_li = self.runs[rlist[0]].line_idx;
+    fn collect_sorted_run_components(
+        &self,
+        run_indices: &[usize],
+        dsu: &mut Dsu,
+    ) -> Vec<Vec<usize>> {
+        let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (local_i, &ridx) in run_indices.iter().enumerate() {
+            comps.entry(dsu.find(local_i)).or_default().push(ridx);
+        }
+        let mut comp_list: Vec<Vec<usize>> = comps.into_values().collect();
+        for rlist in &mut comp_list {
+            rlist.sort_unstable_by_key(|&ri| {
+                (
+                    self.lines[self.runs[ri].line_idx].osm_id,
+                    self.runs[ri].run_idx,
+                )
+            });
+        }
+        comp_list.sort_by_key(|rlist| {
+            (
+                self.lines[self.runs[rlist[0]].line_idx].osm_id,
+                self.runs[rlist[0]].run_idx,
+            )
+        });
+        comp_list
+    }
+
+    /// Group a slice of run indices into connected components across shared non-crossing
+    /// nodes (skipping frequency conflicts), returning components deterministically sorted
+    /// by `(anchor_way_osm_id, anchor_run_idx)`.
+    fn group_runs_by_shared_nodes(&mut self, run_indices: &[usize]) -> Vec<Vec<usize>> {
+        let mut dsu = Dsu::new(run_indices.len());
+        let mut node_to_local: HashMap<i64, Vec<usize>> = HashMap::new();
+        for (local_i, &ridx) in run_indices.iter().enumerate() {
+            let r = &self.runs[ridx];
+            for &nid in &self.lines[r.line_idx].nodes[r.start..r.end] {
+                if !self.crossing_nodes.contains(&nid) {
+                    node_to_local.entry(nid).or_default().push(local_i);
+                }
+            }
+        }
+        for mut inc in node_to_local.into_values() {
+            inc.sort_unstable();
+            inc.dedup();
+            if inc.len() < 2 {
+                continue;
+            }
+            if has_freq_conflict_iter(
+                inc.iter()
+                    .map(|&li| self.lines[self.runs[run_indices[li]].line_idx].freq),
+            ) {
+                self.freq_blocked_nodes += 1;
+                continue;
+            }
+            let first = inc[0];
+            for &other in &inc[1..] {
+                dsu.union(first, other);
+            }
+        }
+        self.collect_sorted_run_components(run_indices, &mut dsu)
+    }
+
+    /// Emit a synthetic circuit (`SyntheticBusFine`, `SyntheticCircuit` AC/DC/open)
+    /// from either a sorted list of global run indices (`is_runs = true`) or whole
+    /// line indices (`is_runs = false`, used by `synthesize_open_circuits`).
+    fn emit_synthetic_circuit(
+        &mut self,
+        indices: Vec<usize>,
+        is_runs: bool,
+        spec: SyntheticCircuitSpec,
+    ) {
+        let anchor_li = if is_runs {
+            self.runs[indices[0]].line_idx
+        } else {
+            indices[0]
+        };
         let anchor_way = self.lines[anchor_li].osm_id;
         let anchor_is_split =
-            (self.line_run_range[anchor_li].1 - self.line_run_range[anchor_li].0) > 1;
+            is_runs && (self.line_run_range[anchor_li].1 - self.line_run_range[anchor_li].0) > 1;
 
         let sub_ref = spec.substation_idx.map(|sidx| &self.substations[sidx]);
         let mut length_km = 0.0;
@@ -321,18 +385,29 @@ impl Stage1Ctx<'_> {
         let mut bbox: Option<[f64; 4]> = sub_ref.map(|s| s.bbox);
         let mut lat_sum = 0.0;
         let mut lon_sum = 0.0;
-        let mut way_ids_set = Vec::with_capacity(rlist.len());
-        let mut freqs = Vec::with_capacity(rlist.len());
+        let mut way_ids_set = Vec::with_capacity(indices.len());
+        let mut freqs = Vec::with_capacity(indices.len());
         let mut freq_raw: Option<String> = None;
         let mut touched_sub_indices = Vec::new();
-        let mut anomalies: Vec<CircuitAnomaly> = Vec::new();
+        let mut anomalies: Vec<BoundarySplit> = Vec::new();
         let mut seen_anom_nodes: HashSet<i64> = HashSet::new();
 
-        for &ridx in &rlist {
-            self.runs[ridx].circuit_id = Some(spec.cid);
-            let li = self.runs[ridx].line_idx;
+        for &idx in &indices {
+            let (li, len, at_start, at_end) = if is_runs {
+                self.runs[idx].circuit_id = Some(spec.cid);
+                let r = &self.runs[idx];
+                (
+                    r.line_idx,
+                    run_length_km(self.lines, &self.runs, &self.line_run_range, idx),
+                    r.is_start,
+                    r.is_end,
+                )
+            } else {
+                self.line_open_ac[idx].push(spec.cid);
+                (idx, self.lines[idx].length_km, true, true)
+            };
             let l = &self.lines[li];
-            length_km += run_length_km(self.lines, &self.runs, &self.line_run_range, ridx);
+            length_km += len;
             max_voltage = max_voltage.max(l.max_voltage);
             push_line_voltages(&mut comp_voltages, l);
             if sub_ref.is_none() || l.in_substation.is_some() {
@@ -347,18 +422,14 @@ impl Stage1Ctx<'_> {
             }
 
             if sub_ref.is_none() {
-                if self.runs[ridx].is_start
-                    && let Some(slist) = self.way_end_subs.get(&(li, true))
-                {
+                if at_start && let Some(slist) = self.way_end_subs.get(&(li, true)) {
                     touched_sub_indices.extend(slist.iter().copied());
                 }
-                if self.runs[ridx].is_end
-                    && let Some(slist) = self.way_end_subs.get(&(li, false))
-                {
+                if at_end && let Some(slist) = self.way_end_subs.get(&(li, false)) {
                     touched_sub_indices.extend(slist.iter().copied());
                 }
             }
-            if let Some(bnds) = self.run_boundary_splits.get(&ridx) {
+            if is_runs && let Some(bnds) = self.run_boundary_splits.get(&idx) {
                 for &(bnid, sub_key) in bnds {
                     if sub_ref.is_none()
                         && let Some(&sidx) = self.sub_by_key.get(&sub_key)
@@ -366,10 +437,9 @@ impl Stage1Ctx<'_> {
                         touched_sub_indices.push(sidx);
                     }
                     if seen_anom_nodes.insert(bnid) {
-                        anomalies.push(CircuitAnomaly {
+                        anomalies.push(BoundarySplit {
                             node_id: bnid,
-                            kind: AnomalyKind::UnsplitSubstationLine,
-                            incident_ways: vec![l.osm_id],
+                            way_id: l.osm_id,
                         });
                     }
                 }
@@ -380,21 +450,19 @@ impl Stage1Ctx<'_> {
         anomalies.sort_unstable_by_key(|a| a.node_id);
 
         let (sub_names, lat, lon, eff_max_voltage, voltage_pretty) = if let Some(sub) = sub_ref {
-            self.members.push(SolvedCircuitMember {
-                circuit_id: spec.cid,
-                member_kind: 'S',
-                osm_type: sub.osm_type,
-                osm_id: sub.osm_id,
-                part_idx: -1,
-            });
+            let sub_key = (sub.osm_type, sub.osm_id);
+            let sub_name = sub.name.clone();
+            let sub_lat = sub.lat;
+            let sub_lon = sub.lon;
             let eff_max_v = max_voltage.or(sub.max_voltage);
             let vp = format_voltages_pretty(comp_voltages)
                 .or_else(|| sub.voltage_pretty.clone())
                 .or_else(|| eff_max_v.map(format_voltage_pretty));
+            self.push_sub_member(spec.cid, sub_key);
             (
-                sub.name.clone().into_iter().collect(),
-                sub.lat,
-                sub.lon,
+                sub_name.into_iter().collect(),
+                sub_lat,
+                sub_lon,
                 eff_max_v,
                 vp,
             )
@@ -402,29 +470,24 @@ impl Stage1Ctx<'_> {
             touched_sub_indices.sort_unstable();
             touched_sub_indices.dedup();
             let mut names = Vec::new();
-            for sidx in &touched_sub_indices {
-                let s = &self.substations[*sidx];
+            for sidx in touched_sub_indices {
+                let s = &self.substations[sidx];
+                let sub_key = (s.osm_type, s.osm_id);
                 if let Some(ref name) = s.name
                     && !name.is_empty()
                     && !names.contains(name)
                 {
                     names.push(name.clone());
                 }
-                self.members.push(SolvedCircuitMember {
-                    circuit_id: spec.cid,
-                    member_kind: 'S',
-                    osm_type: s.osm_type,
-                    osm_id: s.osm_id,
-                    part_idx: -1,
-                });
+                self.push_sub_member(spec.cid, sub_key);
             }
             names.sort();
             let vp = format_voltages_pretty(comp_voltages)
                 .or_else(|| max_voltage.map(format_voltage_pretty));
             (
                 names,
-                lat_sum / rlist.len() as f64,
-                lon_sum / rlist.len() as f64,
+                lat_sum / indices.len() as f64,
+                lon_sum / indices.len() as f64,
                 max_voltage,
                 vp,
             )
@@ -436,11 +499,11 @@ impl Stage1Ctx<'_> {
             (merge_freq(freqs).0, freq_raw)
         };
 
+        let sub_ref = spec.substation_idx.map(|sidx| &self.substations[sidx]);
         self.push_circuit(
             SolvedCircuit {
                 circuit_id: spec.cid,
                 kind: spec.kind,
-                non_bridging: spec.non_bridging,
                 non_bridging_reason: spec.non_bridging_reason,
                 non_bridging_via_node_id: None,
                 substation_osm_type: sub_ref.map(|s| s.osm_type),
@@ -451,7 +514,6 @@ impl Stage1Ctx<'_> {
                 voltage_pretty,
                 freq: eff_freq,
                 frequency_raw: eff_freq_raw,
-                is_dc: spec.is_dc,
                 length_km: (length_km * 10.0).round() / 10.0,
                 effective_km: 0.0,
                 lat,
@@ -463,7 +525,7 @@ impl Stage1Ctx<'_> {
                 way_ids: way_ids_set,
                 anomalies,
             },
-            rlist,
+            if is_runs { indices } else { Vec::new() },
         );
     }
 
@@ -497,49 +559,10 @@ impl Stage1Ctx<'_> {
                 continue;
             }
 
-            let mut dsu = Dsu::new(sub_run_indices.len());
-            let mut node_to_local: HashMap<i64, Vec<usize>> = HashMap::new();
-            for (local_i, &ridx) in sub_run_indices.iter().enumerate() {
-                let r = &self.runs[ridx];
-                for &nid in &self.lines[r.line_idx].nodes[r.start..r.end] {
-                    if !self.crossing_nodes.contains(&nid) {
-                        node_to_local.entry(nid).or_default().push(local_i);
-                    }
-                }
-            }
-            for mut inc in node_to_local.into_values() {
-                inc.sort_unstable();
-                inc.dedup();
-                if inc.len() < 2 {
-                    continue;
-                }
-                if has_freq_conflict_iter(
-                    inc.iter()
-                        .map(|&li| self.lines[self.runs[sub_run_indices[li]].line_idx].freq),
-                ) {
-                    self.freq_blocked_nodes += 1;
-                    continue;
-                }
-                let first = inc[0];
-                for &other in &inc[1..] {
-                    dsu.union(first, other);
-                }
-            }
-
-            let mut islands: HashMap<usize, Vec<usize>> = HashMap::new();
-            for (local_i, &ridx) in sub_run_indices.iter().enumerate() {
-                islands.entry(dsu.find(local_i)).or_default().push(ridx);
-            }
-
-            let mut island_list: Vec<(Option<i32>, i64, usize, Vec<usize>)> = islands
-                .into_values()
-                .map(|mut rlist| {
-                    rlist.sort_unstable_by_key(|&ri| {
-                        (
-                            self.lines[self.runs[ri].line_idx].osm_id,
-                            self.runs[ri].run_idx,
-                        )
-                    });
+            let mut island_list: Vec<(Option<i32>, i64, usize, Vec<usize>)> = self
+                .group_runs_by_shared_nodes(&sub_run_indices)
+                .into_iter()
+                .map(|rlist| {
                     let max_v = rlist
                         .iter()
                         .filter_map(|&ri| self.lines[self.runs[ri].line_idx].max_voltage)
@@ -556,23 +579,23 @@ impl Stage1Ctx<'_> {
             });
 
             let bus_count = i32::try_from(island_list.len()).unwrap_or(i32::MAX);
-            for (bus_pos, (_island_max_v, anchor_way, anchor_run, rlist)) in
+            for (bus_pos, (_max_v, anchor_way, anchor_run, rlist)) in
                 island_list.into_iter().enumerate()
             {
                 let cid = alloc_synthetic_id(
                     &mut self.used_ids,
-                    2,
+                    SyntheticIdTag::FineBus,
                     sub_key.0,
                     sub_key.1 ^ anchor_way.rotate_left(13),
                     anchor_run as i64,
                 );
-                self.emit_synthetic_circuit_from_runs(
+                self.emit_synthetic_circuit(
                     rlist,
+                    true,
                     SyntheticCircuitSpec {
                         cid,
                         kind: SolvedCircuitKind::SyntheticBusFine,
                         is_dc: false,
-                        non_bridging: false,
                         non_bridging_reason: None,
                         substation_idx: Some(sidx),
                         bus_index: Some((bus_pos + 1) as i32),
@@ -589,7 +612,7 @@ impl Stage1Ctx<'_> {
         let ext_run_indices: Vec<usize> = (0..self.runs.len())
             .filter(|&ri| {
                 self.runs[ri].circuit_id.is_none()
-                    && !self.lines[self.runs[ri].line_idx].is_dc
+                    && !self.lines[self.runs[ri].line_idx].is_dc()
                     && self.runs[ri].in_substation.is_none()
             })
             .collect();
@@ -645,56 +668,15 @@ impl Stage1Ctx<'_> {
             }
         }
 
-        let mut ext_comps: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (local_i, &ridx) in ext_run_indices.iter().enumerate() {
-            ext_comps
-                .entry(ext_dsu.find(local_i))
-                .or_default()
-                .push(ridx);
-        }
-
-        let mut comp_list: Vec<Vec<usize>> = ext_comps.into_values().collect();
-        for rlist in &mut comp_list {
-            rlist.sort_unstable_by_key(|&ri| {
-                (
-                    self.lines[self.runs[ri].line_idx].osm_id,
-                    self.runs[ri].run_idx,
-                )
-            });
-        }
-        comp_list.sort_by_key(|rlist| {
-            (
-                self.lines[self.runs[rlist[0]].line_idx].osm_id,
-                self.runs[rlist[0]].run_idx,
-            )
-        });
-
-        for rlist in comp_list {
-            let anchor_way = self.lines[self.runs[rlist[0]].line_idx].osm_id;
-            let anchor_run = self.runs[rlist[0]].run_idx;
-            let cid = alloc_synthetic_id(&mut self.used_ids, 1, 'W', anchor_way, anchor_run as i64);
-            self.emit_synthetic_circuit_from_runs(
-                rlist,
-                SyntheticCircuitSpec {
-                    cid,
-                    kind: SolvedCircuitKind::SyntheticCircuit,
-                    is_dc: false,
-                    non_bridging: false,
-                    non_bridging_reason: None,
-                    substation_idx: None,
-                    bus_index: None,
-                    bus_count: None,
-                },
-            );
-        }
+        self.emit_run_dsu_components(&ext_run_indices, &mut ext_dsu, false);
     }
 
-    /// Pass 4b: Synthesize unmapped bulk DC circuits (`synthetic_circuit`, `is_dc = true`)
+    /// Pass 4b: Synthesize unmapped bulk DC circuits (`synthetic_circuit`, `freq == Dc`)
     /// so HVDC corridors are first-class Stage 1 graph nodes.
     pub(super) fn synthesize_dc_circuits(&mut self) {
         let dc_run_indices: Vec<usize> = (0..self.runs.len())
             .filter(|&ri| {
-                self.runs[ri].circuit_id.is_none() && self.lines[self.runs[ri].line_idx].is_dc
+                self.runs[ri].circuit_id.is_none() && self.lines[self.runs[ri].line_idx].is_dc()
             })
             .collect();
         if dc_run_indices.is_empty() {
@@ -756,38 +738,27 @@ impl Stage1Ctx<'_> {
             }
         }
 
-        let mut comps: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (local_i, &ridx) in dc_run_indices.iter().enumerate() {
-            comps.entry(dc_dsu.find(local_i)).or_default().push(ridx);
-        }
+        self.emit_run_dsu_components(&dc_run_indices, &mut dc_dsu, true);
+    }
 
-        let mut comp_list: Vec<Vec<usize>> = comps.into_values().collect();
-        for rlist in &mut comp_list {
-            rlist.sort_unstable_by_key(|&ri| {
-                (
-                    self.lines[self.runs[ri].line_idx].osm_id,
-                    self.runs[ri].run_idx,
-                )
-            });
-        }
-        comp_list.sort_by_key(|rlist| {
-            (
-                self.lines[self.runs[rlist[0]].line_idx].osm_id,
-                self.runs[rlist[0]].run_idx,
-            )
-        });
-
-        for rlist in comp_list {
+    fn emit_run_dsu_components(&mut self, run_indices: &[usize], dsu: &mut Dsu, is_dc: bool) {
+        for rlist in self.collect_sorted_run_components(run_indices, dsu) {
             let anchor_way = self.lines[self.runs[rlist[0]].line_idx].osm_id;
             let anchor_run = self.runs[rlist[0]].run_idx;
-            let cid = alloc_synthetic_id(&mut self.used_ids, 1, 'W', anchor_way, anchor_run as i64);
-            self.emit_synthetic_circuit_from_runs(
+            let cid = alloc_synthetic_id(
+                &mut self.used_ids,
+                SyntheticIdTag::SyntheticCircuit,
+                'W',
+                anchor_way,
+                anchor_run as i64,
+            );
+            self.emit_synthetic_circuit(
                 rlist,
+                true,
                 SyntheticCircuitSpec {
                     cid,
                     kind: SolvedCircuitKind::SyntheticCircuit,
-                    is_dc: true,
-                    non_bridging: false,
+                    is_dc,
                     non_bridging_reason: None,
                     substation_idx: None,
                     bus_index: None,
@@ -798,16 +769,14 @@ impl Stage1Ctx<'_> {
     }
 
     /// Pass 4c: Synthesize unmapped non-bridging (`normally_open=yes` or
-    /// `transmission_system=switchable`) bulk AC ways as
-    /// `SyntheticCircuit { non_bridging: true, non_bridging_reason }`
-    /// so they emit `OpenTie` boundary edges and appear under `Not connected` in
-    /// Substation Connectivity just like mapped non-bridging circuits.
+    /// `transmission_system=switchable`) bulk AC ways as `SyntheticCircuit`s
+    /// so they emit `OpenTie` boundary edges and appear under `Not connected`.
     pub(super) fn synthesize_open_circuits(&mut self) {
         let open_line_indices: Vec<usize> = (0..self.lines.len())
             .filter(|&li| {
                 let l = &self.lines[li];
                 l.is_non_bridging()
-                    && !l.is_dc
+                    && !l.is_dc()
                     && l.in_substation.is_none()
                     && !matches!(l.freq, LineFreq::Traction | LineFreq::Mixed)
                     && l.max_voltage.is_some_and(|v| v >= CORE_MIN_VOLTAGE)
@@ -851,116 +820,45 @@ impl Stage1Ctx<'_> {
 
         for llist in comp_list {
             let anchor_way = self.lines[llist[0]].osm_id;
-            let cid = alloc_synthetic_id(&mut self.used_ids, 4, 'W', anchor_way, 0);
-
-            let mut length_km = 0.0;
-            let mut max_voltage: Option<i32> = None;
-            let mut comp_voltages = Vec::new();
-            let mut bbox: Option<[f64; 4]> = None;
-            let mut lat_sum = 0.0;
-            let mut lon_sum = 0.0;
-            let mut way_ids_set = Vec::with_capacity(llist.len());
-            let mut freqs = Vec::with_capacity(llist.len());
-            let mut freq_raw: Option<String> = None;
-            let mut touched_sub_indices = Vec::new();
-
-            for &li in &llist {
-                let l = &self.lines[li];
-                length_km += l.length_km;
-                max_voltage = max_voltage.max(l.max_voltage);
-                push_line_voltages(&mut comp_voltages, l);
-                merge_bbox(&mut bbox, l.bbox);
-                lat_sum += l.lat;
-                lon_sum += l.lon;
-                way_ids_set.push(l.osm_id);
-                freqs.push(l.freq);
-                if freq_raw.is_none() {
-                    freq_raw = l.frequency_raw.clone();
-                }
-                self.line_open_ac[li].push(cid);
-                self.members.push(SolvedCircuitMember {
-                    circuit_id: cid,
-                    member_kind: 'L',
-                    osm_type: 'W',
-                    osm_id: l.osm_id,
-                    part_idx: -1,
-                });
-                if let Some(slist) = self.way_end_subs.get(&(li, true)) {
-                    touched_sub_indices.extend(slist.iter().copied());
-                }
-                if let Some(slist) = self.way_end_subs.get(&(li, false)) {
-                    touched_sub_indices.extend(slist.iter().copied());
-                }
-            }
-            touched_sub_indices.sort_unstable();
-            touched_sub_indices.dedup();
-
-            let mut sub_names = Vec::new();
-            for sidx in &touched_sub_indices {
-                let s = &self.substations[*sidx];
-                if let Some(ref name) = s.name
-                    && !name.is_empty()
-                    && !sub_names.contains(name)
-                {
-                    sub_names.push(name.clone());
-                }
-                self.members.push(SolvedCircuitMember {
-                    circuit_id: cid,
-                    member_kind: 'S',
-                    osm_type: s.osm_type,
-                    osm_id: s.osm_id,
-                    part_idx: -1,
-                });
-            }
-            sub_names.sort();
-
-            let (eff_freq, _) = merge_freq(freqs);
-            let any_switchable = llist.iter().any(|&li| self.lines[li].is_switchable);
-            let lat = lat_sum / llist.len() as f64;
-            let lon = lon_sum / llist.len() as f64;
-            self.push_circuit(
-                SolvedCircuit {
-                    circuit_id: cid,
+            let cid = alloc_synthetic_id(
+                &mut self.used_ids,
+                SyntheticIdTag::OpenCircuit,
+                'W',
+                anchor_way,
+                0,
+            );
+            let reason = llist
+                .iter()
+                .filter_map(|&li| self.lines[li].non_bridging_reason)
+                .min()
+                .or(Some(NonBridgingReason::TaggedOpen));
+            self.emit_synthetic_circuit(
+                llist,
+                false,
+                SyntheticCircuitSpec {
+                    cid,
                     kind: SolvedCircuitKind::SyntheticCircuit,
-                    non_bridging: true,
-                    non_bridging_reason: Some(if any_switchable {
-                        NonBridgingReason::TaggedSwitchable
-                    } else {
-                        NonBridgingReason::TaggedOpen
-                    }),
-                    non_bridging_via_node_id: None,
-                    substation_osm_type: None,
-                    substation_osm_id: None,
+                    is_dc: false,
+                    non_bridging_reason: reason,
+                    substation_idx: None,
                     bus_index: None,
                     bus_count: None,
-                    max_voltage,
-                    voltage_pretty: format_voltages_pretty(comp_voltages)
-                        .or_else(|| max_voltage.map(format_voltage_pretty)),
-                    freq: eff_freq,
-                    frequency_raw: freq_raw,
-                    is_dc: false,
-                    length_km: (length_km * 10.0).round() / 10.0,
-                    effective_km: 0.0,
-                    lat,
-                    lon,
-                    bbox: bbox.unwrap_or([lon, lat, lon, lat]),
-                    substation_names: sub_names,
-                    anchor_osm_id: anchor_way,
-                    anchor_is_split: false,
-                    way_ids: way_ids_set,
-                    anomalies: Vec::new(),
                 },
-                Vec::new(),
             );
         }
     }
 
-    /// Pass 5: Record orthogonal substation provenance (`SolvedSubstation`) and
-    /// synthesize coarse substation buses (`synthetic_bus_coarse`) + endpoint edges.
+    /// Pass 5: Record orthogonal substation provenance (`SolvedSubstation`),
+    /// ensure all incident circuits (including mapped circuits touching via `way_ends`)
+    /// carry `'S'` members for Full/Fast Stage 2 parity, and synthesize coarse
+    /// substation buses (`synthetic_bus_coarse`) + endpoint edges.
     pub(super) fn synthesize_coarse_substation_buses(&mut self) {
         for sidx in 0..self.substations.len() {
             let sub = &self.substations[sidx];
             let sub_key = (sub.osm_type, sub.osm_id);
+            let sub_role = sub.role;
+            let sub_detail = sub.detail;
+            let sub_note = sub.note;
 
             let mut incident_cids: Vec<i64> = Vec::new();
             let mut cid_to_end_nodes: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -978,8 +876,8 @@ impl Stage1Ctx<'_> {
                     }
                 }
             }
-            if sub.detail == SubstationDetail::Detailed
-                && sub.role != SubstationRole::Transition
+            if sub_detail == SubstationDetail::Detailed
+                && sub_role != SubstationRole::Transition
                 && let Some(sub_runs) = self.sub_internal_runs.get(&sub_key)
             {
                 for &ri in sub_runs {
@@ -991,6 +889,14 @@ impl Stage1Ctx<'_> {
             incident_cids.sort_unstable();
             incident_cids.dedup();
 
+            // Ensure every incident circuit (including mapped circuits touching via
+            // `way_ends` without explicit OSM `role=substation`) has an `'S'` member
+            // so `power_solved_circuit_member` is the single source of truth for both
+            // Full Stage 2 and Fast Stage 2 (and Stage 1 delta never wipes memberships).
+            for &cid in &incident_cids {
+                self.push_sub_member(cid, sub_key);
+            }
+
             let mut ac_incident_cids: Vec<i64> = incident_cids
                 .iter()
                 .copied()
@@ -1001,96 +907,108 @@ impl Stage1Ctx<'_> {
                 })
                 .collect();
 
-            // Transition stations are passive overhead↔cable pass-throughs for both
-            // AC and DC — never spatially bus separate circuits together, but still
-            // record incident AC circuits so Stage 2 projects their grid membership.
-            if sub.role == SubstationRole::Transition {
+            if sub_role == SubstationRole::Transition
+                || sub_detail == SubstationDetail::Detailed
+                || (sub_role == SubstationRole::Converter && sub_detail == SubstationDetail::Coarse)
+            {
                 self.solved_substations.push(SolvedSubstation {
-                    osm_type: sub.osm_type,
-                    osm_id: sub.osm_id,
-                    role: SubstationRole::Transition,
-                    detail: sub.detail,
-                    note: sub.note,
+                    osm_type: sub_key.0,
+                    osm_id: sub_key.1,
+                    role: sub_role,
+                    detail: sub_detail,
+                    note: sub_note,
                 });
-                if !ac_incident_cids.is_empty() {
-                    self.substation_incident_circuits
-                        .insert(sub_key, ac_incident_cids);
-                }
-                continue;
-            }
-
-            // Coarse converter substations never form AC buses; their AC↔DC and
-            // back-to-back AC↔AC boundary edges are emitted in Pass 7.
-            if sub.role == SubstationRole::Converter && sub.detail == SubstationDetail::Coarse {
-                self.solved_substations.push(SolvedSubstation {
-                    osm_type: sub.osm_type,
-                    osm_id: sub.osm_id,
-                    role: SubstationRole::Converter,
-                    detail: SubstationDetail::Coarse,
-                    note: sub.note,
-                });
-                continue;
-            }
-
-            if sub.detail == SubstationDetail::Detailed {
-                self.solved_substations.push(SolvedSubstation {
-                    osm_type: sub.osm_type,
-                    osm_id: sub.osm_id,
-                    role: sub.role,
-                    detail: SubstationDetail::Detailed,
-                    note: sub.note,
-                });
-                if !ac_incident_cids.is_empty() {
-                    self.substation_incident_circuits
-                        .insert(sub_key, ac_incident_cids);
-                }
                 continue;
             }
 
             // Standard · Coarse substation
-            if ac_incident_cids.len() >= 2
+            let coarse_runs = self
+                .sub_internal_runs
+                .get(&sub_key)
+                .cloned()
+                .unwrap_or_default();
+
+            if (ac_incident_cids.len() + coarse_runs.len()) >= 2
                 && has_freq_conflict_iter(
                     ac_incident_cids
                         .iter()
                         .filter_map(|cid| self.circuit_id_to_idx.get(cid))
-                        .map(|&ci| self.circuits[ci].freq),
+                        .map(|&ci| self.circuits[ci].freq)
+                        .chain(
+                            coarse_runs
+                                .iter()
+                                .map(|&ridx| self.lines[self.runs[ridx].line_idx].freq),
+                        ),
                 )
             {
                 self.freq_blocked_subs += 1;
                 self.solved_substations.push(SolvedSubstation {
-                    osm_type: sub.osm_type,
-                    osm_id: sub.osm_id,
+                    osm_type: sub_key.0,
+                    osm_id: sub_key.1,
                     role: SubstationRole::Standard,
                     detail: SubstationDetail::Coarse,
                     note: Some(SubstationSolverNote::FrequencyConflict),
                 });
+                // Emit any covered internal runs cleanly as `SyntheticCircuit`s instead
+                // of leaving them orphaned with `circuit_id = None`.
+                if !coarse_runs.is_empty() {
+                    for rlist in self.group_runs_by_shared_nodes(&coarse_runs) {
+                        let anchor_way = self.lines[self.runs[rlist[0]].line_idx].osm_id;
+                        let anchor_run = self.runs[rlist[0]].run_idx;
+                        let cid = alloc_synthetic_id(
+                            &mut self.used_ids,
+                            SyntheticIdTag::SyntheticCircuit,
+                            'W',
+                            anchor_way,
+                            anchor_run as i64,
+                        );
+                        self.emit_synthetic_circuit(
+                            rlist,
+                            true,
+                            SyntheticCircuitSpec {
+                                cid,
+                                kind: SolvedCircuitKind::SyntheticCircuit,
+                                is_dc: false,
+                                non_bridging_reason: None,
+                                substation_idx: None,
+                                bus_index: None,
+                                bus_count: None,
+                            },
+                        );
+                        self.push_sub_member(cid, sub_key);
+                        ac_incident_cids.push(cid);
+                    }
+                    ac_incident_cids.sort_unstable();
+                    ac_incident_cids.dedup();
+                }
                 self.emit_frequency_barrier_edges(
                     &ac_incident_cids,
-                    Some(sub.osm_type),
-                    sub.osm_id,
+                    Some(sub_key.0),
+                    sub_key.1,
                     12,
                 );
                 continue;
             }
 
             self.solved_substations.push(SolvedSubstation {
-                osm_type: sub.osm_type,
-                osm_id: sub.osm_id,
+                osm_type: sub_key.0,
+                osm_id: sub_key.1,
                 role: SubstationRole::Standard,
                 detail: SubstationDetail::Coarse,
                 note: None,
             });
 
-            let coarse_runs = self
-                .sub_internal_runs
-                .get(&sub_key)
-                .cloned()
-                .unwrap_or_default();
             if ac_incident_cids.is_empty() && coarse_runs.is_empty() {
                 continue;
             }
 
-            let bus_cid = alloc_synthetic_id(&mut self.used_ids, 3, sub.osm_type, sub.osm_id, 0);
+            let bus_cid = alloc_synthetic_id(
+                &mut self.used_ids,
+                SyntheticIdTag::CoarseBus,
+                sub_key.0,
+                sub_key.1,
+                0,
+            );
             let (eff_freq, _) = merge_freq(
                 ac_incident_cids
                     .iter()
@@ -1102,45 +1020,32 @@ impl Stage1Ctx<'_> {
                             .map(|&ridx| self.lines[self.runs[ridx].line_idx].freq),
                     ),
             );
-            let max_voltage = sub.max_voltage.or_else(|| {
-                ac_incident_cids
-                    .iter()
-                    .filter_map(|cid| self.circuit_id_to_idx.get(cid))
-                    .filter_map(|&ci| self.circuits[ci].max_voltage)
-                    .chain(
-                        coarse_runs
-                            .iter()
-                            .filter_map(|&ridx| self.lines[self.runs[ridx].line_idx].max_voltage),
-                    )
-                    .max()
-            });
+            let sub = &self.substations[sidx];
+            let coarse_voltages: Vec<i32> = ac_incident_cids
+                .iter()
+                .filter_map(|cid| self.circuit_id_to_idx.get(cid))
+                .filter_map(|&ci| self.circuits[ci].max_voltage)
+                .chain(
+                    coarse_runs
+                        .iter()
+                        .filter_map(|&ridx| self.lines[self.runs[ridx].line_idx].max_voltage),
+                )
+                .collect();
+            let max_voltage = sub
+                .max_voltage
+                .or_else(|| coarse_voltages.iter().copied().max());
             let voltage_pretty = sub
                 .voltage_pretty
                 .clone()
-                .or_else(|| {
-                    format_voltages_pretty(
-                        ac_incident_cids
-                            .iter()
-                            .filter_map(|cid| self.circuit_id_to_idx.get(cid))
-                            .filter_map(|&ci| self.circuits[ci].max_voltage)
-                            .chain(coarse_runs.iter().filter_map(|&ridx| {
-                                self.lines[self.runs[ridx].line_idx].max_voltage
-                            })),
-                    )
-                })
+                .or_else(|| format_voltages_pretty(coarse_voltages))
                 .or_else(|| max_voltage.map(format_voltage_pretty));
 
-            // Absorb any covered internal runs into the coarse bus. Note: `'L'` member
-            // rows are emitted centrally in `finish()` (for unsplit ways) and Stage 2
-            // `build_split_way_parts` (for split ways), avoiding duplicate or mismatched
-            // `part_idx` rows.
             let mut coarse_way_ids: Vec<i64> = Vec::new();
             let mut coarse_length_km = 0.0;
             for &ridx in &coarse_runs {
                 self.runs[ridx].circuit_id = Some(bus_cid);
                 let r = &self.runs[ridx];
-                let li = r.line_idx;
-                let l = &self.lines[li];
+                let l = &self.lines[r.line_idx];
                 coarse_way_ids.push(l.osm_id);
                 coarse_length_km +=
                     run_length_km(self.lines, &self.runs, &self.line_run_range, ridx);
@@ -1161,7 +1066,6 @@ impl Stage1Ctx<'_> {
                 SolvedCircuit {
                     circuit_id: bus_cid,
                     kind: SolvedCircuitKind::SyntheticBusCoarse,
-                    non_bridging: false,
                     non_bridging_reason: None,
                     non_bridging_via_node_id: None,
                     substation_osm_type: Some(sub.osm_type),
@@ -1172,7 +1076,6 @@ impl Stage1Ctx<'_> {
                     voltage_pretty,
                     freq: eff_freq,
                     frequency_raw: None,
-                    is_dc: false,
                     length_km: (coarse_length_km * 10.0).round() / 10.0,
                     effective_km: 0.0,
                     lat: sub.lat,
@@ -1186,13 +1089,7 @@ impl Stage1Ctx<'_> {
                 },
                 coarse_runs,
             );
-            self.members.push(SolvedCircuitMember {
-                circuit_id: bus_cid,
-                member_kind: 'S',
-                osm_type: sub_key.0,
-                osm_id: sub_key.1,
-                part_idx: -1,
-            });
+            self.push_sub_member(bus_cid, sub_key);
 
             for &other_cid in &ac_incident_cids {
                 let mut end_nids = cid_to_end_nodes.remove(&other_cid).unwrap_or_default();
@@ -1227,7 +1124,7 @@ impl Stage1Ctx<'_> {
             let sub_way_ends = self.substations[sidx].way_ends.clone();
             for (wid, is_start) in sub_way_ends {
                 if let Some(&li) = self.way_to_idx.get(&wid) {
-                    if self.lines[li].is_dc || self.lines[li].is_non_bridging() {
+                    if self.lines[li].is_dc() || self.lines[li].is_non_bridging() {
                         continue;
                     }
                     for nid in way_end_nodes(&self.lines[li].nodes, is_start) {
@@ -1238,10 +1135,6 @@ impl Stage1Ctx<'_> {
                     }
                 }
             }
-            ac_incident_cids.push(bus_cid);
-
-            self.substation_incident_circuits
-                .insert(sub_key, ac_incident_cids);
         }
     }
 }

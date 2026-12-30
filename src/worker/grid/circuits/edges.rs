@@ -20,18 +20,25 @@ struct NodeIncidence {
     open_ac: HashMap<i64, Vec<i64>>,
 }
 
+impl NodeIncidence {
+    fn extend_ac_at(&self, nid: i64, dst: &mut Vec<i64>) {
+        if let Some(inc) = self.ac_conducting.get(&nid) {
+            dst.extend(inc.iter().map(|&(cid, _, _)| cid));
+        }
+        if let Some(inc) = self.barrier_ac.get(&nid) {
+            dst.extend(inc.iter().copied());
+        }
+    }
+}
+
 impl Stage1Ctx<'_> {
     /// Collect all active mapped (AC and/or DC) or unmapped-run circuit IDs at a
     /// way's terminal end(s). Independently checks AC and DC mapped sets so
     /// co-routed hybrid AC/DC pylons expose both circuits.
     pub(super) fn circuits_at_way_end(&self, line_idx: usize, is_start: Option<bool>) -> Vec<i64> {
         let mut out = Vec::new();
-        if !self.line_active_mapped[line_idx].is_empty() {
-            out.extend(self.line_active_mapped[line_idx].iter().copied());
-        }
-        if !self.line_active_dc_mapped[line_idx].is_empty() {
-            out.extend(self.line_active_dc_mapped[line_idx].iter().copied());
-        }
+        out.extend(self.line_active_mapped[line_idx].iter().copied());
+        out.extend(self.line_active_dc_mapped[line_idx].iter().copied());
         if !out.is_empty() || self.line_has_open_mapped[line_idx] {
             return out;
         }
@@ -54,7 +61,7 @@ impl Stage1Ctx<'_> {
     /// or `Converter`), falls back to the adjacent run reaching that converter boundary.
     fn circuits_at_converter_way_end(&self, line_idx: usize, is_start: Option<bool>) -> Vec<i64> {
         let direct = self.circuits_at_way_end(line_idx, is_start);
-        if !direct.is_empty() || self.lines[line_idx].is_dc {
+        if !direct.is_empty() || self.lines[line_idx].is_dc() {
             return direct;
         }
         let (rs, re) = self.line_run_range[line_idx];
@@ -145,61 +152,50 @@ impl Stage1Ctx<'_> {
             }
             if has_open_ac {
                 for &nid in &l.nodes {
-                    if self.crossing_nodes.contains(&nid) {
-                        continue;
+                    if !self.crossing_nodes.contains(&nid) {
+                        open_ac
+                            .entry(nid)
+                            .or_default()
+                            .extend(self.line_open_ac[li].iter().copied());
                     }
-                    open_ac
-                        .entry(nid)
-                        .or_default()
-                        .extend(self.line_open_ac[li].iter().copied());
                 }
             }
 
             if !has_mapped_ac && !has_mapped_dc && !self.line_has_open_mapped[li] {
                 let (rs, re) = self.line_run_range[li];
+                let is_dc = l.is_dc();
                 for r in &self.runs[rs..re] {
                     let Some(cid) = r.circuit_id else {
                         continue;
                     };
-                    if l.is_dc {
-                        for &nid in &l.nodes[r.start..r.end] {
+                    for &nid in &l.nodes[r.start..r.end] {
+                        if is_dc {
                             if !self.crossing_nodes.contains(&nid) {
                                 dc_conducting.entry(nid).or_default().push(cid);
                             }
-                        }
-                        if r.start > 0
-                            && let Some(&bnid) = l.nodes.get(r.start - 1)
-                            && self.blocked_nodes.contains_key(&bnid)
+                        } else if !self.crossing_nodes.contains(&nid)
+                            || self.boundary_split_nodes.contains(&nid)
                         {
-                            barrier_dc.entry(bnid).or_default().push(cid);
-                        }
-                        if r.end < l.nodes.len()
-                            && let Some(&bnid) = l.nodes.get(r.end)
-                            && self.blocked_nodes.contains_key(&bnid)
-                        {
-                            barrier_dc.entry(bnid).or_default().push(cid);
-                        }
-                    } else {
-                        for &nid in &l.nodes[r.start..r.end] {
                             // Never let `crossing_nodes` suppress an edge at a synthetic
                             // boundary split vertex connecting the exterior and interior runs.
-                            if !self.crossing_nodes.contains(&nid)
-                                || self.boundary_split_nodes.contains(&nid)
-                            {
-                                ac_conducting.entry(nid).or_default().push((cid, li, false));
-                            }
+                            ac_conducting.entry(nid).or_default().push((cid, li, false));
                         }
-                        if r.start > 0
-                            && let Some(&bnid) = l.nodes.get(r.start - 1)
-                            && self.blocked_nodes.contains_key(&bnid)
-                        {
-                            barrier_ac.entry(bnid).or_default().push(cid);
-                        }
-                        if r.end < l.nodes.len()
-                            && let Some(&bnid) = l.nodes.get(r.end)
-                            && self.blocked_nodes.contains_key(&bnid)
-                        {
-                            barrier_ac.entry(bnid).or_default().push(cid);
+                    }
+                    let barrier_map = if is_dc {
+                        &mut barrier_dc
+                    } else {
+                        &mut barrier_ac
+                    };
+                    for bnid in [
+                        r.start.checked_sub(1).and_then(|i| l.nodes.get(i)),
+                        l.nodes.get(r.end),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    {
+                        if self.blocked_nodes.contains_key(&bnid) {
+                            barrier_map.entry(bnid).or_default().push(cid);
                         }
                     }
                 }
@@ -222,6 +218,44 @@ impl Stage1Ctx<'_> {
         let incidence = self.build_node_incidence();
         self.emit_shared_node_edges(&incidence);
         self.emit_converter_and_tie_edges(&incidence);
+    }
+
+    /// Pick the highest-confidence circuit as star hub at a shared node (preferring
+    /// substation buses & mapped circuits over synthetic circuits, tie-breaking
+    /// deterministically by circuit ID) so a low-confidence negative synthetic ID
+    /// never becomes the hub bridging high-confidence circuits.
+    fn pick_shared_node_hub(&self, cids: &[i64]) -> i64 {
+        cids.iter()
+            .copied()
+            .min_by_key(|&cid| {
+                let rank = self.circuit_id_to_idx.get(&cid).map_or(4u8, |&ci| {
+                    match self.circuits[ci].kind {
+                        SolvedCircuitKind::SyntheticBusFine => 0,
+                        SolvedCircuitKind::MappedCircuit => 1,
+                        SolvedCircuitKind::SyntheticBusCoarse => 2,
+                        SolvedCircuitKind::SyntheticCircuit => 3,
+                    }
+                });
+                (rank, cid)
+            })
+            .unwrap_or(cids[0])
+    }
+
+    fn is_high_conf_circuit(&self, cid: i64) -> bool {
+        self.circuit_id_to_idx.get(&cid).is_some_and(|&ci| {
+            matches!(
+                self.circuits[ci].kind,
+                SolvedCircuitKind::MappedCircuit | SolvedCircuitKind::SyntheticBusFine
+            )
+        })
+    }
+
+    fn shared_node_edge_weight(&self, a: i64, b: i64) -> u32 {
+        if self.is_high_conf_circuit(a) && self.is_high_conf_circuit(b) {
+            20
+        } else {
+            5
+        }
     }
 
     fn emit_shared_node_edges(&mut self, incidence: &NodeIncidence) {
@@ -286,10 +320,19 @@ impl Stage1Ctx<'_> {
                 continue;
             }
 
-            let (link_kind, weight) = self.classify_shared_node_edge(&distinct_cids);
-            let hub = distinct_cids[0];
-            for &other in &distinct_cids[1..] {
-                self.push_edge(hub, other, link_kind, Some('N'), nid, weight);
+            let hub = self.pick_shared_node_hub(&distinct_cids);
+            for &other in &distinct_cids {
+                if other != hub {
+                    let weight = self.shared_node_edge_weight(hub, other);
+                    self.push_edge(
+                        hub,
+                        other,
+                        CircuitLinkKind::SharedNode,
+                        Some('N'),
+                        nid,
+                        weight,
+                    );
+                }
             }
         }
 
@@ -303,9 +346,11 @@ impl Stage1Ctx<'_> {
             if cids.len() < 2 {
                 continue;
             }
-            let hub = cids[0];
-            for &other in &cids[1..] {
-                self.push_edge(hub, other, CircuitLinkKind::SharedNode, Some('N'), nid, 5);
+            let hub = self.pick_shared_node_hub(&cids);
+            for &other in &cids {
+                if other != hub {
+                    self.push_edge(hub, other, CircuitLinkKind::SharedNode, Some('N'), nid, 5);
+                }
             }
         }
     }
@@ -350,7 +395,6 @@ impl Stage1Ctx<'_> {
                             }
                         }
                     } else if dc.is_empty() && ac.len() >= 2 {
-                        // Back-to-back HVDC converter or VFT node between AC circuits/buses.
                         self.emit_pairwise_edges(
                             &ac,
                             CircuitLinkKind::AsyncTie,
@@ -377,12 +421,7 @@ impl Stage1Ctx<'_> {
             }
         }
 
-        // 2. Converter substations (`SubstationRole::Converter`):
-        //    - `Coarse` converters: link all touching DC circuits to all touching AC
-        //      circuits (`dc_converter`), or emit `async_tie` across back-to-back yards
-        //      with no DC lines.
-        //    - `Detailed` converters: only fall back to polygon-level `dc_converter` for
-        //      DC circuits that did NOT already get an exact node-level `DcConverter` edge.
+        // 2. Converter substations (`SubstationRole::Converter`).
         for sidx in 0..self.substations.len() {
             let sub = &self.substations[sidx];
             if sub.role != SubstationRole::Converter {
@@ -397,7 +436,7 @@ impl Stage1Ctx<'_> {
                     for cid in self.circuits_at_converter_way_end(li, is_start) {
                         if let Some(&ci) = self.circuit_id_to_idx.get(&cid) {
                             let c = &self.circuits[ci];
-                            if c.is_dc && !c.non_bridging {
+                            if c.is_active_dc() {
                                 dc.push(cid);
                             } else if c.is_active_ac() {
                                 ac.push(cid);
@@ -446,18 +485,12 @@ impl Stage1Ctx<'_> {
             }
         }
 
-        // 3. Normally-open AC circuits (mapped OR synthetic) touching active AC
-        //    circuits/buses: emit `open_tie` edges so open AC ties are visible.
+        // 3. Normally-open AC circuits (mapped OR synthetic) touching active AC circuits/buses.
         let mut open_nodes: Vec<i64> = incidence.open_ac.keys().copied().collect();
         open_nodes.sort_unstable();
         for nid in open_nodes {
             let mut ac: Vec<i64> = Vec::new();
-            if let Some(inc) = incidence.ac_conducting.get(&nid) {
-                ac.extend(inc.iter().map(|&(cid, _, _)| cid));
-            }
-            if let Some(inc) = incidence.barrier_ac.get(&nid) {
-                ac.extend(inc.iter().copied());
-            }
+            incidence.extend_ac_at(nid, &mut ac);
             if ac.is_empty() {
                 continue;
             }
@@ -476,17 +509,12 @@ impl Stage1Ctx<'_> {
         // 4. Normally-open internal substation bay/jumper ways directly bridging
         //    two distinct active AC buses/circuits: emit direct `open_tie` edge.
         for l in self.lines {
-            if !l.is_non_bridging() || l.is_dc || l.in_substation.is_none() {
+            if !l.is_non_bridging() || l.is_dc() || l.in_substation.is_none() {
                 continue;
             }
             let mut touched = Vec::new();
             for &nid in &l.nodes {
-                if let Some(inc) = incidence.ac_conducting.get(&nid) {
-                    touched.extend(inc.iter().map(|&(cid, _, _)| cid));
-                }
-                if let Some(inc) = incidence.barrier_ac.get(&nid) {
-                    touched.extend(inc.iter().copied());
-                }
+                incidence.extend_ac_at(nid, &mut touched);
             }
             touched.sort_unstable();
             touched.dedup();
@@ -500,23 +528,6 @@ impl Stage1Ctx<'_> {
                     8,
                 );
             }
-        }
-    }
-
-    fn classify_shared_node_edge(&self, distinct_cids: &[i64]) -> (CircuitLinkKind, u32) {
-        let all_high_conf = distinct_cids.iter().all(|cid| {
-            self.circuit_id_to_idx.get(cid).is_some_and(|&ci| {
-                matches!(
-                    self.circuits[ci].kind,
-                    SolvedCircuitKind::MappedCircuit | SolvedCircuitKind::SyntheticBusFine
-                )
-            })
-        });
-
-        if all_high_conf {
-            (CircuitLinkKind::SharedNode, 20)
-        } else {
-            (CircuitLinkKind::SharedNode, 5)
         }
     }
 }

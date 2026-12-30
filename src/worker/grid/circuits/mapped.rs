@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use super::super::seeds::{CORE_MIN_VOLTAGE, Dsu, LineFreq};
 use super::{
     BarrierKind, LineInput, MappedCircuitInput, NonBridgingReason, SolvedCircuit,
-    SolvedCircuitKind, SolvedCircuitMember, Stage1Ctx, format_voltage_pretty,
-    format_voltages_pretty, merge_bbox, merge_freq, push_line_voltages,
+    SolvedCircuitKind, Stage1Ctx, format_voltage_pretty, format_voltages_pretty, merge_bbox,
+    merge_freq, push_line_voltages,
 };
 
 fn count_dsu_components(n: usize, dsu: &mut Dsu, active: &[usize]) -> usize {
@@ -16,18 +16,8 @@ fn count_dsu_components(n: usize, dsu: &mut Dsu, active: &[usize]) -> usize {
 }
 
 /// Check whether a mapped AC circuit has an interior electrical barrier that cuts
-/// across the circuit (making the whole mapped circuit `non_bridging`), vs. only
+/// across the circuit (making the whole mapped circuit non-bridging), vs. only
 /// endpoint barriers at outer terminals of a connected circuit.
-///
-/// Two key edge cases handled cleanly:
-/// 1. Terminal prefixes/suffixes of `OpaqueConverterYard` vertices (where a mapped
-///    AC line enters and terminates inside an opaque converter polygon) do not mark
-///    the circuit open; only passing *through* an opaque converter yard with
-///    unblocked vertices on both sides does.
-/// 2. A pre-existing OSM topology gap elsewhere in a multi-way relation combined
-///    with an endpoint switch does not falsely blame the endpoint switch: we only
-///    flag a multi-way barrier if unioning *with* blocked nodes strictly reduces
-///    the number of connected components compared to unioning without them.
 pub(super) fn detect_mapped_circuit_interior_barrier(
     member_line_indices: &[usize],
     lines: &[LineInput],
@@ -50,9 +40,6 @@ pub(super) fn detect_mapped_circuit_interior_barrier(
     for &line_idx in member_line_indices {
         let nodes = &lines[line_idx].nodes;
         let len = nodes.len();
-
-        // Find the first and last non-`OpaqueConverterYard` vertex along this way so
-        // terminal opaque-converter prefixes/suffixes are not treated as interior cuts.
         let first_non_opaque = nodes.iter().position(|n| !is_opaque(n));
         let last_non_opaque = nodes.iter().rposition(|n| !is_opaque(n));
 
@@ -73,7 +60,6 @@ pub(super) fn detect_mapped_circuit_interior_barrier(
                 }
                 continue;
             }
-            // Explicit barrier (`Switch`, `JumperNo`, `Converter`):
             if pos > 0 && pos + 1 < len {
                 return Some((bkind, nid));
             }
@@ -90,9 +76,6 @@ pub(super) fn detect_mapped_circuit_interior_barrier(
     if member_line_indices.len() >= 2
         && let Some((fallback_bkind, fallback_nid)) = any_blocked
     {
-        // Only check connectivity across ways that have at least one unblocked vertex
-        // (so a terminal stub completely inside an opaque converter yard doesn't
-        // look like a disconnected second AC segment).
         let unblocked_ways: Vec<usize> = member_line_indices
             .iter()
             .enumerate()
@@ -177,7 +160,7 @@ impl Stage1Ctx<'_> {
             member_line_indices.sort_unstable();
             member_line_indices.dedup();
 
-            let is_dc_circuit = mc.is_dc || mc.freq == LineFreq::Dc;
+            let is_dc_circuit = mc.is_dc();
             let is_non_ac =
                 is_dc_circuit || matches!(mc.freq, LineFreq::Traction | LineFreq::Mixed);
             let is_sub_40kv = mc.max_voltage.is_some_and(|v| v < CORE_MIN_VOLTAGE);
@@ -196,32 +179,18 @@ impl Stage1Ctx<'_> {
                 way_freq
             };
 
-            let mut non_bridging = mc.non_bridging;
-            let mut non_bridging_reason = mc.non_bridging_reason.or(if mc.non_bridging {
-                Some(NonBridgingReason::TaggedOpen)
-            } else {
-                None
-            });
-
+            let mut non_bridging_reason = mc.non_bridging_reason;
             let mut non_bridging_via_node_id = None;
-            if (eligible_bulk_ac || eligible_bulk_dc) && !non_bridging {
-                if let Some(open_line) =
-                    member_line_indices
-                        .iter()
-                        .map(|&li| &self.lines[li])
-                        .find(|l| {
-                            l.is_non_bridging()
-                                && way_mapped_count.get(&l.osm_id).copied().unwrap_or(0) == 1
-                        })
+            if (eligible_bulk_ac || eligible_bulk_dc) && non_bridging_reason.is_none() {
+                if let Some(reason) = member_line_indices
+                    .iter()
+                    .map(|&li| &self.lines[li])
+                    .filter(|l| way_mapped_count.get(&l.osm_id).copied().unwrap_or(0) == 1)
+                    .filter_map(|l| l.non_bridging_reason)
+                    .min()
                 {
-                    non_bridging = true;
-                    non_bridging_reason = Some(if open_line.is_switchable {
-                        NonBridgingReason::TaggedSwitchable
-                    } else {
-                        NonBridgingReason::TaggedOpen
-                    });
+                    non_bridging_reason = Some(reason);
                 } else if eligible_bulk_ac && way_freq_conflict {
-                    non_bridging = true;
                     non_bridging_reason = Some(NonBridgingReason::FrequencyConflict);
                 } else if eligible_bulk_ac
                     && let Some((bkind, nid)) = detect_mapped_circuit_interior_barrier(
@@ -230,7 +199,6 @@ impl Stage1Ctx<'_> {
                         self.blocked_nodes,
                     )
                 {
-                    non_bridging = true;
                     non_bridging_reason = Some(NonBridgingReason::from_barrier(bkind));
                     non_bridging_via_node_id = Some(nid);
                 }
@@ -298,12 +266,12 @@ impl Stage1Ctx<'_> {
                 .clone()
                 .or_else(|| format_voltages_pretty(member_voltages))
                 .or_else(|| max_voltage.map(format_voltage_pretty));
+            let non_bridging = non_bridging_reason.is_some();
 
             self.push_circuit(
                 SolvedCircuit {
                     circuit_id: mc.osm_id,
                     kind: SolvedCircuitKind::MappedCircuit,
-                    non_bridging,
                     non_bridging_reason,
                     non_bridging_via_node_id,
                     substation_osm_type: None,
@@ -314,7 +282,6 @@ impl Stage1Ctx<'_> {
                     voltage_pretty,
                     freq: eff_freq,
                     frequency_raw: mc.frequency_raw.clone(),
-                    is_dc: mc.is_dc || eff_freq == LineFreq::Dc,
                     length_km: (length_km * 10.0).round() / 10.0,
                     effective_km: 0.0,
                     lat,
@@ -331,13 +298,6 @@ impl Stage1Ctx<'_> {
 
             for &li in &member_line_indices {
                 self.line_all_mapped_circuits[li].push(mc.osm_id);
-                self.members.push(SolvedCircuitMember {
-                    circuit_id: mc.osm_id,
-                    member_kind: 'L',
-                    osm_type: 'W',
-                    osm_id: self.lines[li].osm_id,
-                    part_idx: -1,
-                });
                 if eligible_bulk_ac {
                     if non_bridging {
                         self.line_has_open_mapped[li] = true;
@@ -353,14 +313,8 @@ impl Stage1Ctx<'_> {
                     }
                 }
             }
-            for &(stype, sid) in &mc.substation_refs {
-                self.members.push(SolvedCircuitMember {
-                    circuit_id: mc.osm_id,
-                    member_kind: 'S',
-                    osm_type: stype,
-                    osm_id: sid,
-                    part_idx: -1,
-                });
+            for &sub_key in &mc.substation_refs {
+                self.push_sub_member(mc.osm_id, sub_key);
             }
         }
 

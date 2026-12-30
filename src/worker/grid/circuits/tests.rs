@@ -8,10 +8,7 @@ fn make_line(osm_id: i64, max_voltage: Option<i32>, nodes: &[i64]) -> LineInput 
         voltage_pretty: max_voltage.map(format_voltage_pretty),
         freq: LineFreq::Hz60,
         frequency_raw: Some("60".to_owned()),
-        is_dc: false,
-        normally_open: false,
-        is_switchable: false,
-        line_subtype: None,
+        non_bridging_reason: None,
         length_km: 15.0,
         lat: 30.65,
         lon: -97.70,
@@ -25,13 +22,11 @@ fn make_line(osm_id: i64, max_voltage: Option<i32>, nodes: &[i64]) -> LineInput 
 fn make_mapped(osm_id: i64, max_voltage: Option<i32>, way_ids: Vec<i64>) -> MappedCircuitInput {
     MappedCircuitInput {
         osm_id,
-        non_bridging: false,
         non_bridging_reason: None,
         max_voltage,
         voltage_pretty: max_voltage.map(format_voltage_pretty),
         freq: LineFreq::Hz60,
         frequency_raw: Some("60".to_owned()),
-        is_dc: false,
         way_ids,
         substation_refs: vec![],
         substation_names: vec![],
@@ -40,10 +35,10 @@ fn make_mapped(osm_id: i64, max_voltage: Option<i32>, way_ids: Vec<i64>) -> Mapp
 
 #[test]
 fn synthetic_ids_are_negative_deterministic_and_js_safe() {
-    let a = synthetic_circuit_id(1, 'W', 123_456_789, 0);
-    let b = synthetic_circuit_id(1, 'W', 123_456_789, 0);
-    let c = synthetic_circuit_id(1, 'W', 123_456_789, 1);
-    let d = synthetic_circuit_id(3, 'W', 123_456_789, 0);
+    let a = synthetic_circuit_id(SyntheticIdTag::SyntheticCircuit, 'W', 123_456_789, 0);
+    let b = synthetic_circuit_id(SyntheticIdTag::SyntheticCircuit, 'W', 123_456_789, 0);
+    let c = synthetic_circuit_id(SyntheticIdTag::SyntheticCircuit, 'W', 123_456_789, 1);
+    let d = synthetic_circuit_id(SyntheticIdTag::CoarseBus, 'W', 123_456_789, 0);
     assert_eq!(a, b);
     assert_ne!(a, c);
     assert_ne!(a, d);
@@ -71,7 +66,7 @@ fn mapped_circuit_interior_barrier_marks_whole_circuit_open_while_endpoint_barri
 
     let out = solve_circuits(&lines, &blocked, &HashSet::new(), &[], &mapped);
     let c1001 = out.circuits.iter().find(|c| c.circuit_id == 1001).unwrap();
-    assert!(c1001.non_bridging);
+    assert!(c1001.is_non_bridging());
     assert_eq!(
         c1001.non_bridging_reason,
         Some(NonBridgingReason::InteriorSwitch)
@@ -79,7 +74,7 @@ fn mapped_circuit_interior_barrier_marks_whole_circuit_open_while_endpoint_barri
     assert!(!c1001.is_active_ac());
 
     let c1002 = out.circuits.iter().find(|c| c.circuit_id == 1002).unwrap();
-    assert!(!c1002.non_bridging);
+    assert!(!c1002.is_non_bridging());
     assert_eq!(c1002.non_bridging_reason, None);
     assert!(c1002.is_active_ac());
     assert!(
@@ -133,7 +128,7 @@ fn mapped_circuit_with_osm_gap_and_endpoint_switch_or_terminal_opaque_converter_
         "terminal OpaqueConverterYard suffix must not mark mapped AC circuit open"
     );
     let c2003 = out.circuits.iter().find(|c| c.circuit_id == 2003).unwrap();
-    assert!(c2003.non_bridging);
+    assert!(c2003.is_non_bridging());
     assert_eq!(
         c2003.non_bridging_reason,
         Some(NonBridgingReason::InteriorConverter)
@@ -158,7 +153,6 @@ fn mapped_circuit_without_relation_voltage_takes_max_across_member_ways() {
 #[test]
 fn fine_substation_splits_busbar_at_open_breaker_into_two_buses_and_coarse_substation_bridges() {
     let mut busbar = make_line(100, None, &[10, 11, 900, 12, 13]);
-    busbar.line_subtype = Some("busbar".to_owned());
     busbar.in_substation = Some(('W', 5000));
 
     let lines = vec![
@@ -365,12 +359,10 @@ fn covered_internal_way_inside_coarse_substation_is_absorbed_with_consistent_mem
 #[test]
 fn fine_bus_and_synthetic_circuit_report_all_distinct_voltages_descending() {
     let mut bus_345 = make_line(100, Some(345_000), &[10, 11]);
-    bus_345.line_subtype = Some("busbar".to_owned());
     bus_345.in_substation = Some(('R', 9001));
 
     let mut bay_multi = make_line(101, Some(230_000), &[11, 12]);
     bay_multi.voltages = vec![230_000, 115_000];
-    bay_multi.line_subtype = Some("bay".to_owned());
     bay_multi.in_substation = Some(('R', 9001));
 
     let mut ext_a = make_line(201, Some(230_000), &[20, 21]);
@@ -433,15 +425,13 @@ fn emits_substation_provenance_frequency_barriers_open_synthetic_circuits_and_no
     l60.frequency_raw = Some("60".to_owned());
 
     let mut open_tie = make_line(3, Some(500_000), &[12, 13]);
-    open_tie.normally_open = true;
+    open_tie.non_bridging_reason = Some(NonBridgingReason::TaggedOpen);
 
     let l60_b = make_line(4, Some(500_000), &[13, 14]);
 
     let mut dc_a = make_line(5, Some(500_000), &[100, 101]);
-    dc_a.is_dc = true;
     dc_a.freq = LineFreq::Dc;
     let mut dc_b = make_line(6, Some(500_000), &[102, 103]);
-    dc_b.is_dc = true;
     dc_b.freq = LineFreq::Dc;
 
     let subs = vec![
@@ -519,7 +509,7 @@ fn emits_substation_provenance_frequency_barriers_open_synthetic_circuits_and_no
         .iter()
         .find(|c| c.way_ids == vec![3])
         .expect("expected open synthetic circuit for normally_open way 3");
-    assert!(open_c.non_bridging);
+    assert!(open_c.is_non_bridging());
     assert_eq!(
         open_c.non_bridging_reason,
         Some(NonBridgingReason::TaggedOpen)
@@ -544,13 +534,13 @@ fn emits_substation_provenance_frequency_barriers_open_synthetic_circuits_and_no
 fn mapped_circuit_propagates_single_circuit_open_and_switchable_ways_without_opening_shared_pylons()
 {
     let mut open_way = make_line(10, Some(69_000), &[1, 2]);
-    open_way.normally_open = true;
+    open_way.non_bridging_reason = Some(NonBridgingReason::TaggedOpen);
 
     let mut switchable_way = make_line(20, Some(345_000), &[3, 4]);
-    switchable_way.is_switchable = true;
+    switchable_way.non_bridging_reason = Some(NonBridgingReason::TaggedSwitchable);
 
     let mut shared_open = make_line(30, Some(230_000), &[5, 6]);
-    shared_open.normally_open = true;
+    shared_open.non_bridging_reason = Some(NonBridgingReason::TaggedOpen);
 
     let mapped = vec![
         make_mapped(8756002, Some(69_000), vec![10]),
@@ -572,7 +562,7 @@ fn mapped_circuit_propagates_single_circuit_open_and_switchable_ways_without_ope
         .iter()
         .find(|c| c.circuit_id == 8756002)
         .unwrap();
-    assert!(c_open.non_bridging);
+    assert!(c_open.is_non_bridging());
     assert_eq!(
         c_open.non_bridging_reason,
         Some(NonBridgingReason::TaggedOpen)
@@ -584,7 +574,7 @@ fn mapped_circuit_propagates_single_circuit_open_and_switchable_ways_without_ope
         .iter()
         .find(|c| c.circuit_id == 13038634)
         .unwrap();
-    assert!(c_sw.non_bridging);
+    assert!(c_sw.is_non_bridging());
     assert_eq!(
         c_sw.non_bridging_reason,
         Some(NonBridgingReason::TaggedSwitchable)
@@ -671,12 +661,10 @@ fn unsplit_line_entering_detailed_substation_splits_and_emits_qa_anomaly() {
         .filter(|c| c.kind == SolvedCircuitKind::SyntheticBusFine)
         .collect();
     assert_eq!(sections.len(), 1);
-    assert!(
-        sections[0]
-            .anomalies
-            .iter()
-            .any(|a| a.node_id == 3 && a.kind == AnomalyKind::UnsplitSubstationLine),
-    );
+    assert!(sections[0].anomalies.contains(&BoundarySplit {
+        node_id: 3,
+        way_id: 101
+    }),);
 
     let ext_cid = out.run_circuits[rs].expect("external run circuit");
     let ext_c = out
@@ -690,12 +678,10 @@ fn unsplit_line_entering_detailed_substation_splits_and_emits_qa_anomaly() {
             .substation_names
             .contains(&"Ross Substation".to_owned())
     );
-    assert!(
-        ext_c
-            .anomalies
-            .iter()
-            .any(|a| a.node_id == 3 && a.kind == AnomalyKind::UnsplitSubstationLine),
-    );
+    assert!(ext_c.anomalies.contains(&BoundarySplit {
+        node_id: 3,
+        way_id: 101
+    }),);
 
     assert_eq!(out.line_run_range[2].1 - out.line_run_range[2].0, 1);
     assert_eq!(out.line_run_range[3].1 - out.line_run_range[3].0, 1);
@@ -708,14 +694,11 @@ fn corouted_mapped_ac_and_dc_pylon_emits_edges_for_both_domains() {
     let hybrid_way = make_line(50, Some(380_000), &[1, 2]);
     let ac_cont = make_line(51, Some(380_000), &[2, 3]);
     let mut dc_cont = make_line(52, Some(380_000), &[2, 4]);
-    dc_cont.is_dc = true;
     dc_cont.freq = LineFreq::Dc;
 
     let mut dc_mapped_102 = make_mapped(102, Some(380_000), vec![50]);
-    dc_mapped_102.is_dc = true;
     dc_mapped_102.freq = LineFreq::Dc;
     let mut dc_mapped_104 = make_mapped(104, Some(380_000), vec![52]);
-    dc_mapped_104.is_dc = true;
     dc_mapped_104.freq = LineFreq::Dc;
 
     let mapped = vec![
@@ -755,15 +738,12 @@ fn detailed_converter_station_does_not_emit_cartesian_polygon_dc_converter_edges
     // Pass 7 must only emit the node-level DcConverter edge (DC <-> bus A), NOT a polygon-level
     // DcConverter edge to unrelated bus B!
     let mut bus_a = make_line(100, Some(345_000), &[10, 900]);
-    bus_a.line_subtype = Some("busbar".to_owned());
     bus_a.in_substation = Some(('W', 8000));
 
     let mut bus_b = make_line(101, Some(345_000), &[20, 21]);
-    bus_b.line_subtype = Some("busbar".to_owned());
     bus_b.in_substation = Some(('W', 8000));
 
     let mut dc_way = make_line(300, Some(500_000), &[900, 30]);
-    dc_way.is_dc = true;
     dc_way.freq = LineFreq::Dc;
 
     let blocked = HashMap::from([(900, BarrierKind::Converter)]);
@@ -801,4 +781,104 @@ fn detailed_converter_station_does_not_emit_cartesian_polygon_dc_converter_edges
     );
     assert_eq!(dc_edges[0].via_osm_type, Some('N'));
     assert_eq!(dc_edges[0].via_osm_id, 900);
+}
+
+#[test]
+fn shared_node_star_hub_prefers_mapped_circuit_over_negative_synthetic_id() {
+    // Two positive MappedCircuits (1001, 1002) and one negative SyntheticCircuit (way 30)
+    // meet at shared node 50. The hub must be MappedCircuit 1001 (not the negative synthetic ID),
+    // so 1001<->1002 gets a direct high-confidence weight-20 edge.
+    let lines = vec![
+        make_line(10, Some(345_000), &[1, 50]),
+        make_line(20, Some(345_000), &[2, 50]),
+        make_line(30, Some(345_000), &[3, 50]),
+    ];
+    let mapped = vec![
+        make_mapped(1001, Some(345_000), vec![10]),
+        make_mapped(1002, Some(345_000), vec![20]),
+    ];
+
+    let out = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
+    let syn_cid = out
+        .circuits
+        .iter()
+        .find(|c| c.kind == SolvedCircuitKind::SyntheticCircuit)
+        .unwrap()
+        .circuit_id;
+    assert!(syn_cid < 0);
+
+    let mapped_edge = out
+        .edges
+        .iter()
+        .find(|e| e.circuit_a == 1001 && e.circuit_b == 1002 && e.via_osm_id == 50)
+        .expect("mapped circuits 1001 and 1002 must connect directly via hub 1001");
+    assert_eq!(mapped_edge.weight, 20);
+
+    let syn_edge = out
+        .edges
+        .iter()
+        .find(|e| e.circuit_a == syn_cid && e.circuit_b == 1001 && e.via_osm_id == 50)
+        .expect("synthetic circuit must attach to mapped hub 1001");
+    assert_eq!(syn_edge.weight, 5);
+    assert!(
+        !out.edges
+            .iter()
+            .any(|e| e.circuit_a == syn_cid && e.circuit_b == 1002),
+        "synthetic circuit must not act as hub bridging mapped circuits"
+    );
+}
+
+#[test]
+fn coarse_substation_frequency_conflict_does_not_drop_covered_internal_ways() {
+    // Coarse substation W7010 has a 50 Hz external line, a 60 Hz external line,
+    // AND a covered 50 Hz internal way 300. Skipping the coarse bus due to frequency
+    // conflict must still emit a SyntheticCircuit for way 300 (never orphan it).
+    let mut l50 = make_line(100, Some(500_000), &[1, 10]);
+    l50.freq = LineFreq::Hz50;
+    l50.frequency_raw = Some("50".to_owned());
+
+    let mut l60 = make_line(200, Some(500_000), &[20, 2]);
+    l60.freq = LineFreq::Hz60;
+    l60.frequency_raw = Some("60".to_owned());
+
+    let mut covered_50 = make_line(300, Some(500_000), &[10, 11]);
+    covered_50.freq = LineFreq::Hz50;
+    covered_50.frequency_raw = Some("50".to_owned());
+    covered_50.in_substation = Some(('W', 7010));
+
+    let subs = vec![SubstationInput {
+        osm_type: 'W',
+        osm_id: 7010,
+        name: Some("Border Coarse Sub".to_owned()),
+        max_voltage: Some(500_000),
+        voltage_pretty: Some("500 kV".to_owned()),
+        lat: 35.0,
+        lon: 138.0,
+        bbox: [137.9, 34.9, 138.1, 35.1],
+        role: SubstationRole::Standard,
+        detail: SubstationDetail::Coarse,
+        note: None,
+        way_ends: vec![(100, Some(false)), (200, Some(true))],
+    }];
+
+    let out = solve_circuits(
+        &[l50, l60, covered_50],
+        &HashMap::new(),
+        &HashSet::new(),
+        &subs,
+        &[],
+    );
+    assert_eq!(out.freq_blocked_subs, 1);
+    let c300 = out
+        .circuits
+        .iter()
+        .find(|c| c.way_ids.contains(&300))
+        .expect("covered way 300 inside freq-conflicted coarse substation must not vanish");
+    assert_eq!(c300.kind, SolvedCircuitKind::SyntheticCircuit);
+    assert_eq!(c300.freq, LineFreq::Hz50);
+    assert!(
+        out.members
+            .iter()
+            .any(|m| m.member_kind == 'L' && m.osm_id == 300 && m.circuit_id == c300.circuit_id)
+    );
 }

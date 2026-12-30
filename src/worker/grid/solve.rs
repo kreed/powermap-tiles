@@ -2,13 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use tracing::warn;
 
-use super::circuits::{
-    CircuitLinkKind, CircuitSolveOutput, LineInput, SolvedCircuitKind, SolvedCircuitMember,
-};
 use super::seams::{
     SeamAnchor, SeamCut, SeamElement, find_weighted_circuit_seams, match_anchor_circuit,
 };
 use super::seeds::{Dsu, GridSeed, MAX_PERSISTED_SEAM_CORRIDORS, MIN_UNNAMED_KM, haversine_km};
+use super::types::*;
 
 #[derive(Debug, Clone)]
 pub struct GridStatRow {
@@ -40,7 +38,6 @@ pub struct LineSplitPart {
     pub v_end: i32,
     pub expected_npoints: i32,
     pub grid_id: Option<String>,
-    pub grid_ids: Option<Vec<String>>,
     pub circuit_id: Option<i64>,
 }
 
@@ -59,6 +56,17 @@ pub struct PersistedSeamRow {
     pub lat: f64,
     pub lon: f64,
     pub bbox: [f64; 4],
+}
+
+/// Pure circuit-graph Stage 2 output (shared by full Stage 2 and fast non-spatial Stage 2).
+#[derive(Debug, Clone)]
+pub struct GraphSolveOutput {
+    pub circuit_grid_ids: HashMap<i64, String>,
+    pub intertie_edges: HashSet<(i64, i64, CircuitLinkKind, i64)>,
+    pub hvdc_circuits_tagged: usize,
+    pub stats: Vec<GridStatRow>,
+    pub seams: Vec<PersistedSeamRow>,
+    pub seed_collisions: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -102,22 +110,23 @@ pub(crate) struct Stage2Topology<'a> {
 
 /// Build the pure-circuit-graph Stage 2 connected components and seed anchors.
 ///
-/// Works identically for full solves (where `lines` is populated) and fast
-/// non-spatial Stage 2 solves (where `lines` is empty and components are
-/// aggregated directly from persisted `SolvedCircuit` metadata + bboxes).
+/// Works identically for full solves (`lines` populated) and fast non-spatial
+/// Stage 2 solves (`lines` empty, matching anchors against persisted bboxes).
 pub(crate) fn build_stage2_topology<'a>(
-    circuit_out: &CircuitSolveOutput,
+    circuits: &[SolvedCircuit],
+    edges: &[SolvedCircuitEdge],
     lines: &[LineInput],
     seeds: &'a [GridSeed],
 ) -> Stage2Topology<'a> {
-    let nc = circuit_out.circuits.len();
-    let mut cid_to_idx: HashMap<i64, usize> = HashMap::with_capacity(nc);
-    for (idx, c) in circuit_out.circuits.iter().enumerate() {
-        cid_to_idx.insert(c.circuit_id, idx);
-    }
+    let nc = circuits.len();
+    let cid_to_idx: HashMap<i64, usize> = circuits
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| (c.circuit_id, idx))
+        .collect();
 
     let mut dsu = Dsu::new(nc);
-    for e in &circuit_out.edges {
+    for e in edges {
         if !e.link_kind.is_conducting() {
             continue;
         }
@@ -125,27 +134,26 @@ pub(crate) fn build_stage2_topology<'a>(
         else {
             continue;
         };
-        let ca = &circuit_out.circuits[ia];
-        let cb = &circuit_out.circuits[ib];
+        let ca = &circuits[ia];
+        let cb = &circuits[ib];
         if !ca.is_active_ac() || !cb.is_active_ac() || ca.freq.conflicts_with(cb.freq) {
             continue;
         }
         dsu.union(ia, ib);
     }
 
-    let comps = accumulate_components(circuit_out, &mut dsu);
-
-    // Match curated seeds to the largest compatible component within `seed.radius_km`.
-    let mut way_to_idx: HashMap<i64, usize> = HashMap::with_capacity(lines.len());
-    for (idx, l) in lines.iter().enumerate() {
-        way_to_idx.insert(l.osm_id, idx);
-    }
+    let comps = accumulate_components(circuits, &mut dsu);
+    let way_to_idx: HashMap<i64, usize> = lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| (l.osm_id, idx))
+        .collect();
 
     let mut root_seeds: HashMap<usize, Vec<(&'a GridSeed, usize)>> = HashMap::new();
     for seed in seeds {
         let anchor = SeamAnchor::from_seed(seed);
         if let Some((root, cidx)) =
-            match_anchor_circuit(circuit_out, lines, &way_to_idx, &mut dsu, &comps, &anchor)
+            match_anchor_circuit(circuits, lines, &way_to_idx, &mut dsu, &comps, &anchor)
         {
             root_seeds.entry(root).or_default().push((seed, cidx));
         }
@@ -162,13 +170,10 @@ pub(crate) fn build_stage2_topology<'a>(
 
 /// Unified component stats accumulator shared identically by full and fast Stage 2,
 /// relying on Stage 1's shared-pylon de-duplicated `effective_km` per circuit.
-fn accumulate_components(
-    circuit_out: &CircuitSolveOutput,
-    dsu: &mut Dsu,
-) -> HashMap<usize, CompAcc> {
+fn accumulate_components(circuits: &[SolvedCircuit], dsu: &mut Dsu) -> HashMap<usize, CompAcc> {
     let mut comps: HashMap<usize, CompAcc> = HashMap::new();
     let mut comp_ways_seen: HashMap<usize, HashSet<i64>> = HashMap::new();
-    for (cidx, c) in circuit_out.circuits.iter().enumerate() {
+    for (cidx, c) in circuits.iter().enumerate() {
         if !c.is_active_ac() {
             continue;
         }
@@ -191,8 +196,6 @@ fn accumulate_components(
                 acc.way_count += 1;
             }
         }
-        // Only circuits owning line ways anchor unnamed `#<way_osm_id>` grid IDs
-        // (never wayless coarse substation buses), preferring unsplit ways.
         if has_ways {
             let better_anchor = (!c.anchor_is_split && acc.anchor_is_split)
                 || (c.anchor_is_split == acc.anchor_is_split
@@ -217,10 +220,7 @@ fn split_grid_fields(grids: Vec<String>) -> (Option<String>, Option<Vec<String>>
     match grids.len() {
         0 => (None, None),
         1 => (grids.into_iter().next(), None),
-        _ => {
-            let primary = grids[0].clone();
-            (Some(primary), Some(grids))
-        }
+        _ => (Some(grids[0].clone()), Some(grids)),
     }
 }
 
@@ -247,7 +247,7 @@ pub(crate) fn partition_split_way(
     osm_id: i64,
     node_count: usize,
     runs: &[(usize, usize)],
-    run_grids: &[Vec<String>],
+    run_grids: &[Option<String>],
     run_circuits: &[Option<i64>],
 ) -> Vec<LineSplitPart> {
     debug_assert_eq!(runs.len(), run_grids.len());
@@ -260,52 +260,50 @@ pub(crate) fn partition_split_way(
     };
 
     let last_idx = node_count - 1;
-    let mut raw: Vec<(usize, usize, Vec<String>, Option<i64>)> = Vec::with_capacity(runs.len() + 2);
+    let mut raw: Vec<(usize, usize, Option<String>, Option<i64>)> =
+        Vec::with_capacity(runs.len() + 2);
     let mut cursor = 0usize;
 
-    for ((&(gs, ge), grids), &cid) in runs.iter().zip(run_grids.iter()).zip(run_circuits.iter()) {
+    for ((&(gs, ge), gid), &cid) in runs.iter().zip(run_grids.iter()).zip(run_circuits.iter()) {
         let left = gs.min(last_idx);
         let right = ge.min(last_idx);
         if left > cursor {
-            raw.push((cursor, left, Vec::new(), None));
+            raw.push((cursor, left, None, None));
         }
         if left < right {
-            raw.push((left, right, grids.clone(), cid));
+            raw.push((left, right, gid.clone(), cid));
             cursor = right;
         }
     }
     if cursor < last_idx {
-        raw.push((cursor, last_idx, Vec::new(), None));
+        raw.push((cursor, last_idx, None, None));
     }
 
-    let mut merged: Vec<(usize, usize, Vec<String>, Option<i64>)> = Vec::with_capacity(raw.len());
-    for (a, b, grids, cid) in raw {
+    let mut merged: Vec<(usize, usize, Option<String>, Option<i64>)> =
+        Vec::with_capacity(raw.len());
+    for (a, b, gid, cid) in raw {
         if let Some(prev) = merged.last_mut()
             && prev.1 == a
-            && prev.2 == grids
+            && prev.2 == gid
             && prev.3 == cid
         {
             prev.1 = b;
             continue;
         }
-        merged.push((a, b, grids, cid));
+        merged.push((a, b, gid, cid));
     }
 
     merged
         .into_iter()
         .enumerate()
-        .map(|(part_idx, (a, b, grids, cid))| {
-            let (grid_id, grid_ids) = split_grid_fields(grids);
-            LineSplitPart {
-                osm_id,
-                part_idx: part_idx as i64,
-                v_start: (a + 1) as i32,
-                v_end: (b + 1) as i32,
-                expected_npoints,
-                grid_id,
-                grid_ids,
-                circuit_id: cid,
-            }
+        .map(|(part_idx, (a, b, grid_id, circuit_id))| LineSplitPart {
+            osm_id,
+            part_idx: part_idx as i64,
+            v_start: (a + 1) as i32,
+            v_end: (b + 1) as i32,
+            expected_npoints,
+            grid_id,
+            circuit_id,
         })
         .collect()
 }
@@ -319,9 +317,9 @@ pub(crate) fn build_split_way_parts(
     run_cids: &[Option<i64>],
     circuit_grid_ids: &HashMap<i64, String>,
 ) -> (Vec<LineSplitPart>, Vec<SolvedCircuitMember>) {
-    let run_grids: Vec<Vec<String>> = run_cids
+    let run_grids: Vec<Option<String>> = run_cids
         .iter()
-        .map(|&cid| resolve_circuit_grid_set(cid, circuit_grid_ids))
+        .map(|cid| cid.and_then(|id| circuit_grid_ids.get(&id).cloned()))
         .collect();
     let parts = partition_split_way(osm_id, node_count, runs, &run_grids, run_cids);
     let members = parts
@@ -410,7 +408,7 @@ pub(crate) fn format_seams_summary_json(seams: &[PersistedSeamRow]) -> Option<St
 
 fn seam_element_label(
     elem: &SeamElement,
-    circuit_out: &CircuitSolveOutput,
+    circuits: &[SolvedCircuit],
     cid_to_idx: &HashMap<i64, usize>,
 ) -> Option<String> {
     match elem {
@@ -421,7 +419,7 @@ fn seam_element_label(
             ..
         } => {
             if let Some(&cidx) = cid_to_idx.get(circuit_id)
-                && let Some(first_sub) = circuit_out.circuits[cidx].substation_names.first()
+                && let Some(first_sub) = circuits[cidx].substation_names.first()
             {
                 return Some(first_sub.clone());
             }
@@ -438,14 +436,15 @@ fn seam_element_label(
     }
 }
 
-/// Pure-Rust Stage 2 synchronous grid solver operating strictly on the Stage 1
-/// circuit graph (`CircuitSolveOutput`).
-pub fn solve_grids_from_circuits(
-    circuit_out: &CircuitSolveOutput,
+/// Pure circuit-graph Stage 2 solver: synchronous AC components, weighted seams,
+/// intra-grid DC corridors, and intertie edge classification.
+pub fn solve_circuit_graph(
+    circuits: &[SolvedCircuit],
+    edges: &[SolvedCircuitEdge],
     lines: &[LineInput],
     seeds: &[GridSeed],
-) -> Stage2Output {
-    let mut topo = build_stage2_topology(circuit_out, lines, seeds);
+) -> GraphSolveOutput {
+    let mut topo = build_stage2_topology(circuits, edges, lines, seeds);
 
     // 1. Detect colliding seeds & compute weighted min-cut seam corridors automatically.
     let mut seed_collisions = 0usize;
@@ -465,10 +464,8 @@ pub fn solve_grids_from_circuits(
         let mut pairs: Vec<(&GridSeed, &GridSeed, f64)> = Vec::new();
         for i in 0..list.len() {
             for j in (i + 1)..list.len() {
-                let a = list[i].0;
-                let b = list[j].0;
-                let dist = haversine_km(a.lat, a.lon, b.lat, b.lon);
-                pairs.push((a, b, dist));
+                let (a, b) = (list[i].0, list[j].0);
+                pairs.push((a, b, haversine_km(a.lat, a.lon, b.lat, b.lon)));
             }
         }
         pairs.sort_by(|x, y| x.2.total_cmp(&y.2));
@@ -476,7 +473,8 @@ pub fn solve_grids_from_circuits(
 
         for (seed_a, seed_b, _) in pairs {
             let cut = find_weighted_circuit_seams(
-                circuit_out,
+                circuits,
+                edges,
                 lines,
                 &mut topo,
                 root,
@@ -511,7 +509,7 @@ pub fn solve_grids_from_circuits(
                                 osm_type,
                                 osm_id,
                                 reason: elem.reason().to_owned(),
-                                label: seam_element_label(elem, circuit_out, &topo.cid_to_idx),
+                                label: seam_element_label(elem, circuits, &topo.cid_to_idx),
                                 lat,
                                 lon,
                                 bbox: elem.bbox(),
@@ -544,7 +542,7 @@ pub fn solve_grids_from_circuits(
     });
 
     let mut used_ids: HashSet<String> = HashSet::with_capacity(ordered_comps.len());
-    let mut root_label: HashMap<usize, (String, Option<String>)> = HashMap::new();
+    let mut root_label: HashMap<usize, String> = HashMap::new();
     let mut stats: Vec<GridStatRow> = Vec::new();
 
     for (root, acc) in ordered_comps {
@@ -588,14 +586,14 @@ pub fn solve_grids_from_circuits(
 
         stats.push(GridStatRow {
             grid_id: grid_id.clone(),
-            name: name.clone(),
+            name,
             way_count: i32::try_from(acc.way_count).unwrap_or(i32::MAX),
             approx_km: (acc.approx_km * 10.0).round() / 10.0,
             max_voltage: acc.max_voltage,
             colliding_seeds,
             seams_json,
         });
-        root_label.insert(root, (grid_id, name));
+        root_label.insert(root, grid_id);
     }
 
     stats.sort_by(|a, b| {
@@ -606,71 +604,72 @@ pub fn solve_grids_from_circuits(
     });
 
     // 3. Assign scalar `grid_id` directly onto each active AC solved circuit.
-    let mut circuit_grid_ids: HashMap<i64, String> =
-        HashMap::with_capacity(circuit_out.circuits.len());
-    for (cidx, c) in circuit_out.circuits.iter().enumerate() {
-        if !c.is_active_ac() {
-            continue;
-        }
-        let root = topo.dsu.find(cidx);
-        if let Some((gid, _)) = root_label.get(&root) {
+    let mut circuit_grid_ids: HashMap<i64, String> = HashMap::with_capacity(circuits.len());
+    for (cidx, c) in circuits.iter().enumerate() {
+        if c.is_active_ac()
+            && let Some(gid) = root_label.get(&topo.dsu.find(cidx))
+        {
             circuit_grid_ids.insert(c.circuit_id, gid.clone());
         }
     }
 
-    // 3b. Resolve intra-grid DC circuits from Stage 1 `dc_converter` edges, include
-    //     tagged intra-grid DC corridors in `power_grid_stats`, and mark true
-    //     interties on boundary and inter-grid `dc_converter` edges.
+    // 3b. Resolve intra-grid DC corridors and classify intertie boundary edges.
     let (hvdc_circuits_tagged, intertie_edges) = resolve_dc_grids_and_interties(
-        circuit_out,
+        circuits,
+        edges,
         &topo.cid_to_idx,
         &mut circuit_grid_ids,
         &mut stats,
     );
 
-    // 4. Project child feature memberships & split-way parts from solved circuits.
-    let (memberships, line_splits, split_members) =
-        project_child_memberships(circuit_out, lines, &circuit_grid_ids);
-
-    Stage2Output {
+    GraphSolveOutput {
         circuit_grid_ids,
         intertie_edges,
         hvdc_circuits_tagged,
-        memberships,
-        line_splits,
-        split_members,
         stats,
         seams: persisted_seams,
         seed_collisions,
     }
 }
 
-/// Pure-graph Stage 2b + 2c pass:
-/// - Unions connected non-open DC circuits across DC-to-DC edges (`SharedNode`,
-///   `SubstationEndpoint` at transitions).
-/// - Groups incident `DcConverter` edges by converter terminal `(via_osm_type, via_osm_id)`.
-///   When a DC corridor has >= 2 terminals and every terminal's AC grid set shares the
-///   exact same unique `grid_id`, assigns that `grid_id` to the DC circuits and adds
-///   their route length / way count / max voltage into `stats`.
-/// - Marks `is_intertie = true` on `DcConverter` edges of inter-grid DC corridors
-///   (terminals spanning >= 2 distinct AC grids) and on `Tie` edges bridging distinct
-///   AC grids (directly or through a normally-open AC tie circuit).
-fn resolve_dc_grids_and_interties(
+/// Full pure-Rust Stage 2 solve: runs `solve_circuit_graph` and projects child
+/// line/substation grid memberships and split-way parts.
+pub fn solve_grids_from_circuits(
     circuit_out: &CircuitSolveOutput,
+    lines: &[LineInput],
+    seeds: &[GridSeed],
+) -> Stage2Output {
+    let graph = solve_circuit_graph(&circuit_out.circuits, &circuit_out.edges, lines, seeds);
+    let (memberships, line_splits, split_members) =
+        project_child_memberships(circuit_out, lines, &graph.circuit_grid_ids);
+
+    Stage2Output {
+        circuit_grid_ids: graph.circuit_grid_ids,
+        intertie_edges: graph.intertie_edges,
+        hvdc_circuits_tagged: graph.hvdc_circuits_tagged,
+        memberships,
+        line_splits,
+        split_members,
+        stats: graph.stats,
+        seams: graph.seams,
+        seed_collisions: graph.seed_collisions,
+    }
+}
+
+/// Pure-graph Stage 2b + 2c pass: unions active DC corridors across conducting
+/// DC-to-DC edges, tags intra-grid DC corridors onto their owning AC grid, and
+/// marks true interties on cross-grid boundary edges.
+fn resolve_dc_grids_and_interties(
+    circuits: &[SolvedCircuit],
+    edges: &[SolvedCircuitEdge],
     cid_to_idx: &HashMap<i64, usize>,
     circuit_grid_ids: &mut HashMap<i64, String>,
     stats: &mut [GridStatRow],
 ) -> (usize, HashSet<(i64, i64, CircuitLinkKind, i64)>) {
-    let nc = circuit_out.circuits.len();
+    let nc = circuits.len();
 
-    let is_active_dc = |idx: usize| -> bool {
-        let c = &circuit_out.circuits[idx];
-        c.is_dc && !c.non_bridging
-    };
-
-    // Union connected active DC circuits along conducting DC-to-DC edges.
     let mut dc_dsu = Dsu::new(nc);
-    for e in &circuit_out.edges {
+    for e in edges {
         if !e.link_kind.is_conducting() {
             continue;
         }
@@ -678,14 +677,14 @@ fn resolve_dc_grids_and_interties(
         else {
             continue;
         };
-        if is_active_dc(ia) && is_active_dc(ib) {
+        if circuits[ia].is_active_dc() && circuits[ib].is_active_dc() {
             dc_dsu.union(ia, ib);
         }
     }
 
     let mut dc_corridors: HashMap<usize, Vec<usize>> = HashMap::new();
-    for idx in 0..nc {
-        if is_active_dc(idx) {
+    for (idx, c) in circuits.iter().enumerate() {
+        if c.is_active_dc() {
             dc_corridors.entry(dc_dsu.find(idx)).or_default().push(idx);
         }
     }
@@ -693,7 +692,7 @@ fn resolve_dc_grids_and_interties(
     type EdgeKey = (i64, i64, CircuitLinkKind, i64);
     type ConvEdgeEntry = (Option<char>, i64, i64, EdgeKey);
     let mut corridor_conv_edges: HashMap<usize, Vec<ConvEdgeEntry>> = HashMap::new();
-    for e in &circuit_out.edges {
+    for e in edges {
         if e.link_kind != CircuitLinkKind::DcConverter {
             continue;
         }
@@ -701,9 +700,9 @@ fn resolve_dc_grids_and_interties(
         else {
             continue;
         };
-        let (dc_idx, ac_cid) = if is_active_dc(ia) && circuit_out.circuits[ib].is_active_ac() {
+        let (dc_idx, ac_cid) = if circuits[ia].is_active_dc() && circuits[ib].is_active_ac() {
             (ia, e.circuit_b)
-        } else if is_active_dc(ib) && circuit_out.circuits[ia].is_active_ac() {
+        } else if circuits[ib].is_active_dc() && circuits[ia].is_active_ac() {
             (ib, e.circuit_a)
         } else {
             continue;
@@ -719,15 +718,15 @@ fn resolve_dc_grids_and_interties(
             ));
     }
 
-    let mut stats_idx_by_grid: HashMap<String, usize> = HashMap::with_capacity(stats.len());
-    for (idx, row) in stats.iter().enumerate() {
-        stats_idx_by_grid.insert(row.grid_id.clone(), idx);
-    }
+    let stats_idx_by_grid: HashMap<String, usize> = stats
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| (row.grid_id.clone(), idx))
+        .collect();
 
     let mut hvdc_circuits_tagged = 0usize;
     let mut intertie_edges: HashSet<EdgeKey> = HashSet::new();
     let mut dc_grid_ways_seen: HashMap<usize, HashSet<i64>> = HashMap::new();
-    // Accumulate unrounded DC km per stats row and round once after the loop for order-independence.
     let mut dc_added_km: Vec<f64> = vec![0.0; stats.len()];
 
     for (root, cidxs) in dc_corridors {
@@ -760,19 +759,15 @@ fn resolve_dc_grids_and_interties(
         {
             let gid = (*cset.iter().next().unwrap()).to_owned();
             for &cidx in &cidxs {
-                let c = &circuit_out.circuits[cidx];
+                let c = &circuits[cidx];
                 circuit_grid_ids.insert(c.circuit_id, gid.clone());
                 hvdc_circuits_tagged += 1;
 
                 if let Some(&sidx) = stats_idx_by_grid.get(&gid) {
                     let row = &mut stats[sidx];
                     let seen = dc_grid_ways_seen.entry(sidx).or_default();
-                    let mut added_ways = 0i32;
-                    for &wid in &c.way_ids {
-                        if seen.insert(wid) {
-                            added_ways += 1;
-                        }
-                    }
+                    let added_ways =
+                        c.way_ids.iter().filter(|&&wid| seen.insert(wid)).count() as i32;
                     row.way_count = row.way_count.saturating_add(added_ways);
                     dc_added_km[sidx] += c.effective_km;
                     row.max_voltage = row.max_voltage.max(c.max_voltage);
@@ -791,7 +786,6 @@ fn resolve_dc_grids_and_interties(
         }
     }
 
-    // Re-sort stats after folding intra-grid DC route lengths in.
     if hvdc_circuits_tagged > 0 {
         stats.sort_by(|a, b| {
             b.approx_km
@@ -801,15 +795,10 @@ fn resolve_dc_grids_and_interties(
         });
     }
 
-    // Mark true interties on non-DC boundary edges (`AsyncTie`, `OpenTie`, `FrequencyBarrier`):
-    //   1. Direct boundary edge between two gridded circuits on different grids
-    //      (back-to-back converter, VFT, open cross-border switch, or 50/60 Hz border).
-    //   2. `OpenTie` edges attached to a normally-open AC circuit (mapped or synthetic)
-    //      whose incident neighbors span >= 2 distinct AC grids.
     let mut open_tie_grids: HashMap<i64, HashSet<&str>> = HashMap::new();
     let mut open_tie_edges: HashMap<i64, Vec<EdgeKey>> = HashMap::new();
 
-    for e in &circuit_out.edges {
+    for e in edges {
         if !matches!(
             e.link_kind,
             CircuitLinkKind::AsyncTie
@@ -832,10 +821,10 @@ fn resolve_dc_grids_and_interties(
         }
         let a_open = cid_to_idx
             .get(&e.circuit_a)
-            .is_some_and(|&i| circuit_out.circuits[i].non_bridging);
+            .is_some_and(|&i| circuits[i].is_non_bridging());
         let b_open = cid_to_idx
             .get(&e.circuit_b)
-            .is_some_and(|&i| circuit_out.circuits[i].non_bridging);
+            .is_some_and(|&i| circuits[i].is_non_bridging());
         if a_open && let Some(g) = gb {
             open_tie_grids.entry(e.circuit_a).or_default().insert(g);
             open_tie_edges.entry(e.circuit_a).or_default().push(key);
@@ -848,16 +837,18 @@ fn resolve_dc_grids_and_interties(
         if grids.len() >= 2
             && let Some(keys) = open_tie_edges.get(&open_cid)
         {
-            for &k in keys {
-                intertie_edges.insert(k);
-            }
+            intertie_edges.extend(keys.iter().copied());
         }
     }
 
     (hvdc_circuits_tagged, intertie_edges)
 }
 
-fn project_child_memberships(
+/// Project child way and substation `GridMembership` rows and split-way parts
+/// from solved circuits. Substation memberships are derived strictly from
+/// `circuit_out.members` (`member_kind = 'S'`) minus `SolvedSubstation::is_grid_excluded()`
+/// so Full Stage 2 and Fast Stage 2 share one authoritative definition.
+pub fn project_child_memberships(
     circuit_out: &CircuitSolveOutput,
     lines: &[LineInput],
     circuit_grid_ids: &HashMap<i64, String>,
@@ -867,7 +858,7 @@ fn project_child_memberships(
     Vec<SolvedCircuitMember>,
 ) {
     let mut memberships: Vec<GridMembership> =
-        Vec::with_capacity(lines.len() + circuit_out.substation_incident_circuits.len());
+        Vec::with_capacity(lines.len() + circuit_out.substations.len());
     let mut line_splits: Vec<LineSplitPart> = Vec::new();
     let mut split_members: Vec<SolvedCircuitMember> = Vec::new();
     let mut way_ids_set: HashSet<i64> = HashSet::with_capacity(lines.len());
@@ -921,18 +912,29 @@ fn project_child_memberships(
         line_splits.extend(parts);
     }
 
-    let mut sub_keys: Vec<(char, i64)> = circuit_out
-        .substation_incident_circuits
-        .keys()
-        .copied()
+    let excluded_subs: HashSet<(char, i64)> = circuit_out
+        .substations
+        .iter()
+        .filter(|s| s.is_grid_excluded())
+        .map(|s| (s.osm_type, s.osm_id))
         .collect();
+    let mut sub_cids: HashMap<(char, i64), Vec<i64>> = HashMap::new();
+    for m in &circuit_out.members {
+        if m.member_kind == 'S' {
+            sub_cids
+                .entry((m.osm_type, m.osm_id))
+                .or_default()
+                .push(m.circuit_id);
+        }
+    }
+    let mut sub_keys: Vec<(char, i64)> = sub_cids.keys().copied().collect();
     sub_keys.sort_unstable();
     for (stype, sid) in sub_keys {
-        if stype == 'W' && way_ids_set.contains(&sid) {
+        if excluded_subs.contains(&(stype, sid)) || (stype == 'W' && way_ids_set.contains(&sid)) {
             continue;
         }
-        let cids = &circuit_out.substation_incident_circuits[&(stype, sid)];
-        let grids = resolve_circuit_grid_set(cids.iter().copied(), circuit_grid_ids);
+        let grids =
+            resolve_circuit_grid_set(sub_cids[&(stype, sid)].iter().copied(), circuit_grid_ids);
         if let (Some(grid_id), grid_ids) = split_grid_fields(grids) {
             memberships.push(GridMembership {
                 osm_type: stype,
@@ -948,10 +950,7 @@ fn project_child_memberships(
 
 #[cfg(test)]
 mod tests {
-    use super::super::circuits::{
-        BarrierKind, MappedCircuitInput, NonBridgingReason, SubstationDetail, SubstationInput,
-        SubstationRole, SubstationSolverNote, format_voltage_pretty, solve_circuits,
-    };
+    use super::super::circuits::{format_voltage_pretty, solve_circuits};
     use super::super::seeds::{GRID_SEEDS, LineFreq};
     use super::*;
 
@@ -974,10 +973,7 @@ mod tests {
                 LineFreq::Hz60 => Some("60".to_owned()),
                 _ => None,
             },
-            is_dc: freq == LineFreq::Dc,
-            normally_open: false,
-            is_switchable: false,
-            line_subtype: None,
+            non_bridging_reason: None,
             length_km: 20.0,
             lat,
             lon,
@@ -1021,13 +1017,11 @@ mod tests {
     ) -> MappedCircuitInput {
         MappedCircuitInput {
             osm_id,
-            non_bridging,
             non_bridging_reason: non_bridging.then_some(NonBridgingReason::TaggedOpen),
             max_voltage,
             voltage_pretty: max_voltage.map(format_voltage_pretty),
             freq,
             frequency_raw: None,
-            is_dc: freq == LineFreq::Dc,
             way_ids: way_ids.to_vec(),
             substation_refs: vec![],
             substation_names: vec![],
@@ -1362,7 +1356,7 @@ mod tests {
         let (s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &[], &mapped);
         assert_eq!(s2.seed_collisions, 0);
         let c9405 = s1.circuits.iter().find(|c| c.circuit_id == 9405).unwrap();
-        assert!(c9405.non_bridging);
+        assert!(c9405.is_non_bridging());
         assert_eq!(
             c9405.non_bridging_reason,
             Some(NonBridgingReason::InteriorSwitch)
@@ -1575,14 +1569,6 @@ mod tests {
 
     #[test]
     fn stage1_and_stage2_resolve_intra_grid_dc_inter_grid_dc_and_back_to_back_interties() {
-        // ERCOT AC corridor (way 10) and Eastern AC corridor (way 20)
-        // 1. Intra-grid HVDC mapped circuit 9501 (way 101 + way 102 bridged at transition W8001)
-        //    terminating at two ERCOT converter stations W8010 & W8011 -> gets `ERCOT` and is
-        //    counted in ERCOT's `power_grid_stats`.
-        // 2. Inter-grid HVDC unmapped line (way 201) between ERCOT converter W8011 and Eastern
-        //    converter W8020 -> stays ungridded, and its `DcConverter` edges are marked `is_intertie`.
-        // 3. Back-to-back converter node 777 between ERCOT (way 10) and Eastern (way 20) ->
-        //    emits a `Tie` edge marked `is_intertie` without merging ERCOT and Eastern.
         let mut ac_ercot = make_line(
             10,
             Some(345_000),
@@ -1657,46 +1643,30 @@ mod tests {
         assert_eq!(s2.seed_collisions, 0);
         assert_eq!(
             s2.circuit_grid_ids.get(&9501).map(String::as_str),
-            Some("ERCOT"),
-            "intra-grid mapped DC circuit 9501 must inherit ERCOT"
+            Some("ERCOT")
         );
         let inter_dc_cid = s1
             .circuits
             .iter()
-            .find(|c| c.is_dc && c.way_ids == vec![201])
+            .find(|c| c.is_dc() && c.way_ids == vec![201])
             .expect("unmapped inter-grid DC line must produce a DC synthetic_circuit")
             .circuit_id;
-        assert!(
-            !s2.circuit_grid_ids.contains_key(&inter_dc_cid),
-            "inter-grid DC corridor must stay ungridded"
-        );
+        assert!(!s2.circuit_grid_ids.contains_key(&inter_dc_cid));
         let ercot_stats = s2.stats.iter().find(|s| s.grid_id == "ERCOT").unwrap();
-        assert_eq!(
-            ercot_stats.way_count, 3,
-            "ERCOT stats must include 1 AC + 2 DC ways"
-        );
-        assert!(
-            (ercot_stats.approx_km - 120.0).abs() < 0.2,
-            "50 AC + 70 DC km"
-        );
+        assert_eq!(ercot_stats.way_count, 3);
+        assert!((ercot_stats.approx_km - 120.0).abs() < 0.2);
 
-        // Both the back-to-back converter AsyncTie (node 777) and the inter-grid DcConverter edges
-        // must be flagged as true interties!
         assert!(
             s2.intertie_edges
                 .iter()
-                .any(|e| e.2 == CircuitLinkKind::AsyncTie && e.3 == 777),
-            "back-to-back converter node 777 must be marked as an AsyncTie intertie"
+                .any(|e| e.2 == CircuitLinkKind::AsyncTie && e.3 == 777)
         );
-        assert!(
-            s2.intertie_edges
-                .iter()
-                .any(|e| e.2 == CircuitLinkKind::DcConverter
-                    && (e.0 == inter_dc_cid || e.1 == inter_dc_cid)),
-            "inter-grid HVDC converter edges must be marked as interties"
-        );
-        // Fast Stage 2 (lines = &[]) must reproduce the exact same intra-grid DC + interties!
-        let fast = solve_grids_from_circuits(&s1, &[], GRID_SEEDS);
+        assert!(s2.intertie_edges.iter().any(|e| {
+            e.2 == CircuitLinkKind::DcConverter && (e.0 == inter_dc_cid || e.1 == inter_dc_cid)
+        }));
+
+        // Pure circuit-graph Stage 2 (`lines = &[]`) reproduces exact same intra-grid DC + interties.
+        let fast = solve_circuit_graph(&s1.circuits, &s1.edges, &[], GRID_SEEDS);
         assert_eq!(
             fast.circuit_grid_ids.get(&9501).map(String::as_str),
             Some("ERCOT")
@@ -1706,10 +1676,6 @@ mod tests {
 
     #[test]
     fn fast_stage2_matches_full_stage2_for_shared_pylons_and_coarse_substation_anchors() {
-        // 1. A 6 km double-circuit shared-pylon way carrying 2 mapped circuits must NOT
-        //    double-count to 12 km (and spawn a spurious unnamed grid >= 10 km) in fast Stage 2.
-        // 2. A coarse substation with a lower OSM ID than its line ways must NOT hijack the
-        //    unnamed grid's `#<line_osm_id>` anchor in fast Stage 2.
         let mut short_double = make_line(500, Some(230_000), LineFreq::Hz60, 10.0, 10.0, &[1, 2]);
         short_double.length_km = 6.0;
         let long_line = make_line(2000, Some(500_000), LineFreq::Hz60, 20.0, 20.0, &[10, 11]);
@@ -1730,33 +1696,20 @@ mod tests {
 
         let s1 = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &subs, &circuits);
         let full = solve_grids_from_circuits(&s1, &lines, &[]);
-        let fast = solve_grids_from_circuits(&s1, &[], &[]);
+        let fast = solve_circuit_graph(&s1.circuits, &s1.edges, &[], &[]);
 
-        assert_eq!(
-            full.stats.len(),
-            1,
-            "6 km double-circuit corridor must stay below 10 km threshold in full Stage 2"
-        );
-        assert_eq!(
-            fast.stats.len(),
-            1,
-            "6 km double-circuit corridor must stay below 10 km threshold in fast Stage 2"
-        );
+        assert_eq!(full.stats.len(), 1);
+        assert_eq!(fast.stats.len(), 1);
         assert_eq!(full.stats[0].grid_id, "#2000");
-        assert_eq!(
-            fast.stats[0].grid_id, "#2000",
-            "fast Stage 2 must anchor unnamed grid to line way #2000, not coarse substation #100"
-        );
+        assert_eq!(fast.stats[0].grid_id, "#2000");
     }
 
     #[test]
     fn bipolar_shared_way_dc_deduplicates_km_and_unmapped_open_tie_marks_intertie() {
-        // ERCOT AC way 10, Eastern AC way 20, unmapped normally_open way 30 connecting them,
-        // plus two mapped DC pole circuits (9601, 9602) sharing a single 80 km way 101 inside ERCOT.
         let mut ac_ercot = make_line(10, Some(345_000), LineFreq::Hz60, 30.65, -97.70, &[1, 50]);
         ac_ercot.length_km = 50.0;
         let mut open_cross = make_line(30, Some(345_000), LineFreq::Hz60, 35.0, -90.0, &[50, 51]);
-        open_cross.normally_open = true;
+        open_cross.non_bridging_reason = Some(NonBridgingReason::TaggedOpen);
         open_cross.length_km = 10.0;
         let mut ac_eastern = make_line(20, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[51, 2]);
         ac_eastern.length_km = 60.0;
@@ -1802,11 +1755,7 @@ mod tests {
         );
 
         let ercot = s2.stats.iter().find(|s| s.grid_id == "ERCOT").unwrap();
-        assert!(
-            (ercot.approx_km - 130.0).abs() < 0.2,
-            "50 AC + 80 shared-way bipolar DC = 130 km (not 210 km), got {}",
-            ercot.approx_km
-        );
+        assert!((ercot.approx_km - 130.0).abs() < 0.2);
 
         let open_cid = s1
             .circuits
@@ -1819,8 +1768,125 @@ mod tests {
                 .iter()
                 .filter(|e| e.2 == CircuitLinkKind::OpenTie && (e.0 == open_cid || e.1 == open_cid))
                 .count(),
-            2,
-            "both OpenTie ends of unmapped cross-grid normally_open way 30 must be flagged is_intertie"
+            2
         );
+    }
+
+    #[test]
+    fn full_and_fast_stage2_substation_memberships_agree_for_transition_and_detailed_mapped_yards()
+    {
+        // Mapped ERCOT circuit 9001 (way 10) and mapped Eastern circuit 9002 (way 20)
+        // WITHOUT explicit `substation_refs` touch:
+        // - Transition substation W6001 (ERCOT only)
+        // - Detailed BarriersPresent substation W6002 (both ERCOT and Eastern, no internal busbars)
+        // - Coarse Converter substation W6003 (excluded from grid_id)
+        let lines = vec![
+            make_line(10, Some(345_000), LineFreq::Hz60, 30.65, -97.70, &[1, 2]),
+            make_line(20, Some(345_000), LineFreq::Hz60, 39.95, -82.99, &[3, 4]),
+        ];
+        let mapped = vec![
+            make_mapped(9001, false, Some(345_000), LineFreq::Hz60, &[10]),
+            make_mapped(9002, false, Some(345_000), LineFreq::Hz60, &[20]),
+        ];
+        let mut detailed_no_bus = make_sub(
+            'W',
+            6002,
+            SubstationRole::Standard,
+            SubstationDetail::Detailed,
+            vec![(10, Some(false)), (20, Some(true))],
+        );
+        detailed_no_bus.note = Some(SubstationSolverNote::BarriersPresent);
+
+        let subs = vec![
+            make_sub(
+                'W',
+                6001,
+                SubstationRole::Transition,
+                SubstationDetail::Coarse,
+                vec![(10, Some(true))],
+            ),
+            detailed_no_bus,
+            make_sub(
+                'W',
+                6003,
+                SubstationRole::Converter,
+                SubstationDetail::Coarse,
+                vec![(10, Some(false)), (20, Some(true))],
+            ),
+        ];
+
+        let (s1, full) = run_two_stage(&lines, &HashMap::new(), &HashSet::new(), &subs, &mapped);
+
+        // Stage 1 `members` ('S') must include W6001 and W6002 so Stage 1 delta doesn't wipe them.
+        assert!(
+            s1.members
+                .iter()
+                .any(|m| m.member_kind == 'S' && m.osm_id == 6001 && m.circuit_id == 9001)
+        );
+        assert!(
+            s1.members
+                .iter()
+                .any(|m| m.member_kind == 'S' && m.osm_id == 6002 && m.circuit_id == 9001)
+        );
+        assert!(
+            s1.members
+                .iter()
+                .any(|m| m.member_kind == 'S' && m.osm_id == 6002 && m.circuit_id == 9002)
+        );
+
+        // Simulate Fast Stage 2 projection strictly from persisted `members ('S')` + `substations`.
+        let fast = solve_circuit_graph(&s1.circuits, &s1.edges, &[], GRID_SEEDS);
+        let excluded: HashSet<_> = s1
+            .substations
+            .iter()
+            .filter(|s| s.is_grid_excluded())
+            .map(|s| (s.osm_type, s.osm_id))
+            .collect();
+        let mut fast_sub_cids: HashMap<(char, i64), Vec<i64>> = HashMap::new();
+        for m in &s1.members {
+            if m.member_kind == 'S' {
+                fast_sub_cids
+                    .entry((m.osm_type, m.osm_id))
+                    .or_default()
+                    .push(m.circuit_id);
+            }
+        }
+        type SubGridMap = HashMap<(char, i64), (String, Option<Vec<String>>)>;
+        let mut fast_subs: SubGridMap = HashMap::new();
+        for (k, cids) in fast_sub_cids {
+            if excluded.contains(&k) {
+                continue;
+            }
+            let grids = resolve_circuit_grid_set(cids, &fast.circuit_grid_ids);
+            if let (Some(g), gs) = split_grid_fields(grids) {
+                fast_subs.insert(k, (g, gs));
+            }
+        }
+
+        let full_subs: SubGridMap = full
+            .memberships
+            .iter()
+            .filter(|m| m.osm_id >= 6000)
+            .map(|m| {
+                (
+                    (m.osm_type, m.osm_id),
+                    (m.grid_id.clone(), m.grid_ids.clone()),
+                )
+            })
+            .collect();
+
+        assert_eq!(full_subs, fast_subs);
+        assert_eq!(
+            full_subs.get(&('W', 6001)),
+            Some(&("ERCOT".to_owned(), None))
+        );
+        assert_eq!(
+            full_subs.get(&('W', 6002)),
+            Some(&(
+                "ERCOT".to_owned(),
+                Some(vec!["ERCOT".to_owned(), "Eastern".to_owned()])
+            ))
+        );
+        assert!(!full_subs.contains_key(&('W', 6003)));
     }
 }

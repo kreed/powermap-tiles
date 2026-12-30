@@ -15,8 +15,8 @@ use tracing::{info, warn};
 
 pub use seeds::{GRID_SEEDS, GRID_SOLVE_ADVISORY_LOCK_KEY, GridSeed, LineFreq, classify_frequency};
 pub use solve::{
-    GridMembership, GridRunSummary, GridStatRow, LineSplitPart, PersistedSeamRow, Stage2Output,
-    solve_grids_from_circuits,
+    GraphSolveOutput, GridMembership, GridRunSummary, GridStatRow, LineSplitPart, PersistedSeamRow,
+    Stage2Output, project_child_memberships, solve_circuit_graph, solve_grids_from_circuits,
 };
 
 /// Acquire the global grid-solver PostgreSQL advisory lock, run `f`, roll back
@@ -77,7 +77,8 @@ pub async fn try_compute_and_store_grids(pool: &PgPool) -> Result<Option<GridRun
     .await
 }
 
-/// Unconditionally run a full Stage 1 + Stage 2 pass (wait if locked? skips if locked).
+/// Run a full Stage 1 + Stage 2 pass, returning an error if another pass already
+/// holds the advisory lock.
 pub async fn compute_and_store_grids(pool: &PgPool) -> Result<GridRunSummary> {
     try_compute_and_store_grids(pool).await?.ok_or_else(|| {
         anyhow::anyhow!("another grid computation pass already holds the advisory lock")
@@ -113,6 +114,7 @@ async fn compute_and_store_grids_locked(
     let counts = persist::stage_and_commit_full_solve(
         conn,
         &solve_started_at,
+        graph.has_slim_ways,
         &graph.lines,
         &circuit_out,
         &stage2,

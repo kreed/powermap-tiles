@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use super::seeds::{CORE_MIN_VOLTAGE, LineFreq};
 
 /// Four-type atomic circuit classification produced by Stage 1:
@@ -25,6 +23,16 @@ impl SolvedCircuitKind {
         }
     }
 
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "mapped_circuit" => Some(Self::MappedCircuit),
+            "synthetic_circuit" => Some(Self::SyntheticCircuit),
+            "synthetic_bus_fine" => Some(Self::SyntheticBusFine),
+            "synthetic_bus_coarse" => Some(Self::SyntheticBusCoarse),
+            _ => None,
+        }
+    }
+
     pub fn is_synthetic(self) -> bool {
         !matches!(self, Self::MappedCircuit)
     }
@@ -44,6 +52,17 @@ impl SolvedCircuitKind {
     }
 }
 
+/// Namespace tag folded into FNV-1a synthetic circuit IDs so distinct
+/// synthetic circuit classes never hash-collide on the same OSM anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SyntheticIdTag {
+    SyntheticCircuit = 1,
+    FineBus = 2,
+    CoarseBus = 3,
+    OpenCircuit = 4,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BarrierKind {
     Switch,
@@ -52,7 +71,9 @@ pub enum BarrierKind {
     OpaqueConverterYard,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Reason a circuit or line is non-bridging for synchronous grid solving.
+/// Variant order defines precedence when combining multiple ways (`TaggedOpen` > `TaggedSwitchable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NonBridgingReason {
     TaggedOpen,
     TaggedSwitchable,
@@ -71,6 +92,16 @@ impl NonBridgingReason {
             Self::InteriorJumperNo => "interior_jumper_no",
             Self::InteriorConverter => "interior_converter",
             Self::FrequencyConflict => "frequency_conflict",
+        }
+    }
+
+    pub fn from_osm_tags(normally_open: bool, is_switchable: bool) -> Option<Self> {
+        if normally_open {
+            Some(Self::TaggedOpen)
+        } else if is_switchable {
+            Some(Self::TaggedSwitchable)
+        } else {
+            None
         }
     }
 
@@ -207,6 +238,15 @@ pub struct SolvedSubstation {
     pub note: Option<SubstationSolverNote>,
 }
 
+impl SolvedSubstation {
+    /// True when this substation must stay ungridded in Stage 2 (opaque coarse
+    /// converter yards and frequency-conflicted coarse substations).
+    pub fn is_grid_excluded(&self) -> bool {
+        (self.role == SubstationRole::Converter && self.detail == SubstationDetail::Coarse)
+            || self.note == Some(SubstationSolverNote::FrequencyConflict)
+    }
+}
+
 /// Contiguous 0-based inclusive vertex span `[start_idx..=end_idx]` of a
 /// partially-inside bulk AC way that lies inside a `Detailed` substation polygon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,17 +267,14 @@ pub struct LineInput {
     pub voltage_pretty: Option<String>,
     pub freq: LineFreq,
     pub frequency_raw: Option<String>,
-    pub is_dc: bool,
-    pub normally_open: bool,
-    pub is_switchable: bool,
-    pub line_subtype: Option<String>,
+    pub non_bridging_reason: Option<NonBridgingReason>,
     pub length_km: f64,
     pub lat: f64,
     pub lon: f64,
     pub bbox: [f64; 4],
     pub nodes: Vec<i64>,
     /// Set when this way is an internal way (busbar/bay or covered >=40 kV way)
-    /// belonging to a finely mapped substation.
+    /// belonging to a substation.
     pub in_substation: Option<(char, i64)>,
     /// Spans where an otherwise external bulk AC way enters a `Detailed` substation
     /// polygon for 2+ consecutive vertices (candidate unsplit internal wiring).
@@ -245,10 +282,12 @@ pub struct LineInput {
 }
 
 impl LineInput {
-    /// True when the line's raw OSM tags mark it non-bridging for grid solving
-    /// (`normally_open=yes` or `transmission_system=switchable`).
+    pub fn is_dc(&self) -> bool {
+        self.freq == LineFreq::Dc
+    }
+
     pub fn is_non_bridging(&self) -> bool {
-        self.normally_open || self.is_switchable
+        self.non_bridging_reason.is_some()
     }
 }
 
@@ -273,13 +312,11 @@ pub struct SubstationInput {
 #[derive(Debug, Clone)]
 pub struct MappedCircuitInput {
     pub osm_id: i64,
-    pub non_bridging: bool,
     pub non_bridging_reason: Option<NonBridgingReason>,
     pub max_voltage: Option<i32>,
     pub voltage_pretty: Option<String>,
     pub freq: LineFreq,
     pub frequency_raw: Option<String>,
-    pub is_dc: bool,
     /// Expanded member way IDs (including 1 level of nested child circuit relations,
     /// excluding substation/plant/equipment roles).
     pub way_ids: Vec<i64>,
@@ -290,31 +327,22 @@ pub struct MappedCircuitInput {
     pub substation_names: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnomalyKind {
-    UnsplitSubstationLine,
-}
-
-impl AnomalyKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::UnsplitSubstationLine => "unsplit_substation_line",
-        }
+impl MappedCircuitInput {
+    pub fn is_dc(&self) -> bool {
+        self.freq == LineFreq::Dc
     }
 
-    pub fn from_db_str(s: &str) -> Option<Self> {
-        match s {
-            "unsplit_substation_line" => Some(Self::UnsplitSubstationLine),
-            _ => None,
-        }
+    pub fn is_non_bridging(&self) -> bool {
+        self.non_bridging_reason.is_some()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CircuitAnomaly {
+/// Recorded QA boundary split (`unsplit_substation_line`) where an unmapped bulk
+/// AC way entered a `Detailed` substation polygon without being split at the fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundarySplit {
     pub node_id: i64,
-    pub kind: AnomalyKind,
-    pub incident_ways: Vec<i64>,
+    pub way_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,7 +371,6 @@ pub struct SolvedCircuitEdge {
 pub struct SolvedCircuit {
     pub circuit_id: i64,
     pub kind: SolvedCircuitKind,
-    pub non_bridging: bool,
     pub non_bridging_reason: Option<NonBridgingReason>,
     /// Interior barrier OSM node ID that marked a mapped circuit non-bridging (if any).
     pub non_bridging_via_node_id: Option<i64>,
@@ -355,7 +382,6 @@ pub struct SolvedCircuit {
     pub voltage_pretty: Option<String>,
     pub freq: LineFreq,
     pub frequency_raw: Option<String>,
-    pub is_dc: bool,
     pub length_km: f64,
     /// Shared-pylon de-duplicated route length (km) contributed to `power_grid_stats`.
     pub effective_km: f64,
@@ -368,27 +394,33 @@ pub struct SolvedCircuit {
     pub anchor_is_split: bool,
     /// Distinct way OSM IDs owned by this circuit (used for grid stats & projection).
     pub way_ids: Vec<i64>,
-    pub anomalies: Vec<CircuitAnomaly>,
+    pub anomalies: Vec<BoundarySplit>,
 }
 
 impl SolvedCircuit {
+    pub fn is_dc(&self) -> bool {
+        self.freq == LineFreq::Dc
+    }
+
+    pub fn is_non_bridging(&self) -> bool {
+        self.non_bridging_reason.is_some()
+    }
+
+    pub fn is_active_dc(&self) -> bool {
+        self.is_dc() && !self.is_non_bridging()
+    }
+
     /// Whether this circuit participates in Stage 2 synchronous AC grid Union-Find.
     pub fn is_active_ac(&self) -> bool {
-        if self.non_bridging || self.is_dc {
+        if self.is_non_bridging()
+            || matches!(
+                self.freq,
+                LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed
+            )
+        {
             return false;
         }
-        if matches!(
-            self.freq,
-            LineFreq::Dc | LineFreq::Traction | LineFreq::Mixed
-        ) {
-            return false;
-        }
-        match self.kind {
-            SolvedCircuitKind::MappedCircuit | SolvedCircuitKind::SyntheticCircuit => {
-                self.max_voltage.is_none_or(|v| v >= CORE_MIN_VOLTAGE)
-            }
-            SolvedCircuitKind::SyntheticBusFine | SolvedCircuitKind::SyntheticBusCoarse => true,
-        }
+        self.kind.is_substation_bus() || self.max_voltage.is_none_or(|v| v >= CORE_MIN_VOLTAGE)
     }
 }
 
@@ -422,8 +454,6 @@ pub struct CircuitSolveOutput {
     pub run_circuits: Vec<Option<i64>>,
     /// For each line index, the `circuit_id`s covering it when unsplit (mapped or synthetic).
     pub line_circuits: Vec<Vec<i64>>,
-    /// For each substation `(osm_type, osm_id)`, the active circuit IDs touching it.
-    pub substation_incident_circuits: HashMap<(char, i64), Vec<i64>>,
     pub freq_blocked_nodes: usize,
     pub freq_blocked_subs: usize,
     pub multi_circuit_ways: usize,
