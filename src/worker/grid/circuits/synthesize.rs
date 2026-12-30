@@ -6,7 +6,7 @@ use super::{
     SolvedCircuit, SolvedCircuitKind, SolvedCircuitMember, SolvedSubstation, Stage1Ctx, SubKey,
     SubstationBoundarySpan, SubstationDetail, SubstationRole, SubstationSolverNote, WayRun,
     alloc_synthetic_id, format_voltage_pretty, format_voltages_pretty, has_freq_conflict_iter,
-    has_voltage_mismatch, merge_bbox, merge_freq, push_line_voltages, run_length_km, way_end_nodes,
+    merge_bbox, merge_freq, push_line_voltages, run_length_km, way_end_nodes,
 };
 
 struct OpenRun {
@@ -26,7 +26,6 @@ struct SyntheticCircuitSpec {
     substation_idx: Option<usize>,
     bus_index: Option<i32>,
     bus_count: Option<i32>,
-    extra_anomalies: Vec<CircuitAnomaly>,
 }
 
 impl Stage1Ctx<'_> {
@@ -326,8 +325,8 @@ impl Stage1Ctx<'_> {
         let mut freqs = Vec::with_capacity(rlist.len());
         let mut freq_raw: Option<String> = None;
         let mut touched_sub_indices = Vec::new();
-        let mut anomalies = spec.extra_anomalies;
-        let mut seen_anom_nodes: HashSet<i64> = anomalies.iter().map(|a| a.node_id).collect();
+        let mut anomalies: Vec<CircuitAnomaly> = Vec::new();
+        let mut seen_anom_nodes: HashSet<i64> = HashSet::new();
 
         for &ridx in &rlist {
             self.runs[ridx].circuit_id = Some(spec.cid);
@@ -578,7 +577,6 @@ impl Stage1Ctx<'_> {
                         substation_idx: Some(sidx),
                         bus_index: Some((bus_pos + 1) as i32),
                         bus_count: Some(bus_count),
-                        extra_anomalies: Vec::new(),
                     },
                 );
             }
@@ -586,7 +584,7 @@ impl Stage1Ctx<'_> {
     }
 
     /// Pass 4: Synthesize inter-substation circuits (`synthetic_circuit`) over
-    /// unmapped external runs, recording internal anomalies for weighted min-cut.
+    /// unmapped external runs.
     pub(super) fn synthesize_inter_substation_circuits(&mut self) {
         let ext_run_indices: Vec<usize> = (0..self.runs.len())
             .filter(|&ri| {
@@ -622,7 +620,6 @@ impl Stage1Ctx<'_> {
             }
         }
 
-        let mut node_anomalies: Vec<(usize, CircuitAnomaly)> = Vec::new();
         for (nid, mut inc) in ext_node_to_local {
             inc.sort_unstable();
             inc.dedup();
@@ -642,21 +639,10 @@ impl Stage1Ctx<'_> {
                 continue;
             }
 
-            if let Some(anom) = self.detect_synthetic_node_anomaly(nid, &inc, &ext_run_indices) {
-                node_anomalies.push((inc[0], anom));
-            }
             let first = inc[0];
             for &other in &inc[1..] {
                 ext_dsu.union(first, other);
             }
-        }
-
-        let mut anomalies_by_root: HashMap<usize, Vec<CircuitAnomaly>> = HashMap::new();
-        for (local_i, anom) in node_anomalies {
-            anomalies_by_root
-                .entry(ext_dsu.find(local_i))
-                .or_default()
-                .push(anom);
         }
 
         let mut ext_comps: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -667,8 +653,8 @@ impl Stage1Ctx<'_> {
                 .push(ridx);
         }
 
-        let mut comp_list: Vec<(usize, Vec<usize>)> = ext_comps.into_iter().collect();
-        for (_, rlist) in &mut comp_list {
+        let mut comp_list: Vec<Vec<usize>> = ext_comps.into_values().collect();
+        for rlist in &mut comp_list {
             rlist.sort_unstable_by_key(|&ri| {
                 (
                     self.lines[self.runs[ri].line_idx].osm_id,
@@ -676,18 +662,17 @@ impl Stage1Ctx<'_> {
                 )
             });
         }
-        comp_list.sort_by_key(|(_, rlist)| {
+        comp_list.sort_by_key(|rlist| {
             (
                 self.lines[self.runs[rlist[0]].line_idx].osm_id,
                 self.runs[rlist[0]].run_idx,
             )
         });
 
-        for (root, rlist) in comp_list {
+        for rlist in comp_list {
             let anchor_way = self.lines[self.runs[rlist[0]].line_idx].osm_id;
             let anchor_run = self.runs[rlist[0]].run_idx;
             let cid = alloc_synthetic_id(&mut self.used_ids, 1, 'W', anchor_way, anchor_run as i64);
-            let extra_anomalies = anomalies_by_root.remove(&root).unwrap_or_default();
             self.emit_synthetic_circuit_from_runs(
                 rlist,
                 SyntheticCircuitSpec {
@@ -699,7 +684,6 @@ impl Stage1Ctx<'_> {
                     substation_idx: None,
                     bus_index: None,
                     bus_count: None,
-                    extra_anomalies,
                 },
             );
         }
@@ -808,7 +792,6 @@ impl Stage1Ctx<'_> {
                     substation_idx: None,
                     bus_index: None,
                     bus_count: None,
-                    extra_anomalies: Vec::new(),
                 },
             );
         }
@@ -970,51 +953,6 @@ impl Stage1Ctx<'_> {
                 Vec::new(),
             );
         }
-    }
-
-    fn detect_synthetic_node_anomaly(
-        &self,
-        nid: i64,
-        inc: &[usize],
-        ext_run_indices: &[usize],
-    ) -> Option<CircuitAnomaly> {
-        let mut inc_ways: Vec<i64> = inc
-            .iter()
-            .map(|&li| self.lines[self.runs[ext_run_indices[li]].line_idx].osm_id)
-            .collect();
-        inc_ways.sort_unstable();
-        inc_ways.dedup();
-
-        let voltage_mismatch = has_voltage_mismatch(
-            inc.iter()
-                .map(|&li| &self.lines[self.runs[ext_run_indices[li]].line_idx]),
-        );
-
-        let mut operators: Vec<&str> = inc
-            .iter()
-            .filter_map(|&li| {
-                self.lines[self.runs[ext_run_indices[li]].line_idx]
-                    .operator
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .collect();
-        operators.sort_unstable();
-        operators.dedup();
-
-        let kind = if voltage_mismatch {
-            AnomalyKind::VoltageMismatch
-        } else if operators.len() >= 2 {
-            AnomalyKind::OperatorMismatch
-        } else {
-            return None;
-        };
-        Some(CircuitAnomaly {
-            node_id: nid,
-            kind,
-            incident_ways: inc_ways,
-        })
     }
 
     /// Pass 5: Record orthogonal substation provenance (`SolvedSubstation`) and

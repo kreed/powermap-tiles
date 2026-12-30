@@ -291,7 +291,7 @@ pub(crate) fn circuit_edges_agg_select_sql(
                  row_number() OVER (
                      PARTITION BY d.circuit_id
                      ORDER BY
-                         (d.link_kind = 'voltage_mismatch' OR d.is_intertie) DESC,
+                         d.is_intertie DESC,
                          COALESCE(npc.max_voltage, nsc.max_voltage) DESC NULLS LAST,
                          (nsc.circuit_id < 0) ASC,
                          COALESCE(nsc.length_km, 0.0) DESC,

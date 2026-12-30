@@ -978,7 +978,6 @@ mod tests {
             normally_open: false,
             is_switchable: false,
             line_subtype: None,
-            operator: None,
             length_km: 20.0,
             lat,
             lon,

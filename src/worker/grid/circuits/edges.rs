@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     BarrierKind, CircuitLinkKind, SolvedCircuitKind, Stage1Ctx, SubstationDetail, SubstationRole,
-    has_freq_conflict_iter, has_voltage_mismatch,
+    has_freq_conflict_iter,
 };
 
 /// Shared per-node circuit incidence index built once and consumed by both
@@ -286,7 +286,7 @@ impl Stage1Ctx<'_> {
                 continue;
             }
 
-            let (link_kind, weight) = self.classify_shared_node_edge(&inc, &distinct_cids);
+            let (link_kind, weight) = self.classify_shared_node_edge(&distinct_cids);
             let hub = distinct_cids[0];
             for &other in &distinct_cids[1..] {
                 self.push_edge(hub, other, link_kind, Some('N'), nid, weight);
@@ -503,23 +503,7 @@ impl Stage1Ctx<'_> {
         }
     }
 
-    fn classify_shared_node_edge(
-        &self,
-        inc: &[(i64, usize, bool)],
-        distinct_cids: &[i64],
-    ) -> (CircuitLinkKind, u32) {
-        let mut inc_lines: Vec<usize> = inc.iter().map(|&(_, li, _)| li).collect();
-        inc_lines.sort_unstable();
-        inc_lines.dedup();
-
-        let touches_bus = distinct_cids.iter().any(|cid| {
-            self.circuit_id_to_idx
-                .get(cid)
-                .is_some_and(|&ci| self.circuits[ci].kind.is_substation_bus())
-        });
-
-        let voltage_mismatch = has_voltage_mismatch(inc_lines.iter().map(|&li| &self.lines[li]));
-
+    fn classify_shared_node_edge(&self, distinct_cids: &[i64]) -> (CircuitLinkKind, u32) {
         let all_high_conf = distinct_cids.iter().all(|cid| {
             self.circuit_id_to_idx.get(cid).is_some_and(|&ci| {
                 matches!(
@@ -529,9 +513,7 @@ impl Stage1Ctx<'_> {
             })
         });
 
-        if !touches_bus && voltage_mismatch {
-            (CircuitLinkKind::VoltageMismatch, 1)
-        } else if all_high_conf {
+        if all_high_conf {
             (CircuitLinkKind::SharedNode, 20)
         } else {
             (CircuitLinkKind::SharedNode, 5)

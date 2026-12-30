@@ -88,7 +88,6 @@ pub enum CircuitLinkKind {
     // Conducting edges (couple same-domain circuits in Stage 2)
     SharedNode,
     SubstationEndpoint,
-    VoltageMismatch,
     // Boundary / non-conducting edges (provenance & intertie classification)
     /// Asynchronous AC↔DC link across a converter node or converter substation.
     DcConverter,
@@ -107,7 +106,6 @@ impl CircuitLinkKind {
         match self {
             Self::SharedNode => "shared_node",
             Self::SubstationEndpoint => "substation_endpoint",
-            Self::VoltageMismatch => "voltage_mismatch",
             Self::DcConverter => "dc_converter",
             Self::AsyncTie => "async_tie",
             Self::OpenTie => "open_tie",
@@ -118,7 +116,6 @@ impl CircuitLinkKind {
     pub fn from_db_str(s: &str) -> Self {
         match s {
             "substation_endpoint" => Self::SubstationEndpoint,
-            "voltage_mismatch" => Self::VoltageMismatch,
             "dc_converter" => Self::DcConverter,
             "async_tie" => Self::AsyncTie,
             "open_tie" => Self::OpenTie,
@@ -130,10 +127,7 @@ impl CircuitLinkKind {
     /// True for conducting edges that couple same-domain circuits in Stage 2
     /// (synchronous AC Union-Find + min-cut seams, and DC-to-DC corridor Union-Find).
     pub fn is_conducting(self) -> bool {
-        matches!(
-            self,
-            Self::SharedNode | Self::SubstationEndpoint | Self::VoltageMismatch
-        )
+        matches!(self, Self::SharedNode | Self::SubstationEndpoint)
     }
 
     /// True for non-conducting boundary edges (`dc_converter`, `async_tie`,
@@ -237,7 +231,6 @@ pub struct LineInput {
     pub normally_open: bool,
     pub is_switchable: bool,
     pub line_subtype: Option<String>,
-    pub operator: Option<String>,
     pub length_km: f64,
     pub lat: f64,
     pub lon: f64,
@@ -299,24 +292,18 @@ pub struct MappedCircuitInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnomalyKind {
-    VoltageMismatch,
-    OperatorMismatch,
     UnsplitSubstationLine,
 }
 
 impl AnomalyKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::VoltageMismatch => "voltage_mismatch",
-            Self::OperatorMismatch => "operator_mismatch",
             Self::UnsplitSubstationLine => "unsplit_substation_line",
         }
     }
 
     pub fn from_db_str(s: &str) -> Option<Self> {
         match s {
-            "voltage_mismatch" => Some(Self::VoltageMismatch),
-            "operator_mismatch" => Some(Self::OperatorMismatch),
             "unsplit_substation_line" => Some(Self::UnsplitSubstationLine),
             _ => None,
         }

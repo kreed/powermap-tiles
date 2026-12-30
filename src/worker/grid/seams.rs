@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use sqlx::{PgPool, Row};
 
 use super::circuits::{
-    AnomalyKind, CircuitLinkKind, CircuitSolveOutput, LineInput, SolvedCircuit, SolvedCircuitEdge,
+    CircuitLinkKind, CircuitSolveOutput, LineInput, SolvedCircuit, SolvedCircuitEdge,
     SolvedCircuitKind, solve_circuits,
 };
 use super::fetch::fetch_circuit_graph;
@@ -378,35 +378,18 @@ fn edge_to_seam_element(
     }
 }
 
-/// If a cut hop lands on a `SyntheticCircuit` with recorded internal anomalies
-/// (e.g., a voltage mismatch or operator mismatch), expand it into the exact
-/// anomaly node(s) so triage points directly to the bad OSM node.
+/// If a cut hop lands on a `SyntheticCircuit` with recorded substation boundary
+/// splits (`UnsplitSubstationLine`), expand it into the split node(s) so seam
+/// triage points directly to the boundary OSM node.
 fn expand_circuit_hop(
     c: &SolvedCircuit,
     lines: &[LineInput],
     way_to_idx: &HashMap<i64, usize>,
 ) -> Vec<SeamElement> {
     if c.kind == SolvedCircuitKind::SyntheticCircuit && !c.anomalies.is_empty() {
-        let anomaly_prio = |kind: &AnomalyKind| match kind {
-            AnomalyKind::VoltageMismatch => 0u8,
-            AnomalyKind::OperatorMismatch => 1u8,
-            AnomalyKind::UnsplitSubstationLine => 2u8,
-        };
-        // Prioritize voltage mismatches > operator mismatches > unsplit substation lines,
-        // ignoring placeholder entries without a real OSM node ID (`node_id <= 0`).
-        let Some(best_priority) = c
-            .anomalies
-            .iter()
-            .filter(|a| a.node_id > 0)
-            .map(|a| anomaly_prio(&a.kind))
-            .min()
-        else {
-            return vec![circuit_to_seam_element(c)];
-        };
-
         let mut out: Vec<SeamElement> = Vec::new();
         for anom in &c.anomalies {
-            if anom.node_id <= 0 || anomaly_prio(&anom.kind) != best_priority {
+            if anom.node_id <= 0 {
                 continue;
             }
             let (lat_sum, lon_sum, cnt) = anom
@@ -1216,8 +1199,8 @@ fn print_corridor(
 #[cfg(test)]
 mod tests {
     use super::super::circuits::{
-        CircuitAnomaly, MappedCircuitInput, SubstationDetail, SubstationInput, SubstationRole,
-        format_voltage_pretty,
+        AnomalyKind, CircuitAnomaly, MappedCircuitInput, SubstationDetail, SubstationInput,
+        SubstationRole, format_voltage_pretty,
     };
     use super::*;
 
@@ -1233,7 +1216,6 @@ mod tests {
             normally_open: false,
             is_switchable: false,
             line_subtype: None,
-            operator: None,
             length_km: 20.0,
             lat,
             lon,
@@ -1338,83 +1320,6 @@ mod tests {
     }
 
     #[test]
-    fn weighted_min_cut_pinpoints_voltage_mismatch_inside_synthetic_circuit() {
-        // ERCOT mapped circuit 7001 -> unmapped 345 kV line 9001 meeting unmapped 230 kV
-        // line 9002 at node 555 -> Eastern mapped circuit 7002.
-        // Local anomaly expansion must pinpoint voltage_mismatch node 555!
-        let mut line_230 = make_line(9002, 34.10, -92.00, &[201, 555, 202]);
-        line_230.max_voltage = Some(230_000);
-        line_230.voltages = vec![230_000];
-        line_230.voltage_pretty = Some("230 kV".to_owned());
-        let mut eastern_230 = make_line(201, 39.95, -82.99, &[200, 201]);
-        eastern_230.max_voltage = Some(230_000);
-        eastern_230.voltages = vec![230_000];
-        eastern_230.voltage_pretty = Some("230 kV".to_owned());
-        let lines = vec![
-            make_line(101, 30.65, -97.70, &[100, 101]),
-            make_line(9001, 34.00, -92.00, &[101, 555, 102]),
-            line_230,
-            eastern_230,
-        ];
-        let mapped = vec![
-            MappedCircuitInput {
-                osm_id: 7001,
-                non_bridging: false,
-                non_bridging_reason: None,
-                max_voltage: Some(345_000),
-                voltage_pretty: Some("345 kV".to_owned()),
-                freq: LineFreq::Hz60,
-                frequency_raw: Some("60".to_owned()),
-                is_dc: false,
-                way_ids: vec![101],
-                substation_refs: vec![],
-                substation_names: vec![],
-            },
-            MappedCircuitInput {
-                osm_id: 7002,
-                non_bridging: false,
-                non_bridging_reason: None,
-                max_voltage: Some(230_000),
-                voltage_pretty: Some("230 kV".to_owned()),
-                freq: LineFreq::Hz60,
-                frequency_raw: Some("60".to_owned()),
-                is_dc: false,
-                way_ids: vec![201],
-                substation_refs: vec![],
-                substation_names: vec![],
-            },
-        ];
-
-        let circuit_out = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
-        let mut topo = build_stage2_topology(&circuit_out, &lines, GRID_SEEDS);
-        let ercot =
-            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "ERCOT").unwrap());
-        let eastern =
-            SeamAnchor::from_seed(GRID_SEEDS.iter().find(|s| s.grid_id == "Eastern").unwrap());
-        let root = match_anchor_root(&circuit_out, &lines, &mut topo, &ercot).unwrap();
-
-        let cut = find_weighted_circuit_seams(
-            &circuit_out,
-            &lines,
-            &mut topo,
-            root,
-            &ercot,
-            &eastern,
-            10,
-        );
-        match cut {
-            SeamCut::MinCut(corridors) => {
-                assert_eq!(corridors.len(), 1);
-                assert!(corridors[0].hops.iter().any(|h| matches!(
-                    h,
-                    SeamElement::Node { osm_id: 555, reason, .. } if reason == "voltage_mismatch"
-                )), "expected voltage_mismatch node 555 in seam hops: {corridors:?}");
-            }
-            other => panic!("expected MinCut pinpointing node 555, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn fast_stage2_clamped_bbox_distance_and_zero_node_anomaly_guard() {
         // Long circuit whose centroid is ~350 km away from seed (30.65, -97.70) while its
         // bounding box encloses the seed -> clamped bbox distance must be 0 km in fast Stage 2.
@@ -1444,7 +1349,7 @@ mod tests {
             way_ids: vec![100],
             anomalies: vec![CircuitAnomaly {
                 node_id: 0,
-                kind: AnomalyKind::VoltageMismatch,
+                kind: AnomalyKind::UnsplitSubstationLine,
                 incident_ways: vec![100],
             }],
         };
