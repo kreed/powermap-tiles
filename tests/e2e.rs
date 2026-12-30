@@ -1413,7 +1413,7 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         }),
         "z8 split features for way 2015 should emit per-part circuit_ids and omit circuit_rels below z13"
     );
-    let (x13_split, y13_split) = tile_coords(49.712, 6.312, 13);
+    let (x13_split, y13_split) = tile_coords(49.505, 6.015, 13);
     let mvt_z13_split = fetch_tile(&pool, 13, x13_split, y13_split).await;
     let lines_z13_split = layer_features(&mvt_z13_split, "power-line");
     let split_feats_z13: Vec<_> = lines_z13_split
