@@ -177,7 +177,7 @@ async fn drop_fetch_temp_tables(
 ) -> Result<()> {
     sqlx::raw_sql(
         "DROP TABLE IF EXISTS tmp_mapped_circuit_ways, tmp_barrier_pts,
-                              tmp_conv_barrier_nodes, tmp_substation_class;",
+                              tmp_conv_barrier_nodes, tmp_open_lines, tmp_substation_class;",
     )
     .execute(&mut **conn)
     .await
@@ -394,7 +394,7 @@ async fn materialize_substation_classification(
                  WHERE l.kind IN ('line', 'cable')
                    AND l.is_dc AND NOT l.disused AND NOT l.construction
                    AND (
-                       l.max_voltage >= $1
+                       l.max_voltage >= {CORE_MIN_VOLTAGE}
                        OR EXISTS (
                            SELECT 1 FROM tmp_mapped_circuit_ways mcw
                            WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
@@ -406,7 +406,7 @@ async fn materialize_substation_classification(
                  WHERE l.kind IN ('line', 'cable')
                    AND l.is_dc AND NOT l.disused AND NOT l.construction
                    AND (
-                       l.max_voltage >= $1
+                       l.max_voltage >= {CORE_MIN_VOLTAGE}
                        OR EXISTS (
                            SELECT 1 FROM tmp_mapped_circuit_ways mcw
                            WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
@@ -437,7 +437,7 @@ async fn materialize_substation_classification(
                        WHERE l.kind IN ('line', 'cable')
                          AND l.is_dc AND NOT l.disused AND NOT l.construction
                          AND (
-                             l.max_voltage >= $1
+                             l.max_voltage >= {CORE_MIN_VOLTAGE}
                              OR EXISTS (
                                  SELECT 1 FROM tmp_mapped_circuit_ways mcw
                                  WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
@@ -453,6 +453,41 @@ async fn materialize_substation_classification(
         ),
     };
 
+    // In Full mode, materialize the tiny set of open/switchable lines (~94 planet-wide)
+    // into an indexed temp table so `sub_features` doesn't probe the 3.18M-row `power_line`
+    // GiST index 155k times. In Delta mode, `sub_hits` has only a handful of substations,
+    // so probing `power_line` directly is already <1 ms and avoids a table scan.
+    let open_lines_exists_expr = match scope {
+        FetchScope::Full => {
+            sqlx::raw_sql(
+                "CREATE TEMP TABLE tmp_open_lines AS
+                 SELECT geom
+                 FROM power_line
+                 WHERE kind IN ('line', 'cable')
+                   AND NOT disused AND NOT construction
+                   AND (normally_open OR lower(trim(COALESCE(transmission_system, ''))) = 'switchable');
+                 CREATE INDEX ON tmp_open_lines USING gist (geom);
+                 ANALYZE tmp_open_lines;",
+            )
+            .execute(&mut **conn)
+            .await
+            .context("materializing tmp_open_lines")?;
+            "EXISTS (
+                 SELECT 1 FROM tmp_open_lines b
+                 WHERE ST_Intersects(s.geom, b.geom)
+             )"
+        }
+        FetchScope::Delta => {
+            "EXISTS (
+                 SELECT 1 FROM power_line b
+                 WHERE b.kind IN ('line', 'cable')
+                   AND NOT b.disused AND NOT b.construction
+                   AND (b.normally_open OR lower(trim(COALESCE(b.transmission_system, ''))) = 'switchable')
+                   AND ST_Intersects(s.geom, b.geom)
+             )"
+        }
+    };
+
     let sql = format!(
         "CREATE TEMP TABLE tmp_substation_class AS
          WITH scoped_bulk_lines AS (
@@ -462,7 +497,7 @@ async fn materialize_substation_classification(
              WHERE l.kind IN ('line', 'cable')
                AND NOT l.disused AND NOT l.construction
                AND (
-                   l.max_voltage >= $1
+                   l.max_voltage >= {CORE_MIN_VOLTAGE}
                    OR (l.is_dc AND EXISTS (
                        SELECT 1 FROM tmp_mapped_circuit_ways mcw
                        WHERE mcw.osm_id = l.osm_id AND mcw.is_dc
@@ -475,10 +510,33 @@ async fn materialize_substation_classification(
              SELECT osm_id, is_dc, false AS is_start, ST_EndPoint(geom) AS pt FROM scoped_bulk_lines
          ),
          {dc_sub_candidates_cte},
-         sub_base AS (
+         raw_hits AS (
              SELECT
                  poly.osm_type,
                  poly.osm_id,
+                 array_agg(e.osm_id ORDER BY e.osm_id, e.is_start) AS wide_way_ids,
+                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start) AS wide_way_is_start,
+                 array_agg(e.osm_id ORDER BY e.osm_id, e.is_start)
+                     FILTER (WHERE e.is_dc OR ST_DWithin(poly.geom, e.pt, {SUB_AC_TOL_M})) AS std_way_ids,
+                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start)
+                     FILTER (WHERE e.is_dc OR ST_DWithin(poly.geom, e.pt, {SUB_AC_TOL_M})) AS std_way_is_start,
+                 array_agg(e.osm_id ORDER BY e.osm_id, e.is_start)
+                     FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_ids,
+                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start)
+                     FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_is_start
+             FROM power_polygon poly
+             {sub_scope_join}
+             JOIN bulk_endpoints e
+               ON ST_DWithin(poly.geom, e.pt, {SUB_WIDE_TOL_M})
+             WHERE poly.kind = 'substation'
+               AND NOT poly.disused AND NOT poly.construction
+               AND NOT power_substation_has_any(poly.substation, ARRAY['traction'])
+             GROUP BY poly.osm_type, poly.osm_id
+         ),
+         sub_candidates AS (
+             SELECT
+                 rh.osm_type,
+                 rh.osm_id,
                  poly.geom,
                  power_substation_has_any(poly.substation, ARRAY['transition']) AS is_transition,
                  (
@@ -491,41 +549,25 @@ async fn materialize_substation_classification(
                  ) AS is_explicit_converter,
                  EXISTS (
                      SELECT 1 FROM dc_sub_candidates d
-                     WHERE d.osm_type = poly.osm_type AND d.osm_id = poly.osm_id
-                 ) AS has_dc_nearby
-             FROM power_polygon poly
-             {sub_scope_join}
-             WHERE poly.kind = 'substation'
-               AND NOT poly.disused AND NOT poly.construction
-               AND NOT power_substation_has_any(poly.substation, ARRAY['traction'])
+                     WHERE d.osm_type = rh.osm_type AND d.osm_id = rh.osm_id
+                 ) AS has_dc_nearby,
+                 rh.wide_way_ids,
+                 rh.wide_way_is_start,
+                 rh.std_way_ids,
+                 rh.std_way_is_start,
+                 rh.inner_way_ids,
+                 rh.inner_way_is_start
+             FROM raw_hits rh
+             JOIN power_polygon poly
+               ON poly.osm_type = rh.osm_type AND poly.osm_id = rh.osm_id
          ),
          sub_hits AS (
-             SELECT
-                 poly.osm_type,
-                 poly.osm_id,
-                 poly.geom,
-                 poly.is_transition,
-                 poly.is_explicit_converter,
-                 poly.has_dc_nearby,
-                 array_agg(e.osm_id ORDER BY e.osm_id, e.is_start) AS wide_way_ids,
-                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start) AS wide_way_is_start,
-                 array_agg(e.osm_id ORDER BY e.osm_id, e.is_start)
-                     FILTER (WHERE e.is_dc OR ST_DWithin(poly.geom, e.pt, {SUB_AC_TOL_M})) AS std_way_ids,
-                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start)
-                     FILTER (WHERE e.is_dc OR ST_DWithin(poly.geom, e.pt, {SUB_AC_TOL_M})) AS std_way_is_start,
-                 array_agg(e.osm_id ORDER BY e.osm_id, e.is_start)
-                     FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_ids,
-                 array_agg(e.is_start ORDER BY e.osm_id, e.is_start)
-                     FILTER (WHERE ST_Intersects(poly.geom, e.pt)) AS inner_way_is_start
-             FROM sub_base poly
-             JOIN bulk_endpoints e
-               ON ST_DWithin(poly.geom, e.pt, {SUB_WIDE_TOL_M})
-              AND (
-                  poly.is_transition OR poly.is_explicit_converter OR poly.has_dc_nearby OR e.is_dc
-                  OR ST_DWithin(poly.geom, e.pt, {SUB_AC_TOL_M})
-              )
-             GROUP BY poly.osm_type, poly.osm_id, poly.geom,
-                      poly.is_transition, poly.is_explicit_converter, poly.has_dc_nearby
+             SELECT *
+             FROM sub_candidates
+             WHERE std_way_ids IS NOT NULL
+                OR is_transition
+                OR is_explicit_converter
+                OR has_dc_nearby
          ),
          sub_features AS (
              SELECT
@@ -555,7 +597,7 @@ async fn materialize_substation_classification(
                                  SELECT 1 FROM power_line b
                                  WHERE b.kind IN ('line', 'cable')
                                    AND NOT b.is_dc AND NOT b.disused AND NOT b.construction
-                                   AND b.max_voltage >= $1
+                                   AND b.max_voltage >= {CORE_MIN_VOLTAGE}
                                    AND ST_Covers(s.geom, b.geom)
                                  LIMIT 3
                              ) cov
@@ -563,13 +605,7 @@ async fn materialize_substation_classification(
                      )
                  ) AS has_internal_wiring,
                  (
-                     EXISTS (
-                         SELECT 1 FROM power_line b
-                         WHERE b.kind IN ('line', 'cable')
-                           AND NOT b.disused AND NOT b.construction
-                           AND (b.normally_open OR lower(trim(COALESCE(b.transmission_system, ''))) = 'switchable')
-                           AND ST_Intersects(s.geom, b.geom)
-                     )
+                     {open_lines_exists_expr}
                      OR EXISTS (
                          SELECT 1 FROM tmp_barrier_pts bp
                          WHERE bp.is_barrier
@@ -597,7 +633,7 @@ async fn materialize_substation_classification(
                          SELECT 1 FROM power_line ac
                          WHERE ac.kind IN ('line', 'cable')
                            AND NOT ac.is_dc AND NOT ac.disused AND NOT ac.construction
-                           AND ac.max_voltage >= $1
+                           AND ac.max_voltage >= {CORE_MIN_VOLTAGE}
                            AND ST_DWithin(sf.geom, ac.geom, {SUB_WIDE_TOL_M})
                            AND (ST_DWithin(sf.geom, ST_StartPoint(ac.geom), {SUB_WIDE_TOL_M})
                                 OR ST_DWithin(sf.geom, ST_EndPoint(ac.geom), {SUB_WIDE_TOL_M}))
@@ -685,8 +721,17 @@ async fn materialize_substation_classification(
          WHERE way_ids IS NOT NULL"
     );
 
-    sqlx::query(AssertSqlSafe(sql))
-        .bind(CORE_MIN_VOLTAGE)
+    let exec_sql = match scope {
+        FetchScope::Full => format!(
+            "BEGIN;
+             SET LOCAL work_mem = '256MB';
+             {sql};
+             COMMIT;"
+        ),
+        FetchScope::Delta => sql,
+    };
+
+    sqlx::raw_sql(AssertSqlSafe(exec_sql))
         .execute(&mut **conn)
         .await
         .context("materializing tmp_substation_class")?;
