@@ -1,11 +1,12 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
 use sqlx::AssertSqlSafe;
 
 use super::circuits::{
-    CircuitSolveOutput, SolvedCircuit, SolvedCircuitEdge, SolvedCircuitMember, SolvedSubstation,
+    CircuitSolveOutput, LineInput, SolvedCircuit, SolvedCircuitEdge, SolvedCircuitMember,
+    SolvedSubstation,
 };
 use super::seeds::CORE_MIN_VOLTAGE;
 use super::solve::{GridMembership, GridStatRow, LineSplitPart, PersistedSeamRow, Stage2Output};
@@ -116,12 +117,12 @@ pub(crate) fn circuit_edges_agg_select_sql(
     format!(
         "WITH circuit_edges_dir AS (
              SELECT e.circuit_a AS circuit_id, e.circuit_b AS peer_id,
-                    e.link_kind, e.via_osm_type, e.via_osm_id, e.is_intertie
+                    e.link_kind, e.via_osm_type, e.via_osm_id, e.via_lon, e.via_lat, e.is_intertie
              FROM {edge_table} e
              {filter_a}
              UNION ALL
              SELECT e.circuit_b AS circuit_id, e.circuit_a AS peer_id,
-                    e.link_kind, e.via_osm_type, e.via_osm_id, e.is_intertie
+                    e.link_kind, e.via_osm_type, e.via_osm_id, e.via_lon, e.via_lat, e.is_intertie
              FROM {edge_table} e
              {filter_b}
          ),
@@ -133,7 +134,25 @@ pub(crate) fn circuit_edges_agg_select_sql(
                  bool_or(is_intertie) AS is_intertie,
                  count(*)::integer AS link_count,
                  (array_agg(via_osm_type ORDER BY via_osm_id))[1] AS via_osm_type,
-                 min(via_osm_id) AS via_osm_id
+                 min(via_osm_id) AS via_osm_id,
+                 (
+                     SELECT jsonb_agg(jsonb_build_array(lon5, lat5) ORDER BY first_ord)
+                     FROM (
+                         SELECT
+                             round(u.x_lon::numeric, 5) AS lon5,
+                             round(u.x_lat::numeric, 5) AS lat5,
+                             min(u.ord) AS first_ord
+                         FROM unnest(
+                             array_agg(via_lon ORDER BY via_osm_id)
+                                 FILTER (WHERE via_lon IS NOT NULL AND via_lat IS NOT NULL),
+                             array_agg(via_lat ORDER BY via_osm_id)
+                                 FILTER (WHERE via_lon IS NOT NULL AND via_lat IS NOT NULL)
+                         ) WITH ORDINALITY AS u(x_lon, x_lat, ord)
+                         GROUP BY 1, 2
+                         ORDER BY 3
+                         LIMIT 12
+                     ) sub
+                 ) AS pts
              FROM circuit_edges_dir
              GROUP BY circuit_id, peer_id, link_kind
          ),
@@ -173,6 +192,7 @@ pub(crate) fn circuit_edges_agg_select_sql(
                      'it', NULLIF(d.is_intertie, false),
                      'vt', NULLIF(btrim(d.via_osm_type::text), ''),
                      'vid', NULLIF(d.via_osm_id, 0),
+                     'pts', d.pts,
                      'bbox', CASE
                          WHEN nsc.bbox IS NOT NULL AND cardinality(nsc.bbox) = 4
                          THEN jsonb_build_array(
@@ -354,12 +374,22 @@ fn format_anomalies_json(anomalies: &[super::types::CircuitAnomaly]) -> Option<S
         if count > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"nid\":{},\"k\":\"{}\"}}",
-            a.node_id,
-            a.kind.as_str()
-        );
+        let _ = write!(out, "{{\"nid\":{},\"k\":\"{}\"", a.node_id, a.kind.as_str());
+        let mut ways: Vec<i64> = a.incident_ways.iter().copied().filter(|&w| w > 0).collect();
+        ways.sort_unstable();
+        ways.dedup();
+        ways.truncate(6);
+        if !ways.is_empty() {
+            out.push_str(",\"w\":[");
+            for (wi, wid) in ways.iter().enumerate() {
+                if wi > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{wid}");
+            }
+            out.push(']');
+        }
+        out.push('}');
         count += 1;
         if count >= MAX_PERSISTED_ANOMALIES {
             break;
@@ -466,6 +496,176 @@ pub(crate) async fn copy_solved_circuit_members<'a>(
         "circuit_id, member_kind, osm_type, osm_id, part_idx",
     )
     .await
+}
+
+/// Resolve exact WGS84 coordinates for edge junctions (`via_lon`, `via_lat`)
+/// and circuit QA anomalies (`anomalies[*].pt`) via PK lookups against
+/// `power_point`, `power_polygon`, and `(power_line, planet_osm_ways)`.
+pub(crate) async fn enrich_stage1_coordinates<'a>(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+    circuit_table: &str,
+    edge_table: &str,
+    lines: &[LineInput],
+    circuits: impl IntoIterator<Item = &'a SolvedCircuit>,
+    edges: impl IntoIterator<Item = &'a SolvedCircuitEdge>,
+) -> Result<()> {
+    let mut wanted_nodes: HashMap<i64, Option<i64>> = HashMap::new();
+    for e in edges {
+        if e.via_osm_type == Some('N') && e.via_osm_id > 0 {
+            wanted_nodes.entry(e.via_osm_id).or_insert(None);
+        }
+    }
+    for c in circuits {
+        for a in &c.anomalies {
+            if a.node_id > 0 {
+                let entry = wanted_nodes.entry(a.node_id).or_insert(None);
+                if entry.is_none() {
+                    *entry = a.incident_ways.iter().copied().find(|&w| w > 0);
+                }
+            }
+        }
+    }
+
+    let mut missing = wanted_nodes.values().filter(|v| v.is_none()).count();
+    if missing > 0 {
+        'lines_loop: for l in lines {
+            for &nid in &l.nodes {
+                if let Some(slot) = wanted_nodes.get_mut(&nid)
+                    && slot.is_none()
+                {
+                    *slot = Some(l.osm_id);
+                    missing -= 1;
+                    if missing == 0 {
+                        break 'lines_loop;
+                    }
+                }
+            }
+        }
+    }
+
+    let has_slim_ways: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.planet_osm_ways') IS NOT NULL")
+            .fetch_one(&mut **conn)
+            .await
+            .context("checking planet_osm_ways for coordinate enrichment")?;
+
+    sqlx::raw_sql(
+        "DROP TABLE IF EXISTS tmp_node_way_hints, tmp_node_coords;
+         CREATE TEMP TABLE tmp_node_way_hints (
+             nid bigint PRIMARY KEY,
+             way_id bigint
+         );
+         CREATE TEMP TABLE tmp_node_coords (
+             nid bigint PRIMARY KEY,
+             lon double precision NOT NULL,
+             lat double precision NOT NULL
+         );",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("creating node coordinate enrichment temp tables")?;
+
+    if !wanted_nodes.is_empty() {
+        let mut tsv = TsvBuf::with_capacity(wanted_nodes.len() * 24);
+        for (nid, way_id) in &wanted_nodes {
+            tsv.raw(nid).opt_raw(*way_id).end_row();
+        }
+        tsv.copy_into(conn, "tmp_node_way_hints", "nid, way_id")
+            .await?;
+
+        let resolve_nodes_sql = if has_slim_ways {
+            "INSERT INTO tmp_node_coords (nid, lon, lat)
+             SELECT nid,
+                    ST_X(ST_Transform(geom_3857, 4326)),
+                    ST_Y(ST_Transform(geom_3857, 4326))
+             FROM (
+                 SELECT h.nid,
+                        COALESCE(
+                            pt.geom,
+                            CASE
+                                WHEN w.nodes IS NOT NULL AND l.geom IS NOT NULL
+                                THEN ST_PointN(l.geom, array_position(w.nodes, h.nid))
+                            END
+                        ) AS geom_3857
+                 FROM tmp_node_way_hints h
+                 LEFT JOIN power_point pt ON pt.osm_type = 'N' AND pt.osm_id = h.nid
+                 LEFT JOIN power_line l ON pt.geom IS NULL AND h.way_id IS NOT NULL AND l.osm_id = h.way_id
+                 LEFT JOIN planet_osm_ways w ON pt.geom IS NULL AND h.way_id IS NOT NULL AND w.id = h.way_id
+             ) q
+             WHERE geom_3857 IS NOT NULL;"
+        } else {
+            "INSERT INTO tmp_node_coords (nid, lon, lat)
+             SELECT nid,
+                    ST_X(ST_Transform(geom_3857, 4326)),
+                    ST_Y(ST_Transform(geom_3857, 4326))
+             FROM (
+                 SELECT h.nid,
+                        COALESCE(pt.geom, ST_PointOnSurface(l.geom)) AS geom_3857
+                 FROM tmp_node_way_hints h
+                 LEFT JOIN power_point pt ON pt.osm_type = 'N' AND pt.osm_id = h.nid
+                 LEFT JOIN power_line l ON pt.geom IS NULL AND h.way_id IS NOT NULL AND l.osm_id = h.way_id
+             ) q
+             WHERE geom_3857 IS NOT NULL;"
+        };
+        sqlx::raw_sql(resolve_nodes_sql)
+            .execute(&mut **conn)
+            .await
+            .context("resolving node WGS84 coordinates for edges and anomalies")?;
+    }
+
+    let enrich_sql = format!(
+        "UPDATE {edge_table} e
+         SET via_lon = nc.lon,
+             via_lat = nc.lat
+         FROM tmp_node_coords nc
+         WHERE e.via_osm_type = 'N' AND nc.nid = e.via_osm_id;
+
+         UPDATE {edge_table} e
+         SET via_lon = ST_X(ST_Transform(src.g, 4326)),
+             via_lat = ST_Y(ST_Transform(src.g, 4326))
+         FROM (
+             SELECT DISTINCT e2.via_osm_type, e2.via_osm_id,
+                    COALESCE(
+                        ST_PointOnSurface(poly.geom),
+                        ST_PointOnSurface(ln.geom)
+                    ) AS g
+             FROM {edge_table} e2
+             LEFT JOIN power_polygon poly
+               ON e2.via_osm_type IN ('W', 'R')
+              AND poly.osm_type = e2.via_osm_type AND poly.osm_id = e2.via_osm_id
+             LEFT JOIN power_line ln
+               ON poly.geom IS NULL AND e2.via_osm_type = 'W' AND ln.osm_id = e2.via_osm_id
+             WHERE e2.via_osm_type IN ('W', 'R') AND e2.via_osm_id > 0
+         ) src
+         WHERE e.via_osm_type = src.via_osm_type
+           AND e.via_osm_id = src.via_osm_id
+           AND src.g IS NOT NULL;
+
+         UPDATE {circuit_table} c
+         SET anomalies = (
+             SELECT jsonb_agg(
+                 CASE
+                     WHEN nc.lon IS NOT NULL THEN
+                         elem || jsonb_build_object(
+                             'pt', jsonb_build_array(round(nc.lon::numeric, 5), round(nc.lat::numeric, 5))
+                         )
+                     ELSE elem
+                 END
+                 ORDER BY ord
+             )
+             FROM jsonb_array_elements(c.anomalies) WITH ORDINALITY AS t(elem, ord)
+             LEFT JOIN tmp_node_coords nc ON nc.nid = (elem->>'nid')::bigint
+         )
+         WHERE c.anomalies IS NOT NULL;
+
+         DROP TABLE IF EXISTS tmp_node_way_hints, tmp_node_coords;"
+    );
+    sqlx::raw_sql(AssertSqlSafe(enrich_sql))
+        .execute(&mut **conn)
+        .await
+        .context("enriching edge junction coordinates and anomaly points")?;
+
+    Ok(())
 }
 
 pub(crate) async fn copy_solved_circuit_edges<'a>(
@@ -653,6 +853,7 @@ pub(crate) struct FullCommitCounts {
 pub(crate) async fn stage_and_commit_full_solve(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     solve_started_at: &str,
+    lines: &[LineInput],
     circuit_out: &CircuitSolveOutput,
     stage2: &Stage2Output,
 ) -> Result<FullCommitCounts> {
@@ -744,6 +945,15 @@ pub(crate) async fn stage_and_commit_full_solve(
                 .intertie_edges
                 .contains(&(e.circuit_a, e.circuit_b, e.link_kind, e.via_osm_id))
         },
+    )
+    .await?;
+    enrich_stage1_coordinates(
+        conn,
+        "power_solved_circuit_stage",
+        "power_solved_circuit_edge_stage",
+        lines,
+        &circuit_out.circuits,
+        &circuit_out.edges,
     )
     .await?;
     copy_solved_substations(
@@ -1186,15 +1396,19 @@ async fn commit_full_stage_transaction(
                AND s.link_kind = e.link_kind AND s.via_osm_id = e.via_osm_id
          );
          INSERT INTO power_solved_circuit_edge (
-             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie
+             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, weight, is_intertie
          )
-         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie
+         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, weight, is_intertie
          FROM power_solved_circuit_edge_stage
          ON CONFLICT (circuit_a, circuit_b, link_kind, via_osm_id) DO UPDATE
          SET via_osm_type = EXCLUDED.via_osm_type,
+             via_lon = EXCLUDED.via_lon,
+             via_lat = EXCLUDED.via_lat,
              weight = EXCLUDED.weight,
              is_intertie = EXCLUDED.is_intertie
          WHERE power_solved_circuit_edge.via_osm_type IS DISTINCT FROM EXCLUDED.via_osm_type
+            OR power_solved_circuit_edge.via_lon IS DISTINCT FROM EXCLUDED.via_lon
+            OR power_solved_circuit_edge.via_lat IS DISTINCT FROM EXCLUDED.via_lat
             OR power_solved_circuit_edge.weight IS DISTINCT FROM EXCLUDED.weight
             OR power_solved_circuit_edge.is_intertie IS DISTINCT FROM EXCLUDED.is_intertie;
 

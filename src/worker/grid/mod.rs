@@ -87,9 +87,14 @@ async fn compute_and_store_grids_locked(
     let stage2 = solve::solve_grids_from_circuits(&circuit_out, &graph.lines, GRID_SEEDS);
     let stage2_ms = stage2_start.elapsed().as_millis();
 
-    let counts =
-        persist::stage_and_commit_full_solve(conn, &solve_started_at, &circuit_out, &stage2)
-            .await?;
+    let counts = persist::stage_and_commit_full_solve(
+        conn,
+        &solve_started_at,
+        &graph.lines,
+        &circuit_out,
+        &stage2,
+    )
+    .await?;
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let total_circuits = circuit_out.circuits.len();

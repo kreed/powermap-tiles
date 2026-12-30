@@ -14,7 +14,7 @@ use super::persist::{
     SPLIT_CIRCUIT_JSONB_EXPR, circuit_edges_agg_select_sql, circuit_summary_insert_sql,
     copy_and_materialize_split_lines, copy_grid_memberships, copy_grid_stats, copy_seams_raw,
     copy_solved_circuit_edges, copy_solved_circuit_members, copy_solved_circuits,
-    copy_solved_substations, seams_materialize_select_sql,
+    copy_solved_substations, enrich_stage1_coordinates, seams_materialize_select_sql,
 };
 use super::seeds::{
     CORE_MIN_VOLTAGE, GRID_SEEDS, GRID_SOLVE_ADVISORY_LOCK_KEY, LineFreq, classify_frequency,
@@ -687,6 +687,15 @@ async fn run_delta_circuit_pass_locked(
         |_| false,
     )
     .await?;
+    enrich_stage1_coordinates(
+        conn,
+        "tmp_delta_new_circuit",
+        "tmp_delta_new_edge",
+        &graph.lines,
+        new_owned_circuits.iter().copied(),
+        new_owned_edges.iter().copied(),
+    )
+    .await?;
     copy_solved_substations(
         conn,
         "tmp_delta_new_substation",
@@ -786,12 +795,15 @@ async fn run_delta_circuit_pass_locked(
          ON CONFLICT (circuit_id, member_kind, osm_type, osm_id, part_idx) DO NOTHING;
 
          INSERT INTO power_solved_circuit_edge (
-             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie
+             circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, weight, is_intertie
          )
-         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, weight, is_intertie
+         SELECT circuit_a, circuit_b, link_kind, via_osm_type, via_osm_id, via_lon, via_lat, weight, is_intertie
          FROM tmp_delta_new_edge
          ON CONFLICT (circuit_a, circuit_b, link_kind, via_osm_id) DO UPDATE
-         SET via_osm_type = EXCLUDED.via_osm_type, weight = EXCLUDED.weight;
+         SET via_osm_type = EXCLUDED.via_osm_type,
+             via_lon = EXCLUDED.via_lon,
+             via_lat = EXCLUDED.via_lat,
+             weight = EXCLUDED.weight;
 
          DELETE FROM power_solved_substation s
          WHERE EXISTS (
