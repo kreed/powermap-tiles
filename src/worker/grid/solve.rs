@@ -664,7 +664,7 @@ fn resolve_dc_grids_and_interties(
 
     let is_active_dc = |idx: usize| -> bool {
         let c = &circuit_out.circuits[idx];
-        c.is_dc && !c.normally_open
+        c.is_dc && !c.non_bridging
     };
 
     // Union connected active DC circuits along conducting DC-to-DC edges.
@@ -826,10 +826,10 @@ fn resolve_dc_grids_and_interties(
         }
         let a_open = cid_to_idx
             .get(&e.circuit_a)
-            .is_some_and(|&i| circuit_out.circuits[i].normally_open);
+            .is_some_and(|&i| circuit_out.circuits[i].non_bridging);
         let b_open = cid_to_idx
             .get(&e.circuit_b)
-            .is_some_and(|&i| circuit_out.circuits[i].normally_open);
+            .is_some_and(|&i| circuit_out.circuits[i].non_bridging);
         if a_open && let Some(g) = gb {
             open_tie_grids.entry(e.circuit_a).or_default().insert(g);
             open_tie_edges.entry(e.circuit_a).or_default().push(key);
@@ -959,7 +959,7 @@ fn project_child_memberships(
 #[cfg(test)]
 mod tests {
     use super::super::circuits::{
-        BarrierKind, MappedCircuitInput, MappedRelationKind, OpenReason, SubstationDetail,
+        BarrierKind, MappedCircuitInput, MappedRelationKind, NonBridgingReason, SubstationDetail,
         SubstationInput, SubstationRole, format_voltage_pretty, solve_circuits,
     };
     use super::super::seeds::{GRID_SEEDS, LineFreq};
@@ -1026,7 +1026,7 @@ mod tests {
     fn make_mapped(
         osm_id: i64,
         rel_kind: MappedRelationKind,
-        normally_open: bool,
+        non_bridging: bool,
         max_voltage: Option<i32>,
         freq: LineFreq,
         way_ids: &[i64],
@@ -1034,8 +1034,8 @@ mod tests {
         MappedCircuitInput {
             osm_id,
             rel_kind,
-            normally_open,
-            open_reason: normally_open.then_some(OpenReason::TaggedOpen),
+            non_bridging,
+            non_bridging_reason: non_bridging.then_some(NonBridgingReason::TaggedOpen),
             max_voltage,
             voltage_pretty: max_voltage.map(format_voltage_pretty),
             freq,
@@ -1378,8 +1378,11 @@ mod tests {
         let (s1, s2) = run_two_stage(&lines, &blocked, &HashSet::new(), &[], &mapped);
         assert_eq!(s2.seed_collisions, 0);
         let c9405 = s1.circuits.iter().find(|c| c.circuit_id == 9405).unwrap();
-        assert!(c9405.normally_open);
-        assert_eq!(c9405.open_reason, Some(OpenReason::InteriorSwitch));
+        assert!(c9405.non_bridging);
+        assert_eq!(
+            c9405.non_bridging_reason,
+            Some(NonBridgingReason::InteriorSwitch)
+        );
         assert!(!s2.circuit_grid_ids.contains_key(&9405));
         assert!(s2.line_splits.is_empty());
     }
