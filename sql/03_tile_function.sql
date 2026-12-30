@@ -228,9 +228,7 @@ BEGIN
     ),
     mixed_tier_pts AS (
         SELECT
-            ST_SnapToGrid((dp).geom, 0.01) AS gpt,
-            MIN(power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer)) AS min_tier,
-            MAX(power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer)) AS max_tier
+            ST_SnapToGrid((dp).geom, 0.01) AS gpt
         FROM power_line l
         CROSS JOIN LATERAL ST_DumpPoints(l.geom) AS dp
         WHERE z >= 14
@@ -248,10 +246,22 @@ BEGIN
                 p.osm_type, p.osm_id, p.kind, p.substation, p.compensator,
                 p.switch, p.transformer, p.rating,
                 ctx.angle,
-                COALESCE(ctx.min_tier, mt.min_tier) AS min_tier,
-                COALESCE(ctx.max_tier, mt.max_tier) AS max_tier,
+                ctx.min_tier,
+                ctx.max_tier,
                 ctx.line_max_voltage,
                 ctx.line_is_dc,
+                CASE
+                    WHEN z >= 14
+                     AND p.kind IN ('pole', 'tower', 'portal')
+                     AND NOT p.normally_open
+                     AND lower(trim(COALESCE(p.jumper, ''))) <> 'no'
+                     AND COALESCE(p.line_management, '') <> 'cross'
+                     AND (
+                         (p.kind = 'pole' AND mt.gpt IS NOT NULL)
+                         OR (p.kind IN ('tower', 'portal') AND ctx.min_tier <= 0 AND ctx.max_tier >= 1)
+                     )
+                    THEN true
+                END AS has_riser,
                 p.location, p.construction, p.disused, p.normally_open, p.jumper, p.line_management,
                 p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
                 CASE
@@ -382,6 +392,7 @@ BEGIN
             NULL::integer AS max_tier,
             NULL::integer AS line_max_voltage,
             NULL::boolean AS line_is_dc,
+            NULL::boolean AS has_riser,
             l.location,
             l.construction,
             l.disused,

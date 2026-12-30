@@ -751,10 +751,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         pts_z14.iter().any(|f| {
             matches!(f.get("kind"), Some(Value::String(s)) if s == "pole")
                 && matches!(f.get("name"), Some(Value::String(s)) if s == "Test Riser Pole")
-                && as_int(f.get("min_tier")) == Some(-1)
-                && as_int(f.get("max_tier")) == Some(1)
+                && matches!(f.get("has_riser"), Some(Value::Bool(true)))
         }),
-        "riser pole 1161 should emit min_tier=-1, max_tier=1 on power-point so web replaces support_mast with jumper"
+        "riser pole 1161 should emit has_riser=true on power-point so web replaces support_mast with jumper"
     );
     assert!(
         pts_z14.iter().any(|f| {
@@ -763,8 +762,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
                 && as_int(f.get("min_tier")) == Some(0)
                 && as_int(f.get("max_tier")) == Some(1)
                 && as_int(f.get("line_max_voltage")) == Some(19_000)
+                && matches!(f.get("has_riser"), Some(Value::Bool(true)))
         }),
-        "riser tower 1164 should emit min_tier=0, max_tier=1 and line_max_voltage=19000 on power-point"
+        "riser tower 1164 should emit min_tier=0, max_tier=1, line_max_voltage=19000, and has_riser=true on power-point"
     );
     assert!(has_str(&pts_z14, "compensator", "synchronous_condenser"));
     assert!(has_str(&pts_z14, "compensator", "statcom"));
@@ -821,8 +821,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
                 && as_int(f.get("angle")) == Some(90)
                 && as_int(f.get("min_tier")) == Some(0)
                 && as_int(f.get("max_tier")) == Some(1)
+                && matches!(f.get("has_riser"), Some(Value::Bool(true)))
         }),
-        "z14 power-point should align portal 1112 to busbar 2090 (angle=90) and span min_tier=0..max_tier=1"
+        "z14 power-point should align portal 1112 to busbar 2090 (angle=90), span min_tier=0..max_tier=1, and emit has_riser=true"
     );
     let (px14, py14) = tile_coords(49.702, 6.260, 14);
     let portal_pts = layer_features(&fetch_tile(&pool, 14, px14, py14).await, "power-point");
