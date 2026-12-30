@@ -152,27 +152,6 @@ fn write_pg_opt_text<W: Write>(w: &mut W, v: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
-fn json_escape(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 fn format_refs_json(refs: &BTreeMap<String, String>) -> Option<String> {
     if refs.is_empty() {
         return None;
@@ -182,12 +161,34 @@ fn format_refs_json(refs: &BTreeMap<String, String>) -> Option<String> {
         if i > 0 {
             out.push(',');
         }
-        json_escape(k, &mut out);
+        crate::write_json_string(&mut out, k);
         out.push(':');
-        json_escape(v, &mut out);
+        crate::write_json_string(&mut out, v);
     }
     out.push('}');
     Some(out)
+}
+
+fn write_tab_opt_text<W: Write>(w: &mut W, v: Option<&str>) -> io::Result<()> {
+    write_pg_opt_text(w, v)?;
+    w.write_all(b"\t")
+}
+
+fn write_common_metadata<W: Write>(w: &mut W, p: &ParsedPower) -> io::Result<()> {
+    let refs_json = format_refs_json(&p.refs);
+    for val in [
+        p.name.as_deref(),
+        p.ref_tag.as_deref(),
+        refs_json.as_deref(),
+        p.operator.as_deref(),
+        p.operator_wikidata.as_deref(),
+        p.start_date.as_deref(),
+        p.wikidata.as_deref(),
+        p.wikipedia.as_deref(),
+    ] {
+        write_tab_opt_text(w, val)?;
+    }
+    write_pg_opt_text(w, p.website.as_deref())
 }
 
 /// Triple of buffered writers emitting PostgreSQL `COPY` TSV streams for
@@ -236,69 +237,32 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
             None
         };
         let is_gen = matches!(p.kind, PowerKind::Plant | PowerKind::Generator);
-        let fuel = if is_gen { p.fuel.as_deref() } else { None };
-        let cap = if is_gen { p.capacity } else { None };
-        let cap_pretty = if is_gen {
-            p.capacity_pretty.as_deref()
-        } else {
-            None
-        };
-        let refs_json = format_refs_json(&p.refs);
+        let fuel = is_gen.then_some(p.fuel.as_deref()).flatten();
+        let cap = is_gen.then_some(p.capacity).flatten();
+        let cap_pretty = is_gen.then_some(p.capacity_pretty.as_deref()).flatten();
 
         // Columns: osm_type, osm_id, kind, substation, compensator, switch, transformer, rating,
-        //          location, construction, disused,
-        //          max_voltage, voltage_pretty, frequency, is_dc,
-        //          fuel, capacity, capacity_pretty,
-        //          name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website,
-        //          vf, vt, geom
+        //          location, construction, disused, max_voltage, voltage_pretty, frequency, is_dc,
+        //          fuel, capacity, capacity_pretty, name..website, vf, vt, geom
         write!(self.points, "{osm_type}\t{osm_id}\t{}\t", p.kind.as_str())?;
-        write_pg_opt_text(&mut self.points, sub)?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, comp)?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, sw)?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, xfmr)?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, rating)?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.location.as_deref())?;
-        self.points.write_all(b"\t")?;
+        for val in [sub, comp, sw, xfmr, rating, p.location.as_deref()] {
+            write_tab_opt_text(&mut self.points, val)?;
+        }
         write_pg_bool(&mut self.points, p.construction)?;
         self.points.write_all(b"\t")?;
         write_pg_bool(&mut self.points, p.disused)?;
         self.points.write_all(b"\t")?;
         write_pg_opt_i32(&mut self.points, p.max_voltage)?;
         self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.voltage_pretty.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.frequency.as_deref())?;
-        self.points.write_all(b"\t")?;
+        write_tab_opt_text(&mut self.points, p.voltage_pretty.as_deref())?;
+        write_tab_opt_text(&mut self.points, p.frequency.as_deref())?;
         write_pg_bool(&mut self.points, p.is_dc)?;
         self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, fuel)?;
-        self.points.write_all(b"\t")?;
+        write_tab_opt_text(&mut self.points, fuel)?;
         write_pg_opt_i64(&mut self.points, cap)?;
         self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, cap_pretty)?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.name.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.ref_tag.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, refs_json.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.operator.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.operator_wikidata.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.start_date.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.wikidata.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.wikipedia.as_deref())?;
-        self.points.write_all(b"\t")?;
-        write_pg_opt_text(&mut self.points, p.website.as_deref())?;
+        write_tab_opt_text(&mut self.points, cap_pretty)?;
+        write_common_metadata(&mut self.points, p)?;
         write!(self.points, "\t{}\t{}\t", iv.vf, iv.vt)?;
         write_ewkb_point(&mut self.points, coord.0, coord.1)?;
         self.points.write_all(b"\n")
@@ -344,17 +308,12 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         let p = &iv.feature.power;
         match &iv.feature.geom {
             Geom::LineString(pts) => {
-                let refs_json = format_refs_json(&p.refs);
                 // Columns: osm_id, kind, line_subtype, location, layer, construction, disused,
                 //          voltages, max_voltage, voltage_pretty, frequency, is_dc,
-                //          cables, circuits, name, ref, refs,
-                //          operator, operator_wikidata, start_date, wikidata, wikipedia, website,
-                //          vf, vt, geom
+                //          cables, circuits, name..website, vf, vt, geom
                 write!(self.lines, "{osm_id}\t{}\t", p.kind.as_str())?;
-                write_pg_opt_text(&mut self.lines, p.line_subtype.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.location.as_deref())?;
-                self.lines.write_all(b"\t")?;
+                write_tab_opt_text(&mut self.lines, p.line_subtype.as_deref())?;
+                write_tab_opt_text(&mut self.lines, p.location.as_deref())?;
                 write_pg_opt_i32(&mut self.lines, p.layer)?;
                 self.lines.write_all(b"\t")?;
                 write_pg_bool(&mut self.lines, p.construction)?;
@@ -365,33 +324,13 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
                 self.lines.write_all(b"\t")?;
                 write_pg_opt_i32(&mut self.lines, p.max_voltage)?;
                 self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.voltage_pretty.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.frequency.as_deref())?;
-                self.lines.write_all(b"\t")?;
+                write_tab_opt_text(&mut self.lines, p.voltage_pretty.as_deref())?;
+                write_tab_opt_text(&mut self.lines, p.frequency.as_deref())?;
                 write_pg_bool(&mut self.lines, p.is_dc)?;
                 self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.cables.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.circuits.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.name.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.ref_tag.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, refs_json.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.operator.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.operator_wikidata.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.start_date.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.wikidata.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.wikipedia.as_deref())?;
-                self.lines.write_all(b"\t")?;
-                write_pg_opt_text(&mut self.lines, p.website.as_deref())?;
+                write_tab_opt_text(&mut self.lines, p.cables.as_deref())?;
+                write_tab_opt_text(&mut self.lines, p.circuits.as_deref())?;
+                write_common_metadata(&mut self.lines, p)?;
                 write!(self.lines, "\t{}\t{}\t", iv.vf, iv.vt)?;
                 write_ewkb_linestring(&mut self.lines, pts)?;
                 self.lines.write_all(b"\n")?;

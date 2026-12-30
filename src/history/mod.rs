@@ -9,7 +9,7 @@ pub mod sync;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
 use self::dedup::DEFAULT_START_TS;
@@ -59,14 +59,6 @@ pub enum Command {
         #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap-history")]
         work_dir: PathBuf,
 
-        /// Path to SQL directory containing `00_helpers.sql`, `04_history_tile_function.sql`, and `history/*.sql`
-        #[arg(long, env = "SQL_DIR", default_value = "/app/sql")]
-        sql_dir: PathBuf,
-
-        /// PostgreSQL/PostGIS connection URL
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
-
         /// Run `osmium tags-filter` on local --input (always enabled when downloading --input-url)
         #[arg(long)]
         filter: bool,
@@ -94,28 +86,20 @@ pub enum Command {
         /// Directory containing `power_*_history.tsv`
         #[arg(long, env = "WORK_DIR", default_value = "/tmp/powermap-history")]
         in_dir: PathBuf,
-
-        /// Path to SQL directory containing `00_helpers.sql`, `04_history_tile_function.sql`, and `history/*.sql`
-        #[arg(long, env = "SQL_DIR", default_value = "/app/sql")]
-        sql_dir: PathBuf,
-
-        /// PostgreSQL/PostGIS connection URL
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
     },
 }
 
-pub async fn run(cli: CliArgs) -> Result<()> {
+pub async fn run(cli: CliArgs, database_url: Option<String>, sql_dir: PathBuf) -> Result<()> {
     match cli.command {
         Command::Build {
             input,
             input_url,
             work_dir,
-            sql_dir,
-            database_url,
             filter,
             extract,
         } => {
+            let database_url = database_url
+                .context("--database-url / DATABASE_URL is required for history build")?;
             run_build(&BuildOpts {
                 input,
                 input_url,
@@ -135,11 +119,9 @@ pub async fn run(cli: CliArgs) -> Result<()> {
             run_extract(&input, &out_dir, extract.into())?;
             Ok(())
         }
-        Command::Load {
-            in_dir,
-            sql_dir,
-            database_url,
-        } => {
+        Command::Load { in_dir } => {
+            let database_url = database_url
+                .context("--database-url / DATABASE_URL is required for history load")?;
             load_into_postgis(&database_url, &sql_dir, &in_dir).await?;
             Ok(())
         }

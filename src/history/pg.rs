@@ -1,44 +1,18 @@
 //! PostGIS loader for historical interval TSV streams with atomic staging-table swap.
 
-use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
-use sqlx::postgres::{PgPoolCopyExt, PgPoolOptions};
+use sqlx::postgres::PgPoolCopyExt;
 use tokio::io::AsyncReadExt;
 use tracing::info;
 
 use super::pg_copy::{LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
+use crate::worker::db::{apply_sql_file, connect_with_retry};
 
 const COPY_CHUNK_BYTES: usize = 1024 * 1024;
-
-async fn connect(database_url: &str) -> Result<PgPool> {
-    PgPoolOptions::new()
-        .max_connections(4)
-        .acquire_timeout(Duration::from_secs(15))
-        .connect(database_url)
-        .await
-        .context("connecting to PostGIS")
-}
-
-async fn exec_sql_file(pool: &PgPool, path: &Path) -> Result<()> {
-    let t0 = Instant::now();
-    info!(file = %path.display(), "Applying SQL file");
-    let sql =
-        fs::read_to_string(path).with_context(|| format!("reading SQL file {}", path.display()))?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-        .execute(pool)
-        .await
-        .with_context(|| format!("executing SQL file {}", path.display()))?;
-    info!(
-        file = %path.display(),
-        elapsed_s = t0.elapsed().as_secs(),
-        "Applied SQL file"
-    );
-    Ok(())
-}
 
 async fn copy_tsv(pool: &PgPool, copy_stmt: &str, tsv_path: &Path) -> Result<u64> {
     let t0 = Instant::now();
@@ -94,11 +68,11 @@ pub async fn load_into_postgis(
     sql_dir: &Path,
     tsv_dir: &Path,
 ) -> Result<LoadStats> {
-    let pool = connect(database_url).await?;
+    let pool = connect_with_retry(database_url, 15).await?;
 
     let history_sql_dir = sql_dir.join("history");
-    exec_sql_file(&pool, &sql_dir.join("00_helpers.sql")).await?;
-    exec_sql_file(&pool, &history_sql_dir.join("01_schema.sql")).await?;
+    apply_sql_file(&pool, &sql_dir.join("00_helpers.sql")).await?;
+    apply_sql_file(&pool, &history_sql_dir.join("01_schema.sql")).await?;
 
     let lines_loaded = copy_tsv(
         &pool,
@@ -121,9 +95,9 @@ pub async fn load_into_postgis(
     )
     .await?;
 
-    exec_sql_file(&pool, &history_sql_dir.join("02_postload.sql")).await?;
-    exec_sql_file(&pool, &history_sql_dir.join("03_swap.sql")).await?;
-    exec_sql_file(&pool, &sql_dir.join("04_history_tile_function.sql")).await?;
+    apply_sql_file(&pool, &history_sql_dir.join("02_postload.sql")).await?;
+    apply_sql_file(&pool, &history_sql_dir.join("03_swap.sql")).await?;
+    apply_sql_file(&pool, &sql_dir.join("04_history_tile_function.sql")).await?;
 
     pool.close().await;
     Ok(LoadStats {

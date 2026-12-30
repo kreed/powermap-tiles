@@ -48,34 +48,6 @@ fn run_command(mut cmd: Command, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Stage 0 (optional): download the full planet history `.osm.pbf` via `curl`.
-pub fn run_download(url: &str, dest: &Path) -> Result<()> {
-    let t0 = Instant::now();
-    info!(%url, dest = %dest.display(), "Stage 0: downloading OSM full-history PBF");
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--retry",
-        "5",
-        "--retry-delay",
-        "10",
-        "--retry-all-errors",
-        "-o",
-    ])
-    .arg(dest)
-    .arg(url);
-    run_command(cmd, "curl")?;
-    let size_gb =
-        fs::metadata(dest).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
-    info!(
-        dest = %dest.display(),
-        size_gb = format!("{size_gb:.2}"),
-        elapsed_s = t0.elapsed().as_secs(),
-        "Completed OSM history download"
-    );
-    Ok(())
-}
-
 /// Stage 1: pre-filter a full OSM history file down to power infrastructure objects
 /// while preserving ALL versions (including deletion tombstones `visible=false` and
 /// tag-removal versions) of every object that ever matched a power tag, plus all
@@ -161,7 +133,7 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
         Some(path) => (path.clone(), false),
         None => {
             let dest = opts.work_dir.join("history-latest.osm.pbf");
-            run_download(&opts.input_url, &dest)?;
+            crate::worker::replication::download_pbf(&opts.input_url, &dest).await?;
             (dest, true)
         }
     };
@@ -169,7 +141,11 @@ pub async fn run_build(opts: &BuildOpts) -> Result<()> {
     let should_filter = opts.filter || downloaded_raw;
     let osh_input = if should_filter {
         let filtered = opts.work_dir.join("power-history.osh.pbf");
-        let res = run_osmium_filter(&raw_input, &filtered);
+        let src = raw_input.clone();
+        let dst = filtered.clone();
+        let res = tokio::task::spawn_blocking(move || run_osmium_filter(&src, &dst))
+            .await
+            .context("osmium filter task panicked")?;
         if downloaded_raw && let Err(err) = fs::remove_file(&raw_input) {
             warn!(%err, file = %raw_input.display(), "failed to delete downloaded raw history PBF");
         }

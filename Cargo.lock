@@ -1178,6 +1178,7 @@ dependencies = [
  "axum",
  "clap",
  "fs4",
+ "futures-util",
  "mvt-reader",
  "osmpbf",
  "sqlx",

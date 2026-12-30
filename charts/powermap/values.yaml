@@ -64,6 +64,8 @@ worker:
   historySyncIntervalSecs: 300
   historyLowzoomRefreshIntervalSecs: 21600
   disableReplication: false
+  minFlatnodesFreeMb: 4096
+  minScratchFreeMb: 2048
   metricsPort: 9101
   flatnodes:
     enabled: true
@@ -81,7 +83,6 @@ worker:
     existingClaim: ""
     storageClass: ""
     size: 250Gi
-    sizeLimit: 250Gi
   resources:
     requests:
       cpu: 500m

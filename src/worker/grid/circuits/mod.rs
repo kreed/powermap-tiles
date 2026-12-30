@@ -15,6 +15,28 @@ pub use super::types::*;
 pub(super) type SubKey = (char, i64);
 pub(super) type RunBoundarySplit = (i64, SubKey);
 
+pub(crate) const UNNAMED_SUBSTATION_LABEL: &str = "Substation";
+
+/// Build sorted endpoint substation names for an inter-substation or mapped circuit.
+/// Real names are deduplicated and sorted first; when `distinct_subs >= 2`,
+/// `"Substation"` is appended once per distinct unnamed substation.
+pub(super) fn collect_endpoint_substation_names(
+    named: impl IntoIterator<Item = String>,
+    distinct_subs: usize,
+    unnamed_count: usize,
+) -> Vec<String> {
+    let mut names: Vec<String> = named.into_iter().filter(|n| !n.is_empty()).collect();
+    names.sort();
+    names.dedup();
+    if distinct_subs >= 2 {
+        names.extend(std::iter::repeat_n(
+            UNNAMED_SUBSTATION_LABEL.to_owned(),
+            unnamed_count,
+        ));
+    }
+    names
+}
+
 /// Produce a deterministic negative 53-bit-safe `i64` in `[-(2^52 - 1), -1]`
 /// so synthetic IDs never collide with positive OSM relation IDs and survive
 /// JS `JSON.parse` without `Number.MAX_SAFE_INTEGER` precision loss.

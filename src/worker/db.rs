@@ -61,27 +61,10 @@ pub async fn is_bootstrapped(pool: &PgPool) -> Result<bool> {
 }
 
 pub async fn drop_dependent_views(pool: &PgPool) -> Result<()> {
-    sqlx::raw_sql(
-        "DROP MATERIALIZED VIEW IF EXISTS power_line_lowzoom;
-         DROP MATERIALIZED VIEW IF EXISTS power_circuit_substation;
-         DROP MATERIALIZED VIEW IF EXISTS power_circuit_geom;
-         DO $$
-         BEGIN
-             IF EXISTS (
-                 SELECT 1 FROM pg_class c
-                 JOIN pg_namespace n ON n.oid = c.relnamespace
-                 WHERE n.nspname = 'public'
-                   AND c.relname = 'power_circuit_summary'
-                   AND c.relkind = 'm'
-             ) THEN
-                 DROP MATERIALIZED VIEW power_circuit_summary;
-             END IF;
-         END
-         $$;",
-    )
-    .execute(pool)
-    .await
-    .context("failed to drop dependent views before bootstrap")?;
+    sqlx::raw_sql("DROP MATERIALIZED VIEW IF EXISTS power_line_lowzoom;")
+        .execute(pool)
+        .await
+        .context("failed to drop dependent views before bootstrap")?;
     Ok(())
 }
 
@@ -113,39 +96,31 @@ pub fn list_sql_files(sql_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+pub async fn apply_sql_file(pool: &PgPool, path: &Path) -> Result<()> {
+    let t0 = Instant::now();
+    info!(file = %path.display(), "applying SQL file");
+    let sql =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(pool)
+        .await
+        .with_context(|| format!("failed to execute {}", path.display()))?;
+    info!(
+        file = %path.display(),
+        elapsed_ms = t0.elapsed().as_millis(),
+        "applied SQL file"
+    );
+    Ok(())
+}
+
 pub async fn apply_sql_dir(pool: &PgPool, sql_dir: &Path) -> Result<()> {
-    let files = list_sql_files(sql_dir)?;
-    for path in files {
-        info!(file = %path.display(), "applying SQL file");
-        let sql = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-            .execute(pool)
-            .await
-            .with_context(|| format!("failed to execute {}", path.display()))?;
+    for path in list_sql_files(sql_dir)? {
+        apply_sql_file(pool, &path).await?;
     }
     Ok(())
 }
 
 pub async fn refresh_lowzoom(pool: &PgPool) -> Result<()> {
-    let circuit_summary_is_matview: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT 1 FROM pg_class c
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'public'
-               AND c.relname = 'power_circuit_summary'
-               AND c.relkind = 'm'
-         )",
-    )
-    .fetch_one(pool)
-    .await?;
-    if circuit_summary_is_matview {
-        sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_circuit_summary;")
-            .execute(pool)
-            .await
-            .context("failed to refresh power_circuit_summary")?;
-    }
-
     sqlx::raw_sql("REFRESH MATERIALIZED VIEW CONCURRENTLY power_line_lowzoom;")
         .execute(pool)
         .await

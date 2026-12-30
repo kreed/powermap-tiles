@@ -103,6 +103,24 @@ pub fn ensure_disk_headroom(label: &str, path: &Path, min_free_mb: u64) -> Resul
     Ok(avail)
 }
 
+/// Fail-closed pre-flight check ensuring both flatnodes (if configured) and scratch/temp
+/// filesystems have required free headroom before invoking `osm2pgsql`.
+pub fn check_osm2pgsql_disk_headroom(
+    flatnodes_path: Option<&Path>,
+    work_dir: &Path,
+    min_flatnodes_free_mb: u64,
+    min_scratch_free_mb: u64,
+) -> Result<()> {
+    if let Some(flatnodes) = flatnodes_path {
+        ensure_disk_headroom("flatnodes", flatnodes, min_flatnodes_free_mb)?;
+    }
+    let scratch_dir = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| work_dir.to_path_buf());
+    ensure_disk_headroom("scratch", &scratch_dir, min_scratch_free_mb)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Osm2pgsqlConfig {
     pub database_url: String,
@@ -114,19 +132,25 @@ pub struct Osm2pgsqlConfig {
 }
 
 impl Osm2pgsqlConfig {
-    fn build_base_args(&self, mode_flag: &str) -> Vec<String> {
-        let mut args = vec![
-            mode_flag.into(),
+    fn append_common_flex_args(&self, args: &mut Vec<String>) {
+        args.extend([
             "--slim".into(),
             "--output=flex".into(),
             format!("--style={}", self.flex_lua_path.display()),
-            format!("--database={}", self.database_url),
             format!("--cache={}", self.cache_mb),
             format!("--number-processes={}", self.processes),
-        ];
+        ]);
         if let Some(flatnodes) = &self.flatnodes_path {
             args.push(format!("--flat-nodes={}", flatnodes.display()));
         }
+    }
+
+    fn build_base_args(&self, mode_flag: &str) -> Vec<String> {
+        let mut args = vec![
+            mode_flag.into(),
+            format!("--database={}", self.database_url),
+        ];
+        self.append_common_flex_args(&mut args);
         args
     }
 
@@ -155,15 +179,8 @@ impl Osm2pgsqlConfig {
             format!("--database={}", self.database_url),
             format!("--max-diff-size={}", self.max_diff_size_mb),
             "--".into(),
-            "--slim".into(),
-            "--output=flex".into(),
-            format!("--style={}", self.flex_lua_path.display()),
-            format!("--cache={}", self.cache_mb),
-            format!("--number-processes={}", self.processes),
         ];
-        if let Some(flatnodes) = &self.flatnodes_path {
-            args.push(format!("--flat-nodes={}", flatnodes.display()));
-        }
+        self.append_common_flex_args(&mut args);
         args
     }
 }
@@ -173,7 +190,15 @@ pub async fn download_pbf(url: &str, dest: &Path) -> Result<()> {
     let _ = tokio::fs::remove_file(&part).await;
     info!(%url, dest = %dest.display(), "downloading OSM PBF");
     let status = Command::new("curl")
-        .args(["-fsSL", "--retry", "5", "--retry-delay", "5", "-o"])
+        .args([
+            "-fsSL",
+            "--retry",
+            "5",
+            "--retry-delay",
+            "5",
+            "--retry-all-errors",
+            "-o",
+        ])
         .arg(&part)
         .arg(url)
         .status()
@@ -247,19 +272,26 @@ pub async fn read_osm_timestamp(path: &Path) -> Option<String> {
     read_osm_header_option(path, "timestamp").await
 }
 
-pub async fn run_initial_import(cfg: &Osm2pgsqlConfig, pbf_path: &Path) -> Result<()> {
-    let args = cfg.build_import_args(pbf_path);
-    info!(pbf = %pbf_path.display(), "running initial osm2pgsql Flex import");
-    let status = Command::new("osm2pgsql")
-        .args(&args)
+async fn run_cmd<S: AsRef<std::ffi::OsStr>>(bin: &str, args: &[S], label: &str) -> Result<()> {
+    let status = Command::new(bin)
+        .args(args)
         .status()
         .await
-        .context("failed to spawn osm2pgsql")?;
-
+        .with_context(|| format!("failed to spawn {label}"))?;
     if !status.success() {
-        bail!("osm2pgsql initial import failed with exit status {status}");
+        bail!("{label} failed with exit status {status}");
     }
     Ok(())
+}
+
+pub async fn run_initial_import(cfg: &Osm2pgsqlConfig, pbf_path: &Path) -> Result<()> {
+    info!(pbf = %pbf_path.display(), "running initial osm2pgsql Flex import");
+    run_cmd(
+        "osm2pgsql",
+        &cfg.build_import_args(pbf_path),
+        "osm2pgsql initial import",
+    )
+    .await
 }
 
 /// Stream the current snapshot from a full-history `.osh.pbf` into `osm2pgsql --create`
@@ -364,21 +396,17 @@ pub async fn switch_replication_server(
     start_at: &str,
 ) -> Result<()> {
     info!(%server, %start_at, "switching osm2pgsql-replication server");
-    let status = Command::new("osm2pgsql-replication")
-        .args([
+    run_cmd(
+        "osm2pgsql-replication",
+        &[
             "init",
             &format!("--database={}", cfg.database_url),
             &format!("--server={server}"),
             &format!("--start-at={start_at}"),
-        ])
-        .status()
-        .await
-        .context("failed to spawn osm2pgsql-replication init for server switch")?;
-
-    if !status.success() {
-        bail!("osm2pgsql-replication init --server={server} failed with exit status {status}");
-    }
-    Ok(())
+        ],
+        &format!("osm2pgsql-replication init --server={server}"),
+    )
+    .await
 }
 
 pub async fn init_replication(cfg: &Osm2pgsqlConfig, pbf_path: Option<&Path>) -> Result<()> {
@@ -387,69 +415,55 @@ pub async fn init_replication(cfg: &Osm2pgsqlConfig, pbf_path: Option<&Path>) ->
     if let Some(path) = pbf_path
         && path.exists()
     {
-        let status = Command::new("osm2pgsql-replication")
-            .args([
+        let res = run_cmd(
+            "osm2pgsql-replication",
+            &[
                 "init",
                 &format!("--database={}", cfg.database_url),
                 &format!("--osm-file={}", path.display()),
-            ])
-            .status()
-            .await
-            .context("failed to spawn osm2pgsql-replication init")?;
-
-        if status.success() {
+            ],
+            "osm2pgsql-replication init",
+        )
+        .await;
+        if res.is_ok() {
             return Ok(());
         }
         warn!(
-            %status,
+            err = %res.unwrap_err(),
             server = MINUTE_REPLICATION_SERVER,
             "osm2pgsql-replication init with --osm-file failed; falling back to --server"
         );
     }
 
-    let status = Command::new("osm2pgsql-replication")
-        .args([
+    run_cmd(
+        "osm2pgsql-replication",
+        &[
             "init",
             &format!("--database={}", cfg.database_url),
             &format!("--server={MINUTE_REPLICATION_SERVER}"),
-        ])
-        .status()
-        .await
-        .context("failed to spawn osm2pgsql-replication init --server")?;
-
-    if !status.success() {
-        bail!("osm2pgsql-replication init --server failed with exit status {status}");
-    }
-    Ok(())
+        ],
+        "osm2pgsql-replication init --server",
+    )
+    .await
 }
 
 pub async fn run_append(cfg: &Osm2pgsqlConfig, osc_path: &Path) -> Result<()> {
-    let args = cfg.build_append_args(osc_path);
     info!(osc = %osc_path.display(), "running osm2pgsql --append Flex backfill");
-    let status = Command::new("osm2pgsql")
-        .args(&args)
-        .status()
-        .await
-        .context("failed to spawn osm2pgsql --append")?;
-
-    if !status.success() {
-        bail!("osm2pgsql --append failed with exit status {status}");
-    }
-    Ok(())
+    run_cmd(
+        "osm2pgsql",
+        &cfg.build_append_args(osc_path),
+        "osm2pgsql --append",
+    )
+    .await
 }
 
 pub async fn run_replication_update(cfg: &Osm2pgsqlConfig) -> Result<()> {
-    let args = cfg.build_replication_update_args();
-    let status = Command::new("osm2pgsql-replication")
-        .args(&args)
-        .status()
-        .await
-        .context("failed to spawn osm2pgsql-replication update")?;
-
-    if !status.success() {
-        bail!("osm2pgsql-replication update failed with exit status {status}");
-    }
-    Ok(())
+    run_cmd(
+        "osm2pgsql-replication",
+        &cfg.build_replication_update_args(),
+        "osm2pgsql-replication update",
+    )
+    .await
 }
 
 #[cfg(test)]

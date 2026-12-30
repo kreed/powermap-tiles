@@ -44,7 +44,7 @@ CREATE INDEX power_point_history_next_area_join_idx
     ON power_point_history_next (osm_type, osm_id, vf, vt)
     WHERE kind IN ('substation', 'plant', 'generator', 'switchgear');
 
--- Refine label points for substation & plant polygons using ST_PointOnSurface
+-- Refine label points for area polygons using ST_PointOnSurface
 -- (single polygons) / ST_Centroid (multi-parcel MultiPolygons), matching flex/power.lua.
 UPDATE power_point_history_next p
 SET geom = CASE
@@ -52,8 +52,8 @@ SET geom = CASE
     ELSE ST_Centroid(poly.geom)
 END
 FROM power_polygon_history_next poly
-WHERE p.kind IN ('substation', 'plant')
-  AND poly.kind IN ('substation', 'plant')
+WHERE p.kind IN ('substation', 'plant', 'generator', 'switchgear')
+  AND poly.kind IN ('substation', 'plant', 'generator', 'switchgear')
   AND p.osm_type = poly.osm_type
   AND p.osm_id = poly.osm_id
   AND p.vf = poly.vf
@@ -63,7 +63,7 @@ WHERE p.kind IN ('substation', 'plant')
 CREATE INDEX power_line_history_next_40kv_idx
     ON power_line_history_next USING gist (geom)
     WHERE kind IN ('line', 'cable')
-      AND (max_voltage IS NULL OR max_voltage >= 40000 OR is_dc);
+      AND (max_voltage >= 40000 OR is_dc);
 
 CREATE INDEX power_line_history_next_geom_idx
     ON power_line_history_next USING gist (geom);
