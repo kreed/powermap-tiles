@@ -111,6 +111,43 @@ jobs:
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             -e DISABLE_REPLICATION=true \
             powermap-worker:ci run
+          # Force stale schema fingerprints to exercise solver reset, staging matview swap,
+          # and concurrent index rebuild on an already-bootstrapped database.
+          docker exec pg psql -U power -d power_e2e -v ON_ERROR_STOP=1 -c "
+            UPDATE powermap_meta
+            SET value = 'stale'
+            WHERE key IN (
+              'schema_solver',
+              'schema_mv:power_line_lowzoom',
+              'schema_idx:power_line_40kv_idx'
+            );
+          "
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
+            -e DISABLE_REPLICATION=true \
+            powermap-worker:ci run
+          docker exec pg psql -U power -d power_e2e -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            DECLARE
+              idx_valid boolean;
+              leftover integer;
+            BEGIN
+              SELECT i.indisvalid INTO idx_valid
+              FROM pg_index i
+              JOIN pg_class c ON c.oid = i.indexrelid
+              WHERE c.relname = 'power_line_40kv_idx';
+              IF idx_valid IS DISTINCT FROM true THEN
+                RAISE EXCEPTION 'expected power_line_40kv_idx to be valid after reconcile, got %', idx_valid;
+              END IF;
+              IF to_regclass('public.power_line_lowzoom') IS NULL THEN
+                RAISE EXCEPTION 'expected power_line_lowzoom to exist after reconcile';
+              END IF;
+              SELECT count(*) INTO leftover FROM pg_class WHERE relname LIKE '%__next';
+              IF leftover <> 0 THEN
+                RAISE EXCEPTION 'expected 0 leftover __next staging relations, got %', leftover;
+              END IF;
+            END \$\$;
+          "
           docker run --rm --network powermap-ci \
             -e DATABASE_URL=postgres://power:power@pg:5432/power_e2e \
             powermap-worker:ci ctl compute-grids
@@ -192,6 +229,19 @@ jobs:
             -e DISABLE_REPLICATION=true \
             -e OSM2PGSQL_CACHE_MB=128 \
             -e OSM2PGSQL_PROCESSES=2 \
+            powermap-worker:ci run
+          # Force stale history schema fingerprints and verify startup reconciler rebuilds them cleanly.
+          docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
+            UPDATE powermap_meta
+            SET value = 'stale'
+            WHERE key IN (
+              'schema_mv:power_line_history_lowzoom',
+              'schema_idx:power_line_history_open_idx'
+            );
+          "
+          docker run --rm --network powermap-ci \
+            -e DATABASE_URL=postgres://power:power@pg:5432/power_osh_e2e \
+            -e DISABLE_REPLICATION=true \
             powermap-worker:ci run
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             DO \$\$

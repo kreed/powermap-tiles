@@ -98,6 +98,7 @@ pub async fn load_into_postgis(
     apply_sql_file(&pool, &history_sql_dir.join("02_postload.sql")).await?;
     apply_sql_file(&pool, &history_sql_dir.join("03_swap.sql")).await?;
     apply_sql_file(&pool, &sql_dir.join("04_history_tile_function.sql")).await?;
+    crate::worker::reconcile::record_history_declarative_fingerprints(&pool, sql_dir).await?;
 
     pool.close().await;
     Ok(LoadStats {

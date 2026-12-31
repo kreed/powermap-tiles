@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migrate, Migrator};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
@@ -168,6 +168,61 @@ pub async fn apply_migrations(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
+/// Stamp `_sqlx_migrations` at the current compiled `MIGRATOR` head for freshly
+/// bootstrapped databases (whose live and history schemas are already built from
+/// `flex/power.lua` and `sql/`) and verify via `MIGRATOR.run`.
+pub async fn stamp_migrations_at_head(pool: &PgPool) -> Result<()> {
+    ensure_postgis(pool).await?;
+    crate::meta::ensure_table(pool).await?;
+
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("acquiring connection for migration stamping")?;
+    conn.lock()
+        .await
+        .context("locking database for migration stamping")?;
+
+    let stamp_res: Result<()> = async {
+        conn.ensure_migrations_table("_sqlx_migrations")
+            .await
+            .context("ensuring _sqlx_migrations table")?;
+        for m in MIGRATOR.migrations.iter() {
+            if m.migration_type.is_down_migration() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+                 VALUES ($1, $2, true, $3, 0)
+                 ON CONFLICT (version) DO NOTHING",
+            )
+            .bind(m.version)
+            .bind(&*m.description)
+            .bind(&*m.checksum)
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("stamping migration version {}", m.version))?;
+        }
+        Ok(())
+    }
+    .await;
+
+    let unlock_res = conn.unlock().await;
+    drop(conn);
+    stamp_res?;
+    unlock_res.context("unlocking database after migration stamping")?;
+
+    MIGRATOR
+        .run(pool)
+        .await
+        .context("verifying stamped sqlx migrations")?;
+    info!(
+        count = MIGRATOR.migrations.len(),
+        "stamped database migrations at current head"
+    );
+    Ok(())
+}
+
 pub fn list_sql_files(sql_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = fs::read_dir(sql_dir)
         .with_context(|| format!("failed to read SQL directory {}", sql_dir.display()))?
@@ -271,58 +326,6 @@ mod tests {
         );
     }
 
-    /// Count top-level SQL statements while ignoring semicolons inside single-quoted
-    /// string literals and `--` line comments.
-    fn count_sql_statements(sql: &str) -> usize {
-        let bytes = sql.as_bytes();
-        let mut i = 0;
-        let mut in_single_quote = false;
-        let mut has_token = false;
-        let mut stmts = 0;
-
-        while i < bytes.len() {
-            if in_single_quote {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_single_quote = false;
-                }
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                in_single_quote = true;
-                has_token = true;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b';' {
-                if has_token {
-                    stmts += 1;
-                    has_token = false;
-                }
-                i += 1;
-                continue;
-            }
-            if !bytes[i].is_ascii_whitespace() {
-                has_token = true;
-            }
-            i += 1;
-        }
-        if has_token {
-            stmts += 1;
-        }
-        stmts
-    }
-
     #[test]
     fn embedded_migrations_are_ordered_and_concurrent_safe() {
         assert!(!MIGRATOR.migrations.is_empty());
@@ -339,7 +342,7 @@ mod tests {
                     "migration {} uses CONCURRENTLY and must start with `-- no-transaction`",
                     m.version
                 );
-                let stmt_count = count_sql_statements(sql);
+                let stmt_count = super::super::reconcile::split_sql_statements(sql).len();
                 assert_eq!(
                     stmt_count, 1,
                     "migration {} uses CONCURRENTLY and must contain a single SQL statement (Postgres wraps multi-statement simple queries in an implicit transaction)",
