@@ -5,9 +5,9 @@ use super::{
     BarrierKind, CircuitLinkKind, CircuitNote, CircuitNoteKind, NonBridgingReason,
     RunBoundarySplit, SolvedCircuit, SolvedCircuitKind, SolvedSubstation, Stage1Ctx, SubKey,
     SubstationBoundarySpan, SubstationDetail, SubstationRole, SubstationSolverNote, SyntheticIdTag,
-    WayRun, alloc_synthetic_id, collect_endpoint_substation_names, format_voltage_pretty,
-    format_voltages_pretty, has_freq_conflict_iter, merge_bbox, merge_freq, push_line_voltages,
-    run_length_km, way_end_nodes,
+    WayRun, alloc_synthetic_id, collect_distinct_voltages, collect_endpoint_substation_names,
+    has_freq_conflict_iter, merge_bbox, merge_freq, push_line_voltages, run_length_km,
+    way_end_nodes,
 };
 
 struct OpenRun {
@@ -451,22 +451,28 @@ impl Stage1Ctx<'_> {
         way_ids_set.dedup();
         notes.sort_unstable_by_key(|n| n.node_id);
 
-        let (sub_names, lat, lon, eff_max_voltage, voltage_pretty) = if let Some(sub) = sub_ref {
+        let (sub_names, lat, lon, eff_max_voltage, voltages) = if let Some(sub) = sub_ref {
             let sub_key = (sub.osm_type, sub.osm_id);
             let sub_name = sub.name.clone();
             let sub_lat = sub.lat;
             let sub_lon = sub.lon;
             let eff_max_v = max_voltage.or(sub.max_voltage);
-            let vp = format_voltages_pretty(comp_voltages)
-                .or_else(|| sub.voltage_pretty.clone())
-                .or_else(|| eff_max_v.map(format_voltage_pretty));
+            let mut vs = collect_distinct_voltages(comp_voltages).1;
+            if vs.is_empty() {
+                vs = collect_distinct_voltages(sub.voltages.iter().copied()).1;
+            }
+            if vs.is_empty()
+                && let Some(v) = eff_max_v.filter(|&v| v > 0)
+            {
+                vs.push(v);
+            }
             self.push_sub_member(spec.cid, sub_key);
             (
                 sub_name.filter(|n| !n.is_empty()).into_iter().collect(),
                 sub_lat,
                 sub_lon,
                 eff_max_v,
-                vp,
+                vs,
             )
         } else {
             touched_sub_indices.sort_unstable();
@@ -483,14 +489,18 @@ impl Stage1Ctx<'_> {
             }
             let names =
                 collect_endpoint_substation_names(named, touched_sub_indices.len(), unnamed);
-            let vp = format_voltages_pretty(comp_voltages)
-                .or_else(|| max_voltage.map(format_voltage_pretty));
+            let mut vs = collect_distinct_voltages(comp_voltages).1;
+            if vs.is_empty()
+                && let Some(v) = max_voltage.filter(|&v| v > 0)
+            {
+                vs.push(v);
+            }
             (
                 names,
                 lat_sum / indices.len() as f64,
                 lon_sum / indices.len() as f64,
                 max_voltage,
-                vp,
+                vs,
             )
         };
 
@@ -512,7 +522,7 @@ impl Stage1Ctx<'_> {
                 bus_index: spec.bus_index,
                 bus_count: spec.bus_count,
                 max_voltage: eff_max_voltage,
-                voltage_pretty,
+                voltages,
                 freq: eff_freq,
                 frequency_raw: eff_freq_raw,
                 length_km: (length_km * 10.0).round() / 10.0,
@@ -1032,21 +1042,35 @@ impl Stage1Ctx<'_> {
             let coarse_voltages: Vec<i32> = ac_incident_cids
                 .iter()
                 .filter_map(|cid| self.circuit_id_to_idx.get(cid))
-                .filter_map(|&ci| self.circuits[ci].max_voltage)
-                .chain(
-                    coarse_runs
-                        .iter()
-                        .filter_map(|&ridx| self.lines[self.runs[ridx].line_idx].max_voltage),
-                )
+                .flat_map(|&ci| {
+                    let c = &self.circuits[ci];
+                    if !c.voltages.is_empty() {
+                        c.voltages.clone()
+                    } else {
+                        c.max_voltage.into_iter().collect()
+                    }
+                })
+                .chain(coarse_runs.iter().flat_map(|&ridx| {
+                    let l = &self.lines[self.runs[ridx].line_idx];
+                    if !l.voltages.is_empty() {
+                        l.voltages.clone()
+                    } else {
+                        l.max_voltage.into_iter().collect()
+                    }
+                }))
                 .collect();
             let max_voltage = sub
                 .max_voltage
                 .or_else(|| coarse_voltages.iter().copied().max());
-            let voltage_pretty = sub
-                .voltage_pretty
-                .clone()
-                .or_else(|| format_voltages_pretty(coarse_voltages))
-                .or_else(|| max_voltage.map(format_voltage_pretty));
+            let mut voltages = collect_distinct_voltages(sub.voltages.iter().copied()).1;
+            if voltages.is_empty() {
+                voltages = collect_distinct_voltages(coarse_voltages).1;
+            }
+            if voltages.is_empty()
+                && let Some(v) = max_voltage.filter(|&v| v > 0)
+            {
+                voltages.push(v);
+            }
 
             let mut coarse_way_ids: Vec<i64> = Vec::new();
             let mut coarse_length_km = 0.0;
@@ -1081,7 +1105,7 @@ impl Stage1Ctx<'_> {
                     bus_index: Some(1),
                     bus_count: Some(1),
                     max_voltage,
-                    voltage_pretty,
+                    voltages,
                     freq: eff_freq,
                     frequency_raw: None,
                     length_km: (coarse_length_km * 10.0).round() / 10.0,

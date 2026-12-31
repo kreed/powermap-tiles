@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use super::super::seeds::{CORE_MIN_VOLTAGE, Dsu, LineFreq};
 use super::{
     BarrierKind, LineInput, MappedCircuitInput, NonBridgingReason, SolvedCircuit,
-    SolvedCircuitKind, Stage1Ctx, collect_endpoint_substation_names, format_voltage_pretty,
-    format_voltages_pretty, merge_bbox, merge_freq, push_line_voltages,
+    SolvedCircuitKind, Stage1Ctx, collect_distinct_voltages, collect_endpoint_substation_names,
+    merge_bbox, merge_freq, push_line_voltages,
 };
 
 fn count_dsu_components(n: usize, dsu: &mut Dsu, active: &[usize]) -> usize {
@@ -281,11 +281,17 @@ impl Stage1Ctx<'_> {
             } else {
                 (0.0, 0.0)
             };
-            let voltage_pretty = mc
-                .voltage_pretty
-                .clone()
-                .or_else(|| format_voltages_pretty(member_voltages))
-                .or_else(|| max_voltage.map(format_voltage_pretty));
+            let voltages = if !mc.voltages.is_empty() {
+                collect_distinct_voltages(mc.voltages.iter().copied()).1
+            } else {
+                let mut vs = collect_distinct_voltages(member_voltages).1;
+                if vs.is_empty()
+                    && let Some(v) = max_voltage.filter(|&v| v > 0)
+                {
+                    vs.push(v);
+                }
+                vs
+            };
             let non_bridging = non_bridging_reason.is_some();
 
             self.push_circuit(
@@ -299,7 +305,7 @@ impl Stage1Ctx<'_> {
                     bus_index: None,
                     bus_count: None,
                     max_voltage,
-                    voltage_pretty,
+                    voltages,
                     freq: eff_freq,
                     frequency_raw: mc.frequency_raw.clone(),
                     length_km: (length_km * 10.0).round() / 10.0,

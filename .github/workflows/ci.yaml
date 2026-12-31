@@ -241,7 +241,7 @@ jobs:
           # 7-day blip filtering, deletion closure, concurrent lowzoom refresh, and --reconcile.
           docker exec pg psql -U power -d power_osh_e2e -v ON_ERROR_STOP=1 -c "
             UPDATE power_line
-            SET max_voltage = 500000, voltages = ARRAY[500000], voltage_pretty = '500 kV'
+            SET max_voltage = 500000, voltages = ARRAY[500000]
             WHERE osm_id = 100;
             INSERT INTO power_point (
               osm_type, osm_id, kind, construction, disused, normally_open, is_dc, capacity, name, geom

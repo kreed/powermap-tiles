@@ -3,9 +3,10 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
-use sqlx::pool::PoolConnection;
 use tokio::process::Command;
 use tracing::{info, warn};
+
+use super::db::SessionAdvisoryLock;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -16,55 +17,20 @@ pub const OSM2PGSQL_ADVISORY_LOCK_KEY: i64 = 0x504D_4F53_4D32_5047;
 
 /// Non-blocking acquire of the shared `osm2pgsql` advisory lock (used by the
 /// periodic replication loop so a running backfill causes a clean skip).
-pub async fn try_acquire_osm2pgsql_lock(
-    pool: &PgPool,
-) -> Result<Option<PoolConnection<sqlx::Postgres>>> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .context("acquiring connection for osm2pgsql advisory lock")?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(OSM2PGSQL_ADVISORY_LOCK_KEY)
-        .fetch_one(&mut *conn)
-        .await
-        .context("acquiring osm2pgsql advisory lock")?;
-    if locked { Ok(Some(conn)) } else { Ok(None) }
+pub async fn try_acquire_osm2pgsql_lock(pool: &PgPool) -> Result<Option<SessionAdvisoryLock>> {
+    SessionAdvisoryLock::try_acquire(pool, OSM2PGSQL_ADVISORY_LOCK_KEY, "osm2pgsql").await
 }
 
 /// Blocking acquire of the shared `osm2pgsql` advisory lock (used by `backfill`
 /// to wait politely for any in-flight minutely replication cycle to finish).
-pub async fn acquire_osm2pgsql_lock(pool: &PgPool) -> Result<PoolConnection<sqlx::Postgres>> {
-    let mut conn = pool
-        .acquire()
-        .await
-        .context("acquiring connection for osm2pgsql advisory lock")?;
-    let immediate: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(OSM2PGSQL_ADVISORY_LOCK_KEY)
-        .fetch_one(&mut *conn)
-        .await
-        .context("trying osm2pgsql advisory lock")?;
-    if !immediate {
-        info!("waiting for active osm2pgsql/replication run to release advisory lock");
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(OSM2PGSQL_ADVISORY_LOCK_KEY)
-            .execute(&mut *conn)
-            .await
-            .context("waiting for osm2pgsql advisory lock")?;
-    }
-    Ok(conn)
+pub async fn acquire_osm2pgsql_lock(pool: &PgPool) -> Result<SessionAdvisoryLock> {
+    SessionAdvisoryLock::acquire(pool, OSM2PGSQL_ADVISORY_LOCK_KEY, "osm2pgsql").await
 }
 
 /// Explicitly release the shared `osm2pgsql` advisory lock, closing the
 /// connection if the unlock fails so PostgreSQL releases it server-side.
-pub async fn release_osm2pgsql_lock(mut conn: PoolConnection<sqlx::Postgres>) {
-    if let Err(err) = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(OSM2PGSQL_ADVISORY_LOCK_KEY)
-        .execute(&mut *conn)
-        .await
-    {
-        warn!(%err, "failed to release osm2pgsql advisory lock; closing connection");
-        let _ = conn.close().await;
-    }
+pub async fn release_osm2pgsql_lock(lock: SessionAdvisoryLock) {
+    lock.release().await;
 }
 
 /// Return available unprivileged bytes on the filesystem backing `path`
@@ -205,9 +171,9 @@ pub async fn download_pbf(url: &str, dest: &Path) -> Result<()> {
         .await
         .context("failed to spawn curl")?;
 
-    if !status.success() {
+    if let Err(err) = crate::check_exit_status("curl", status) {
         let _ = tokio::fs::remove_file(&part).await;
-        bail!("curl failed with exit status {status}");
+        return Err(err);
     }
     tokio::fs::rename(&part, dest)
         .await
@@ -278,10 +244,7 @@ async fn run_cmd<S: AsRef<std::ffi::OsStr>>(bin: &str, args: &[S], label: &str) 
         .status()
         .await
         .with_context(|| format!("failed to spawn {label}"))?;
-    if !status.success() {
-        bail!("{label} failed with exit status {status}");
-    }
-    Ok(())
+    crate::check_exit_status(label, status)
 }
 
 pub async fn run_initial_import(cfg: &Osm2pgsqlConfig, pbf_path: &Path) -> Result<()> {
@@ -350,15 +313,9 @@ pub async fn run_initial_import_from_history(
             .wait()
             .context("failed waiting for osmium time-filter")?;
 
-        if !osm2pgsql_status.success() {
-            bail!(
-                "osm2pgsql initial import failed with exit status {osm2pgsql_status} \
-                 (osmium time-filter: {osmium_status})"
-            );
-        }
-        if !osmium_status.success() {
-            bail!("osmium time-filter failed with exit status {osmium_status}");
-        }
+        crate::check_exit_status("osm2pgsql initial import", osm2pgsql_status)
+            .with_context(|| format!("osmium time-filter status: {osmium_status}"))?;
+        crate::check_exit_status("osmium time-filter", osmium_status)?;
         Ok(())
     })
     .await

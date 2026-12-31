@@ -52,7 +52,10 @@ BEGIN
         SELECT ST_AsMVT(q, 'power-line', 8192, 'geom') INTO mvt
         FROM (
             SELECT
-                f.kind, f.max_voltage, f.is_dc, f.construction, f.grid_id, f.grid_ids,
+                f.kind, f.max_voltage,
+                NULLIF(f.is_dc, false) AS is_dc,
+                NULLIF(f.construction, false) AS construction,
+                f.grid_id, f.grid_ids,
                 f.circuit_ids,
                 round(gs.approx_km)::integer AS grid_km,
                 gs.name AS grid_name,
@@ -91,17 +94,24 @@ BEGIN
     SELECT ST_AsMVT(q, 'power-line', 8192, 'geom') INTO mvt
     FROM (
         SELECT
-            l.osm_id, l.kind, l.line_subtype, l.location, l.layer,
+            l.osm_id, l.kind, l.line_subtype, l.location,
+            NULLIF(l.layer, 0) AS layer,
             power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer) AS z_tier,
-            l.construction, l.disused, l.normally_open, l.transmission_system,
-            l.max_voltage, l.voltages[1] AS voltage1, l.voltages[2] AS voltage2,
-            l.voltages[3] AS voltage3, l.voltages[4] AS voltage4,
-            cardinality(l.voltages) AS voltage_count,
-            l.voltage_pretty, l.frequency, l.is_dc, l.cables, l.circuits,
+            NULLIF(l.construction, false) AS construction,
+            NULLIF(l.disused, false) AS disused,
+            NULLIF(l.normally_open, false) AS normally_open,
+            l.transmission_system,
+            l.max_voltage,
+            l.voltages[2] AS voltage2,
+            l.voltages[3] AS voltage3,
+            l.voltages[4] AS voltage4,
+            l.frequency,
+            NULLIF(l.is_dc, false) AS is_dc,
+            l.cables, l.circuits,
             l.name, l.ref, l.refs::text AS refs,
             l.operator, l.operator_wikidata, l.start_date, l.wikidata, l.wikipedia, l.website,
             CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_id ELSE g.grid_id END AS grid_id,
-            power_join_multi(CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_ids ELSE g.grid_ids END) AS grid_ids,
+            CASE WHEN sp.osm_id IS NULL THEN power_join_multi(g.grid_ids) END AS grid_ids,
             round(gs.approx_km)::integer AS grid_km,
             gs.name AS grid_name,
             power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
@@ -222,189 +232,182 @@ BEGIN
     )
     SELECT ST_AsMVT(q, 'power-point', 8192, 'geom') INTO mvt
     FROM (
-        SELECT * FROM (
-            SELECT
-                p.osm_type, p.osm_id, p.kind, p.substation, p.compensator,
-                p.switch, p.transformer, p.rating,
-                ctx.angle,
-                ctx.min_tier,
-                ctx.max_tier,
-                ctx.line_max_voltage,
-                ctx.line_is_dc,
-                CASE
-                    WHEN z >= 14
-                     AND p.kind IN ('pole', 'tower', 'portal')
-                     AND NOT p.normally_open
-                     AND lower(trim(COALESCE(p.jumper, ''))) <> 'no'
-                     AND COALESCE(p.line_management, '') <> 'cross'
-                     AND (
-                         (p.kind = 'pole' AND mt.gpt IS NOT NULL)
-                         OR (p.kind IN ('tower', 'portal') AND ctx.min_tier <= 0 AND ctx.max_tier >= 1)
-                     )
-                    THEN true
-                END AS has_riser,
-                p.location, p.construction, p.disused, p.normally_open, p.jumper, p.line_management,
-                p.max_voltage, p.voltage_pretty, p.frequency, p.is_dc,
-                CASE
-                    WHEN p.kind = 'substation'
-                    THEN power_substation_is_hvdc(p.substation, p.frequency, p.is_dc)
-                END AS is_hvdc,
-                p.fuel, p.capacity, p.capacity_pretty,
-                p.name, p.ref, p.refs::text AS refs,
-                p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
-                g.grid_id,
-                power_join_multi(g.grid_ids) AS grid_ids,
-                round(gs.approx_km)::integer AS grid_km,
-                gs.name AS grid_name,
-                power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
-                cs.circuit_ids,
-                CASE WHEN z >= 13 THEN cs.circuits END AS circuit_rels,
-                CASE
-                    WHEN z >= 13 AND ss.osm_id IS NOT NULL
-                    THEN jsonb_strip_nulls(jsonb_build_object(
-                        'r', ss.role,
-                        'd', ss.detail,
-                        'n', ss.note
-                    ))::text
-                END AS sub_solver,
-                ST_AsMVTGeom(p.geom, bounds, 8192, 256, true) AS geom
-            FROM filtered p
-            LEFT JOIN LATERAL (
-                WITH candidates AS (
-                    SELECT
-                        l.osm_id,
-                        l.max_voltage,
-                        l.is_dc,
-                        power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer) AS z_tier,
-                        ST_DWithin(ST_Points(l.geom), p.geom, 0.001) AS is_vertex,
-                        (COALESCE(l.location, '') = 'underground') AS is_ug,
-                        CASE l.line_subtype
-                            WHEN 'bay' THEN 0
-                            WHEN 'busbar' THEN 1
-                            ELSE 2
-                        END AS subtype_rank,
-                        ST_Distance(l.geom, p.geom) AS dist,
-                        CASE
-                            WHEN p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
-                            THEN power_line_azimuth_at(l.geom, p.geom)
-                        END AS az
-                    FROM power_line l
-                    WHERE z >= 13
-                      AND p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator', 'converter')
-                      AND l.kind <> 'portal'
-                      AND ST_DWithin(l.geom, p.geom, 2.0)
-                      AND ST_Length(l.geom) > 0
-                )
-                SELECT
-                    (
-                        SELECT c.az
-                        FROM candidates c
-                        WHERE p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
-                          AND c.az IS NOT NULL
-                          AND (c.is_vertex OR c.is_ug = (COALESCE(p.location, '') = 'underground'))
-                        ORDER BY
-                            (NOT c.is_vertex) ASC,
-                            (c.is_ug <> (COALESCE(p.location, '') = 'underground')) ASC,
-                            CASE WHEN c.is_vertex THEN (
-                                SELECT COUNT(*)
-                                FROM candidates o
-                                WHERE o.is_vertex
-                                  AND o.is_ug = c.is_ug
-                                  AND o.az IS NOT NULL
-                                  AND LEAST(abs(o.az - c.az), 180 - abs(o.az - c.az)) <= 10
-                            ) ELSE 0 END DESC,
-                            CASE WHEN c.is_vertex THEN (
-                                SELECT round(SUM(cos(radians(2.0 * (o.az - c.az))))::numeric, 2)
-                                FROM candidates o
-                                WHERE o.is_vertex
-                                  AND o.is_ug = c.is_ug
-                                  AND o.az IS NOT NULL
-                            ) ELSE 0 END DESC,
-                            c.subtype_rank ASC,
-                            c.dist ASC,
-                            c.osm_id ASC
-                        LIMIT 1
-                    ) AS angle,
-                    MIN(c.z_tier) FILTER (WHERE c.is_vertex) AS min_tier,
-                    MAX(c.z_tier) FILTER (WHERE c.is_vertex) AS max_tier,
-                    MAX(c.max_voltage) FILTER (WHERE c.is_vertex) AS line_max_voltage,
-                    bool_or(c.is_dc) FILTER (WHERE c.is_vertex) AS line_is_dc
-                FROM candidates c
-            ) ctx ON true
-            LEFT JOIN mixed_tier_pts mt
-                ON z >= 14
-               AND p.kind = 'pole'
-               AND mt.gpt = ST_SnapToGrid(p.geom, 0.01)
-            LEFT JOIN power_grid_membership g
-                ON g.osm_type = p.osm_type AND g.osm_id = p.osm_id
-            LEFT JOIN power_grid_stats gs
-                ON gs.grid_id = g.grid_id
-            LEFT JOIN power_circuit_summary cs
-                ON p.kind = 'substation'
-               AND cs.member_kind = 'S'
-               AND cs.osm_type = p.osm_type
-               AND cs.osm_id = p.osm_id
-            LEFT JOIN power_solved_substation ss
-                ON z >= 13
-               AND p.kind = 'substation'
-               AND ss.osm_type = p.osm_type
-               AND ss.osm_id = p.osm_id
-            ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
-        ) pts
-        UNION ALL
         SELECT
-            'W'::char(1) AS osm_type,
-            l.osm_id,
-            'portal_post'::text AS kind,
-            NULL::text AS substation,
-            NULL::text AS compensator,
-            NULL::text AS switch,
-            NULL::text AS transformer,
-            NULL::text AS rating,
-            NULL::integer AS angle,
-            NULL::integer AS min_tier,
-            NULL::integer AS max_tier,
-            NULL::integer AS line_max_voltage,
-            NULL::boolean AS line_is_dc,
-            NULL::boolean AS has_riser,
+            p.osm_type, p.osm_id, p.kind, p.substation, p.compensator,
+            p.switch, p.transformer, p.rating,
+            ctx.angle,
+            ctx.min_tier,
+            ctx.max_tier,
+            ctx.line_max_voltage,
+            NULLIF(ctx.line_is_dc, false) AS line_is_dc,
+            CASE
+                WHEN z >= 14
+                 AND p.kind IN ('pole', 'tower', 'portal')
+                 AND NOT p.normally_open
+                 AND lower(trim(COALESCE(p.jumper, ''))) <> 'no'
+                 AND COALESCE(p.line_management, '') <> 'cross'
+                 AND (
+                     (p.kind = 'pole' AND mt.gpt IS NOT NULL)
+                     OR (p.kind IN ('tower', 'portal') AND ctx.min_tier <= 0 AND ctx.max_tier >= 1)
+                 )
+                THEN true
+            END AS has_riser,
+            p.location,
+            NULLIF(p.construction, false) AS construction,
+            NULLIF(p.disused, false) AS disused,
+            NULLIF(p.normally_open, false) AS normally_open,
+            p.jumper, p.line_management,
+            p.max_voltage,
+            p.voltages[2] AS voltage2,
+            p.voltages[3] AS voltage3,
+            p.voltages[4] AS voltage4,
+            p.frequency,
+            NULLIF(p.is_dc, false) AS is_dc,
+            CASE
+                WHEN p.kind = 'substation'
+                THEN NULLIF(power_substation_is_hvdc(p.substation, p.frequency, p.is_dc), false)
+            END AS is_hvdc,
+            p.fuel, p.capacity,
+            p.name, p.ref, p.refs::text AS refs,
+            p.operator, p.operator_wikidata, p.start_date, p.wikidata, p.wikipedia, p.website,
+            g.grid_id,
+            power_join_multi(g.grid_ids) AS grid_ids,
+            round(gs.approx_km)::integer AS grid_km,
+            gs.name AS grid_name,
+            power_join_multi(gs.colliding_seeds) AS grid_colliding_seeds,
+            cs.circuit_ids,
+            CASE WHEN z >= 13 THEN cs.circuits END AS circuit_rels,
+            CASE
+                WHEN z >= 13 AND ss.osm_id IS NOT NULL
+                THEN jsonb_strip_nulls(jsonb_build_object(
+                    'r', ss.role,
+                    'd', ss.detail,
+                    'n', ss.note
+                ))::text
+            END AS sub_solver,
+            ST_AsMVTGeom(p.geom, bounds, 8192, 256, true) AS geom
+        FROM filtered p
+        LEFT JOIN LATERAL (
+            WITH candidates AS (
+                SELECT
+                    l.osm_id,
+                    l.max_voltage,
+                    l.is_dc,
+                    power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer) AS z_tier,
+                    ST_DWithin(ST_Points(l.geom), p.geom, 0.001) AS is_vertex,
+                    (COALESCE(l.location, '') = 'underground') AS is_ug,
+                    CASE l.line_subtype
+                        WHEN 'bay' THEN 0
+                        WHEN 'busbar' THEN 1
+                        ELSE 2
+                    END AS subtype_rank,
+                    ST_Distance(l.geom, p.geom) AS dist,
+                    CASE
+                        WHEN p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
+                        THEN power_line_azimuth_at(l.geom, p.geom)
+                    END AS az
+                FROM power_line l
+                WHERE z >= 13
+                  AND p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator', 'converter')
+                  AND l.kind <> 'portal'
+                  AND ST_DWithin(l.geom, p.geom, 2.0)
+                  AND ST_Length(l.geom) > 0
+            )
+            SELECT
+                (
+                    SELECT c.az
+                    FROM candidates c
+                    WHERE p.kind IN ('tower', 'portal', 'switch', 'transformer', 'compensator')
+                      AND c.az IS NOT NULL
+                      AND (c.is_vertex OR c.is_ug = (COALESCE(p.location, '') = 'underground'))
+                    ORDER BY
+                        (NOT c.is_vertex) ASC,
+                        (c.is_ug <> (COALESCE(p.location, '') = 'underground')) ASC,
+                        CASE WHEN c.is_vertex THEN (
+                            SELECT COUNT(*)
+                            FROM candidates o
+                            WHERE o.is_vertex
+                              AND o.is_ug = c.is_ug
+                              AND o.az IS NOT NULL
+                              AND LEAST(abs(o.az - c.az), 180 - abs(o.az - c.az)) <= 10
+                        ) ELSE 0 END DESC,
+                        CASE WHEN c.is_vertex THEN (
+                            SELECT round(SUM(cos(radians(2.0 * (o.az - c.az))))::numeric, 2)
+                            FROM candidates o
+                            WHERE o.is_vertex
+                              AND o.is_ug = c.is_ug
+                              AND o.az IS NOT NULL
+                        ) ELSE 0 END DESC,
+                        c.subtype_rank ASC,
+                        c.dist ASC,
+                        c.osm_id ASC
+                    LIMIT 1
+                ) AS angle,
+                MIN(c.z_tier) FILTER (WHERE c.is_vertex) AS min_tier,
+                MAX(c.z_tier) FILTER (WHERE c.is_vertex) AS max_tier,
+                MAX(c.max_voltage) FILTER (WHERE c.is_vertex) AS line_max_voltage,
+                bool_or(c.is_dc) FILTER (WHERE c.is_vertex) AS line_is_dc
+            FROM candidates c
+        ) ctx ON true
+        LEFT JOIN mixed_tier_pts mt
+            ON z >= 14
+           AND p.kind = 'pole'
+           AND mt.gpt = ST_SnapToGrid(p.geom, 0.01)
+        LEFT JOIN power_grid_membership g
+            ON p.kind IN ('substation', 'plant', 'generator')
+           AND g.osm_type = p.osm_type
+           AND g.osm_id = p.osm_id
+        LEFT JOIN power_grid_stats gs
+            ON gs.grid_id = g.grid_id
+        LEFT JOIN power_circuit_summary cs
+            ON p.kind = 'substation'
+           AND cs.member_kind = 'S'
+           AND cs.osm_type = p.osm_type
+           AND cs.osm_id = p.osm_id
+        LEFT JOIN power_solved_substation ss
+            ON z >= 13
+           AND p.kind = 'substation'
+           AND ss.osm_type = p.osm_type
+           AND ss.osm_id = p.osm_id
+        ORDER BY p.max_voltage NULLS FIRST, p.capacity NULLS FIRST
+    ) q
+    WHERE q.geom IS NOT NULL;
+
+    RETURN mvt;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Portal endpoints: z14 gantry leg/post markers extracted from portal ways
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION power_tile_portals(
+    z integer,
+    bounds geometry
+)
+RETURNS bytea
+LANGUAGE plpgsql
+STABLE
+PARALLEL SAFE
+AS $$
+DECLARE
+    mvt bytea;
+BEGIN
+    IF z < 14 THEN
+        RETURN NULL;
+    END IF;
+
+    SELECT ST_AsMVT(q, 'power-portal', 8192, 'geom') INTO mvt
+    FROM (
+        SELECT
             l.location,
-            l.construction,
-            l.disused,
-            false AS normally_open,
-            NULL::text AS jumper,
-            NULL::text AS line_management,
-            NULL::integer AS max_voltage,
-            NULL::text AS voltage_pretty,
-            NULL::text AS frequency,
-            false AS is_dc,
-            NULL::boolean AS is_hvdc,
-            NULL::text AS fuel,
-            NULL::bigint AS capacity,
-            NULL::text AS capacity_pretty,
-            NULL::text AS name,
-            NULL::text AS ref,
-            NULL::text AS refs,
-            NULL::text AS operator,
-            NULL::text AS operator_wikidata,
-            NULL::text AS start_date,
-            NULL::text AS wikidata,
-            NULL::text AS wikipedia,
-            NULL::text AS website,
-            NULL::text AS grid_id,
-            NULL::text AS grid_ids,
-            NULL::integer AS grid_km,
-            NULL::text AS grid_name,
-            NULL::text AS grid_colliding_seeds,
-            NULL::text AS circuit_ids,
-            NULL::text AS circuit_rels,
-            NULL::text AS sub_solver,
+            NULLIF(l.construction, false) AS construction,
+            NULLIF(l.disused, false) AS disused,
             ST_AsMVTGeom(ep.geom, bounds, 8192, 256, true) AS geom
         FROM power_line l
         CROSS JOIN LATERAL (
             VALUES (ST_StartPoint(l.geom)), (ST_EndPoint(l.geom))
         ) AS ep(geom)
-        WHERE z >= 14
-          AND l.kind = 'portal'
+        WHERE l.kind = 'portal'
           AND l.geom && bounds
     ) q
     WHERE q.geom IS NOT NULL;
@@ -451,7 +454,9 @@ BEGIN
         LEFT JOIN power_point p
             ON p.osm_type = poly.osm_type AND p.osm_id = poly.osm_id
         LEFT JOIN power_grid_membership g
-            ON g.osm_type = poly.osm_type AND g.osm_id = poly.osm_id
+            ON poly.kind IN ('substation', 'plant')
+           AND g.osm_type = poly.osm_type
+           AND g.osm_id = poly.osm_id
         LEFT JOIN power_grid_stats gs
             ON gs.grid_id = g.grid_id
         LEFT JOIN power_circuit_summary cs
@@ -469,14 +474,20 @@ BEGIN
                 SELECT
                     (poly).osm_type, (poly).osm_id, (poly).kind, (poly).substation,
                     (p).location,
-                    (poly).fuel, (poly).construction, (poly).disused,
-                    (p).max_voltage, (p).voltage_pretty, (p).frequency,
-                    COALESCE((p).is_dc, false) AS is_dc,
+                    (poly).fuel,
+                    NULLIF((poly).construction, false) AS construction,
+                    NULLIF((poly).disused, false) AS disused,
+                    (p).max_voltage,
+                    (p).voltages[2] AS voltage2,
+                    (p).voltages[3] AS voltage3,
+                    (p).voltages[4] AS voltage4,
+                    (p).frequency,
+                    NULLIF(COALESCE((p).is_dc, false), false) AS is_dc,
                     CASE
                         WHEN (poly).kind = 'substation'
-                        THEN power_substation_is_hvdc((poly).substation, (p).frequency, (p).is_dc)
+                        THEN NULLIF(power_substation_is_hvdc((poly).substation, (p).frequency, (p).is_dc), false)
                     END AS is_hvdc,
-                    (p).capacity, (p).capacity_pretty,
+                    (p).capacity,
                     (p).name, (p).ref, (p).refs::text AS refs,
                     (p).operator, (p).operator_wikidata, (p).start_date, (p).wikidata, (p).wikipedia, (p).website,
                     grid_id,
@@ -500,15 +511,15 @@ BEGIN
             SELECT ST_AsMVT(q, 'power-polygon-outline', 8192, 'geom')
             FROM (
                 SELECT
-                    (poly).kind AS outline_kind,
-                    (p).max_voltage AS outline_max_voltage,
-                    COALESCE((p).is_dc, false) AS outline_is_dc,
+                    (poly).kind AS kind,
+                    (p).max_voltage AS max_voltage,
+                    NULLIF(COALESCE((p).is_dc, false), false) AS is_dc,
                     CASE
                         WHEN (poly).kind = 'substation'
-                        THEN power_substation_is_hvdc((poly).substation, (p).frequency, (p).is_dc)
-                    END AS outline_is_hvdc,
-                    (poly).disused AS outline_disused,
-                    (poly).construction AS outline_construction,
+                        THEN NULLIF(power_substation_is_hvdc((poly).substation, (p).frequency, (p).is_dc), false)
+                    END AS is_hvdc,
+                    NULLIF((poly).disused, false) AS disused,
+                    NULLIF((poly).construction, false) AS construction,
                     grid_id,
                     grid_ids,
                     circuit_ids,
@@ -569,8 +580,7 @@ BEGIN
             MAX(power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer)) AS max_tier,
             MAX(l.max_voltage) AS max_voltage,
             bool_or(l.is_dc) AS is_dc,
-            bool_and(l.disused) AS disused,
-            bool_and(l.construction) AS construction
+            bool_and(l.disused) AS disused
         FROM power_line l
         CROSS JOIN LATERAL ST_DumpPoints(l.geom) AS dp
         WHERE l.geom && expanded
@@ -589,7 +599,6 @@ BEGIN
             j.max_voltage,
             j.is_dc,
             j.disused,
-            j.construction,
             (
                 NOT pf.has_support_or_eq
                 AND j.deg_non_ug >= 3
@@ -640,7 +649,6 @@ BEGIN
             max_voltage,
             is_dc,
             disused,
-            construction,
             (NOT is_dot) AS riser_only
         FROM topo_classified
         WHERE is_dot OR is_riser
@@ -661,7 +669,6 @@ BEGIN
             GREATEST(inc.max_voltage, p.max_voltage) AS max_voltage,
             (p.is_dc OR COALESCE(inc.is_dc, false)) AS is_dc,
             (p.disused OR COALESCE(inc.disused, false)) AS disused,
-            (p.construction OR COALESCE(inc.construction, false)) AS construction,
             false AS riser_only
         FROM power_point p
         LEFT JOIN LATERAL (
@@ -672,8 +679,7 @@ BEGIN
                 MAX(power_line_z_tier(l.kind, l.line_subtype, l.location, l.layer)) AS max_tier,
                 MAX(l.max_voltage) AS max_voltage,
                 bool_or(l.is_dc) AS is_dc,
-                bool_and(l.disused) AS disused,
-                bool_and(l.construction) AS construction
+                bool_and(l.disused) AS disused
             FROM power_line l
             WHERE l.geom && ST_Expand(p.geom, 0.01)
               AND l.kind <> 'portal'
@@ -717,14 +723,13 @@ BEGIN
     SELECT ST_AsMVT(q, 'power-junction', 8192, 'geom') INTO mvt
     FROM (
         SELECT
-            j.on_busbar,
+            NULLIF(j.on_busbar, false) AS on_busbar,
             j.min_tier,
             j.max_tier,
-            j.riser_only,
-            j.construction,
-            j.disused,
+            NULLIF(j.riser_only, false) AS riser_only,
+            NULLIF(j.disused, false) AS disused,
             j.max_voltage,
-            j.is_dc,
+            NULLIF(j.is_dc, false) AS is_dc,
             MIN(wm.grid_id) AS grid_id,
             CASE
                 WHEN COUNT(DISTINCT wm.grid_id) > 1
@@ -738,7 +743,7 @@ BEGIN
             ON wm.osm_id = wid
            AND (wm.split_geom IS NULL OR ST_DWithin(wm.split_geom, j.gpt, 0.1))
         LEFT JOIN LATERAL unnest(string_to_array(trim(both ';' from wm.circuit_ids), ';')) AS cid ON true
-        GROUP BY j.gpt, j.on_busbar, j.min_tier, j.max_tier, j.riser_only, j.construction, j.disused, j.max_voltage, j.is_dc
+        GROUP BY j.gpt, j.on_busbar, j.min_tier, j.max_tier, j.riser_only, j.disused, j.max_voltage, j.is_dc
     ) q
     WHERE q.geom IS NOT NULL;
 
@@ -768,6 +773,7 @@ BEGIN
 
     RETURN COALESCE(power_tile_lines(z, bounds, mvt_unit), ''::bytea)
         || COALESCE(power_tile_points(z, bounds), ''::bytea)
+        || COALESCE(power_tile_portals(z, bounds), ''::bytea)
         || COALESCE(power_tile_polygons(z, bounds), ''::bytea)
         || COALESCE(power_tile_junctions(z, bounds), ''::bytea);
 END;
@@ -781,6 +787,7 @@ COMMENT ON FUNCTION power_tile(integer, integer, integer) IS $tj${
   "vector_layers": [
     {"id": "power-line", "minzoom": 0, "maxzoom": 14, "fields": {}},
     {"id": "power-point", "minzoom": 5, "maxzoom": 14, "fields": {}},
+    {"id": "power-portal", "minzoom": 14, "maxzoom": 14, "fields": {}},
     {"id": "power-polygon", "minzoom": 11, "maxzoom": 14, "fields": {}},
     {"id": "power-polygon-outline", "minzoom": 11, "maxzoom": 14, "fields": {}},
     {"id": "power-junction", "minzoom": 14, "maxzoom": 14, "fields": {}}

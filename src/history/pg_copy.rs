@@ -122,6 +122,9 @@ fn write_pg_opt_i64<W: Write>(w: &mut W, v: Option<i64>) -> io::Result<()> {
 }
 
 fn write_pg_int4_array<W: Write>(w: &mut W, vals: &[i32]) -> io::Result<()> {
+    if vals.is_empty() {
+        return w.write_all(b"\\N");
+    }
     w.write_all(b"{")?;
     for (i, &v) in vals.iter().enumerate() {
         if i > 0 {
@@ -239,11 +242,10 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         let is_gen = matches!(p.kind, PowerKind::Plant | PowerKind::Generator);
         let fuel = is_gen.then_some(p.fuel.as_deref()).flatten();
         let cap = is_gen.then_some(p.capacity).flatten();
-        let cap_pretty = is_gen.then_some(p.capacity_pretty.as_deref()).flatten();
 
         // Columns: osm_type, osm_id, kind, substation, compensator, switch, transformer, rating,
-        //          location, construction, disused, max_voltage, voltage_pretty, frequency, is_dc,
-        //          fuel, capacity, capacity_pretty, name..website, vf, vt, geom
+        //          location, construction, disused, normally_open, jumper, line_management,
+        //          voltages, max_voltage, frequency, is_dc, fuel, capacity, name..website, vf, vt, geom
         write!(self.points, "{osm_type}\t{osm_id}\t{}\t", p.kind.as_str())?;
         for val in [sub, comp, sw, xfmr, rating, p.location.as_deref()] {
             write_tab_opt_text(&mut self.points, val)?;
@@ -252,16 +254,20 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         self.points.write_all(b"\t")?;
         write_pg_bool(&mut self.points, p.disused)?;
         self.points.write_all(b"\t")?;
+        write_pg_bool(&mut self.points, p.normally_open)?;
+        self.points.write_all(b"\t")?;
+        write_tab_opt_text(&mut self.points, p.jumper.as_deref())?;
+        write_tab_opt_text(&mut self.points, p.line_management.as_deref())?;
+        write_pg_int4_array(&mut self.points, &p.voltages)?;
+        self.points.write_all(b"\t")?;
         write_pg_opt_i32(&mut self.points, p.max_voltage)?;
         self.points.write_all(b"\t")?;
-        write_tab_opt_text(&mut self.points, p.voltage_pretty.as_deref())?;
         write_tab_opt_text(&mut self.points, p.frequency.as_deref())?;
         write_pg_bool(&mut self.points, p.is_dc)?;
         self.points.write_all(b"\t")?;
         write_tab_opt_text(&mut self.points, fuel)?;
         write_pg_opt_i64(&mut self.points, cap)?;
         self.points.write_all(b"\t")?;
-        write_tab_opt_text(&mut self.points, cap_pretty)?;
         write_common_metadata(&mut self.points, p)?;
         write!(self.points, "\t{}\t{}\t", iv.vf, iv.vt)?;
         write_ewkb_point(&mut self.points, coord.0, coord.1)?;
@@ -309,7 +315,7 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
         match &iv.feature.geom {
             Geom::LineString(pts) => {
                 // Columns: osm_id, kind, line_subtype, location, layer, construction, disused,
-                //          voltages, max_voltage, voltage_pretty, frequency, is_dc,
+                //          normally_open, voltages, max_voltage, frequency, is_dc,
                 //          cables, circuits, name..website, vf, vt, geom
                 write!(self.lines, "{osm_id}\t{}\t", p.kind.as_str())?;
                 write_tab_opt_text(&mut self.lines, p.line_subtype.as_deref())?;
@@ -320,11 +326,12 @@ impl<WL: Write, WP: Write, WG: Write> CopyWriters<WL, WP, WG> {
                 self.lines.write_all(b"\t")?;
                 write_pg_bool(&mut self.lines, p.disused)?;
                 self.lines.write_all(b"\t")?;
+                write_pg_bool(&mut self.lines, p.normally_open)?;
+                self.lines.write_all(b"\t")?;
                 write_pg_int4_array(&mut self.lines, &p.voltages)?;
                 self.lines.write_all(b"\t")?;
                 write_pg_opt_i32(&mut self.lines, p.max_voltage)?;
                 self.lines.write_all(b"\t")?;
-                write_tab_opt_text(&mut self.lines, p.voltage_pretty.as_deref())?;
                 write_tab_opt_text(&mut self.lines, p.frequency.as_deref())?;
                 write_pg_bool(&mut self.lines, p.is_dc)?;
                 self.lines.write_all(b"\t")?;
@@ -470,9 +477,9 @@ mod tests {
         assert_eq!(lcols[0], "42");
         assert_eq!(lcols[1], "line");
         assert_eq!(lcols[4], "1");
-        assert_eq!(lcols[7], "{345000,138000}");
-        assert_eq!(lcols[8], "345000");
-        assert_eq!(lcols[9], "345 kV; 138 kV");
+        assert_eq!(lcols[7], "f");
+        assert_eq!(lcols[8], "{345000,138000}");
+        assert_eq!(lcols[9], "345000");
         assert_eq!(lcols[12], "6");
         assert_eq!(lcols[13], "2");
         assert_eq!(lcols[16], "{\"US:EIA\":\"123\"}");
@@ -482,17 +489,18 @@ mod tests {
 
         let point_row = String::from_utf8(writers.points).unwrap();
         let pcols: Vec<&str> = point_row.trim_end_matches('\n').split('\t').collect();
-        assert_eq!(pcols.len(), 30);
+        assert_eq!(pcols.len(), 32);
         assert_eq!(pcols[0], "W");
         assert_eq!(pcols[1], "99");
         assert_eq!(pcols[2], "plant");
         assert_eq!(pcols[8], "outdoor");
         assert_eq!(pcols[9], "t");
-        assert_eq!(pcols[15], "solar");
-        assert_eq!(pcols[16], "150000000");
-        assert_eq!(pcols[17], "150 MW");
-        assert_eq!(pcols[18], "Solar Park");
-        assert_eq!(pcols[23], "2024-06");
+        assert_eq!(pcols[11], "f");
+        assert_eq!(pcols[14], "\\N");
+        assert_eq!(pcols[18], "solar");
+        assert_eq!(pcols[19], "150000000");
+        assert_eq!(pcols[20], "Solar Park");
+        assert_eq!(pcols[25], "2024-06");
 
         let poly_row = String::from_utf8(writers.polygons).unwrap();
         let gcols: Vec<&str> = poly_row.trim_end_matches('\n').split('\t').collect();

@@ -21,6 +21,7 @@ pub enum PowerKind {
     Converter,
     Connection,
     Tap,
+    Insulator,
 }
 
 impl PowerKind {
@@ -43,6 +44,7 @@ impl PowerKind {
             Self::Converter => "converter",
             Self::Connection => "connection",
             Self::Tap => "tap",
+            Self::Insulator => "insulator",
         }
     }
 
@@ -78,6 +80,7 @@ impl PowerKind {
                 | Self::Converter
                 | Self::Connection
                 | Self::Tap
+                | Self::Insulator
         )
     }
 
@@ -101,16 +104,17 @@ pub struct ParsedPower {
     pub layer: Option<i32>,
     pub construction: bool,
     pub disused: bool,
+    pub normally_open: bool,
+    pub jumper: Option<String>,
+    pub line_management: Option<String>,
     pub voltages: Vec<i32>,
     pub max_voltage: Option<i32>,
-    pub voltage_pretty: Option<String>,
     pub frequency: Option<String>,
     pub is_dc: bool,
     pub cables: Option<String>,
     pub circuits: Option<String>,
     pub fuel: Option<String>,
     pub capacity: Option<i64>,
-    pub capacity_pretty: Option<String>,
     pub substation: Option<String>,
     pub compensator: Option<String>,
     pub switch: Option<String>,
@@ -168,26 +172,16 @@ fn normalize_kind(raw: Option<&str>) -> Option<PowerKind> {
         "converter" => Some(PowerKind::Converter),
         "connection" => Some(PowerKind::Connection),
         "tap" => Some(PowerKind::Tap),
+        "insulator" => Some(PowerKind::Insulator),
         _ => None,
     }
 }
 
-fn format_single_voltage(volts: i32) -> String {
-    if volts >= 1_000 {
-        let kv = f64::from(volts) / 1_000.0;
-        let s = format!("{kv:.1}");
-        let trimmed = s.strip_suffix(".0").unwrap_or(&s);
-        format!("{trimmed} kV")
-    } else {
-        format!("{volts} V")
-    }
-}
-
-/// Parse semicolon/slash-delimited voltages into descending unique list, max voltage, and pretty string
+/// Parse semicolon/slash-delimited voltages into descending unique list and max voltage
 /// (matching `flex/power.lua:parse_voltages`).
-pub fn parse_voltages(raw: Option<&str>) -> (Vec<i32>, Option<i32>, Option<String>) {
+pub fn parse_voltages(raw: Option<&str>) -> (Vec<i32>, Option<i32>) {
     let Some(raw) = raw else {
-        return (Vec::new(), None, None);
+        return (Vec::new(), None);
     };
     let mut seen = HashSet::new();
     let mut list = Vec::new();
@@ -205,40 +199,15 @@ pub fn parse_voltages(raw: Option<&str>) -> (Vec<i32>, Option<i32>, Option<Strin
         }
     }
     if list.is_empty() {
-        return (Vec::new(), None, None);
+        return (Vec::new(), None);
     }
     list.sort_unstable_by(|a, b| b.cmp(a));
     let max_v = list[0];
-    let pretty = list
-        .iter()
-        .map(|&v| format_single_voltage(v))
-        .collect::<Vec<_>>()
-        .join("; ");
-    (list, Some(max_v), Some(pretty))
+    (list, Some(max_v))
 }
 
-fn format_capacity(watts: i64) -> String {
-    if watts >= 1_000_000_000 {
-        let s = format!("{:.2}", watts as f64 / 1_000_000_000.0);
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        format!("{trimmed} GW")
-    } else if watts >= 1_000_000 {
-        let s = format!("{:.2}", watts as f64 / 1_000_000.0);
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        format!("{trimmed} MW")
-    } else if watts >= 1_000 {
-        let s = format!("{:.1}", watts as f64 / 1_000.0);
-        let trimmed = s.strip_suffix(".0").unwrap_or(&s);
-        format!("{trimmed} kW")
-    } else {
-        format!("{watts} W")
-    }
-}
-
-pub fn parse_capacity(raw: Option<&str>) -> (Option<i64>, Option<String>) {
-    let Some(s) = trim_non_empty(raw) else {
-        return (None, None);
-    };
+pub fn parse_capacity(raw: Option<&str>) -> Option<i64> {
+    let s = trim_non_empty(raw)?;
     let bytes = s.as_bytes();
     let mut num_end = 0;
     let mut seen_dot = false;
@@ -254,13 +223,11 @@ pub fn parse_capacity(raw: Option<&str>) -> (Option<i64>, Option<String>) {
         }
     }
     if num_end == 0 {
-        return (None, None);
+        return None;
     }
-    let Ok(val) = s[..num_end].parse::<f64>() else {
-        return (None, None);
-    };
+    let val = s[..num_end].parse::<f64>().ok()?;
     if !val.is_finite() || val <= 0.0 {
-        return (None, None);
+        return None;
     }
     let unit = s[num_end..].trim().to_ascii_lowercase();
     let mult: f64 = match unit.as_str() {
@@ -268,15 +235,10 @@ pub fn parse_capacity(raw: Option<&str>) -> (Option<i64>, Option<String>) {
         "mw" => 1_000_000.0,
         "kw" => 1_000.0,
         "w" => 1.0,
-        _ => return (None, None),
+        _ => return None,
     };
     let watts = (val * mult).floor();
-    if watts > 0.0 && watts < i64::MAX as f64 {
-        let w = watts as i64;
-        (Some(w), Some(format_capacity(w)))
-    } else {
-        (None, None)
-    }
+    (watts > 0.0 && watts < i64::MAX as f64).then_some(watts as i64)
 }
 
 pub fn parse_fuel(raw: Option<&str>) -> Option<String> {
@@ -324,6 +286,22 @@ pub fn parse_power_tags<'a, I>(tags: I) -> Option<ParsedPower>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
+    parse_power_tags_inner(tags, false)
+}
+
+/// Parse an OSM node's tag iterator into `ParsedPower`, additionally matching bare
+/// `jumper=no` (or `power=insulator` with `jumper=no`) as `PowerKind::Insulator`.
+pub fn parse_node_power_tags<'a, I>(tags: I) -> Option<ParsedPower>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    parse_power_tags_inner(tags, true)
+}
+
+fn parse_power_tags_inner<'a, I>(tags: I, is_node: bool) -> Option<ParsedPower>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
     let mut power: Option<&str> = None;
     let mut construction_power: Option<&str> = None;
     let mut construction_tag: Option<&str> = None;
@@ -332,6 +310,9 @@ where
     let mut line_subtype: Option<&str> = None;
     let mut location: Option<&str> = None;
     let mut layer: Option<&str> = None;
+    let mut normally_open_tag: Option<&str> = None;
+    let mut jumper: Option<&str> = None;
+    let mut line_management: Option<&str> = None;
     let mut voltage: Option<&str> = None;
     let mut voltage_primary: Option<&str> = None;
     let mut voltage_secondary: Option<&str> = None;
@@ -370,6 +351,9 @@ where
             "line" => line_subtype = Some(v),
             "location" => location = Some(v),
             "layer" => layer = Some(v),
+            "normally_open" => normally_open_tag = Some(v),
+            "jumper" => jumper = Some(v),
+            "line_management" => line_management = Some(v),
             "voltage" => voltage = Some(v),
             "voltage:primary" => voltage_primary = Some(v),
             "voltage:secondary" => voltage_secondary = Some(v),
@@ -408,23 +392,45 @@ where
         }
     }
 
-    let (kind, construction, disused) = match power {
-        Some("construction") => (
-            normalize_kind(construction_power.or(construction_tag))?,
-            true,
-            false,
-        ),
-        Some("disused") => (normalize_kind(disused_power.or(disused_tag))?, false, true),
-        Some(p) => (
-            normalize_kind(Some(p))?,
-            false,
-            trim_non_empty(disused_tag) == Some("yes"),
-        ),
-        None if construction_power.is_some() => (normalize_kind(construction_power)?, true, false),
-        None if disused_power.is_some() => (normalize_kind(disused_power)?, false, true),
-        None => return None,
+    let is_no_jumper = trim_non_empty(jumper).is_some_and(|j| j.eq_ignore_ascii_case("no"));
+
+    let resolved = match power {
+        Some("construction") => {
+            normalize_kind(construction_power.or(construction_tag)).map(|k| (k, true, false))
+        }
+        Some("disused") => normalize_kind(disused_power.or(disused_tag)).map(|k| (k, false, true)),
+        Some(p) => {
+            normalize_kind(Some(p)).map(|k| (k, false, trim_non_empty(disused_tag) == Some("yes")))
+        }
+        None if construction_power.is_some() => {
+            normalize_kind(construction_power).map(|k| (k, true, false))
+        }
+        None if disused_power.is_some() => normalize_kind(disused_power).map(|k| (k, false, true)),
+        None => None,
     };
 
+    let (kind, construction, disused) = match resolved {
+        Some((k, c, d)) => {
+            if is_node && (!k.is_node_point_kind() || k == PowerKind::Insulator) {
+                if is_no_jumper {
+                    (PowerKind::Insulator, c, d)
+                } else {
+                    return None;
+                }
+            } else if k == PowerKind::Insulator {
+                return None;
+            } else {
+                (k, c, d)
+            }
+        }
+        None => {
+            if is_node && is_no_jumper {
+                (PowerKind::Insulator, false, false)
+            } else {
+                return None;
+            }
+        }
+    };
     // Exclude non-electric plants/generators (heating, biogas-only, etc.)
     if kind == PowerKind::Generator && gen_output == Some("no") {
         return None;
@@ -447,12 +453,12 @@ where
     } else {
         trim_non_empty(voltage).map(str::to_owned)
     };
-    let (voltages, max_voltage, voltage_pretty) = parse_voltages(combined_voltage.as_deref());
+    let (voltages, max_voltage) = parse_voltages(combined_voltage.as_deref());
 
     let frequency_trimmed = trim_non_empty(frequency).map(str::to_owned);
     let is_dc = kind != PowerKind::Portal && frequency_trimmed.as_deref() == Some("0");
     let fuel = parse_fuel(plant_source.or(gen_source));
-    let (capacity, capacity_pretty) = parse_capacity(plant_output.or(gen_output).or(capacity_tag));
+    let capacity = parse_capacity(plant_output.or(gen_output).or(capacity_tag));
 
     Some(ParsedPower {
         kind,
@@ -461,16 +467,17 @@ where
         layer: parse_layer(layer),
         construction,
         disused,
+        normally_open: trim_non_empty(normally_open_tag) == Some("yes"),
+        jumper: trim_non_empty(jumper).map(str::to_owned),
+        line_management: trim_non_empty(line_management).map(str::to_owned),
         voltages,
         max_voltage,
-        voltage_pretty,
         frequency: frequency_trimmed,
         is_dc,
         cables: trim_non_empty(cables).map(str::to_owned),
         circuits: trim_non_empty(circuits).map(str::to_owned),
         fuel,
         capacity,
-        capacity_pretty,
         substation: trim_non_empty(substation).map(str::to_owned),
         compensator: trim_non_empty(compensator).map(str::to_owned),
         switch: trim_non_empty(switch_tag).map(str::to_owned),
@@ -513,7 +520,6 @@ mod tests {
         .unwrap();
         assert_eq!(bulk.voltages, vec![345_000, 138_000]);
         assert_eq!(bulk.max_voltage, Some(345_000));
-        assert_eq!(bulk.voltage_pretty.as_deref(), Some("345 kV; 138 kV"));
 
         for eq in [
             "tower",
@@ -561,9 +567,23 @@ mod tests {
         .unwrap();
         assert_eq!(xfmr.kind, PowerKind::Transformer);
         assert_eq!(xfmr.transformer.as_deref(), Some("main"));
+        assert_eq!(xfmr.voltages, vec![230_000, 115_000]);
         assert_eq!(xfmr.max_voltage, Some(230_000));
-        assert_eq!(xfmr.voltage_pretty.as_deref(), Some("230 kV; 115 kV"));
         assert_eq!(xfmr.rating.as_deref(), Some("150 MVA"));
+
+        let bare_jumper = parse_node_power_tags([("jumper", "no")]).unwrap();
+        assert_eq!(bare_jumper.kind, PowerKind::Insulator);
+        assert_eq!(bare_jumper.jumper.as_deref(), Some("no"));
+        assert!(parse_power_tags([("jumper", "no")]).is_none());
+        assert!(parse_node_power_tags([("power", "insulator")]).is_none());
+        let open_switch = parse_node_power_tags([
+            ("power", "switch"),
+            ("normally_open", "yes"),
+            ("line_management", "cross"),
+        ])
+        .unwrap();
+        assert!(open_switch.normally_open);
+        assert_eq!(open_switch.line_management.as_deref(), Some("cross"));
 
         let breaker =
             parse_power_tags([("power", "switch"), ("switch", "circuit_breaker")]).unwrap();
@@ -591,7 +611,6 @@ mod tests {
         assert_eq!(plant.name.as_deref(), Some("Horizon Osmotic"));
         assert_eq!(plant.fuel.as_deref(), Some("osmotic"));
         assert_eq!(plant.capacity, Some(1_450_000_000));
-        assert_eq!(plant.capacity_pretty.as_deref(), Some("1.45 GW"));
         assert_eq!(plant.operator.as_deref(), Some("HEC"));
         assert_eq!(plant.refs.get("US:EIA").map(String::as_str), Some("65308"));
     }

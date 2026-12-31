@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::{Acquire, AssertSqlSafe, Row};
 use tracing::{debug, info};
 
 use super::seeds::{CORE_MIN_VOLTAGE, LineFreq, classify_frequency};
@@ -30,20 +30,107 @@ pub(crate) const SWITCHABLE_PRED: &str =
 const ACTIVE_CIRCUIT_PRED: &str =
     "c.kind IN ('circuit', 'route') AND NOT c.disused AND NOT c.construction";
 
+/// Non-line roles in `power=circuit` / `route=power` relations (substations, plants, equipment).
+pub(crate) const NON_LINE_CIRCUIT_MEMBER_ROLES: &str = "\
+    'substation', 'sub_station', 'endpoint', 'plant', 'generator', \
+    'transformer', 'converter', 'switch', 'portal'";
+
 /// Member roles in `power=circuit` / `route=power` relations that identify non-line features
 /// (substations, plants, equipment, or inactive/historic ways) and are excluded from member way lists.
-const EXCLUDED_CIRCUIT_MEMBER_ROLES: &str = "\
+pub(crate) const EXCLUDED_CIRCUIT_MEMBER_ROLES: &str = "\
     'substation', 'sub_station', 'endpoint', 'plant', 'generator', \
     'transformer', 'converter', 'switch', 'portal', \
     'historic', 'disused', 'abandoned', 'proposed', 'construction'";
 
-/// 5 m grid coordinate hash expression used as synthetic node IDs when `planet_osm_ways` is absent.
-const COORD_HASH_EXPR: &str = "\
-    ((round(ST_X({geom}) / 5.0)::bigint) << 32) \
-    | (round(ST_Y({geom}) / 5.0)::bigint & x'ffffffff'::bigint)";
+/// Fail fast unless `planet_osm_ways` exists (`osm2pgsql --slim`).
+pub(crate) async fn ensure_slim_ways(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+) -> Result<()> {
+    let has_slim_ways: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.planet_osm_ways') IS NOT NULL")
+            .fetch_one(&mut **conn)
+            .await
+            .context("checking planet_osm_ways")?;
+    anyhow::ensure!(
+        has_slim_ways,
+        "planet_osm_ways table is missing; osm2pgsql --slim is required for circuit and grid solving"
+    );
+    Ok(())
+}
 
-fn coord_hash_sql(geom_expr: &str) -> String {
-    COORD_HASH_EXPR.replace("{geom}", geom_expr)
+/// Build a SQL query returning distinct `(circuit_id, way_id, is_dc)` pairs for
+/// `power_circuit` rows matching `source_from_where` (alias `c`), expanding both
+/// direct `type='w'` members and 1-level child `type='r'` circuit relations (falling
+/// back to `way_ids` when `members` is empty).
+pub(crate) fn expanded_circuit_ways_sql(source_from_where: &str, excluded_roles: &str) -> String {
+    format!(
+        "WITH src AS (
+             SELECT c.osm_id AS circuit_id, c.is_dc, c.members, c.way_ids
+             FROM power_circuit c
+             {source_from_where}
+         ),
+         direct_members AS (
+             SELECT
+                 s.circuit_id,
+                 s.is_dc,
+                 m->>'type' AS mtype,
+                 (m->>'id')::bigint AS mid,
+                 COALESCE(lower(trim(m->>'role')), '') AS role
+             FROM src s
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(s.members, '[]'::jsonb)) AS m
+         )
+         SELECT DISTINCT circuit_id, way_id, is_dc
+         FROM (
+             SELECT circuit_id, mid AS way_id, is_dc
+             FROM direct_members
+             WHERE mtype = 'w'
+               AND role NOT IN ({excluded_roles})
+             UNION ALL
+             SELECT dm.circuit_id, (cm->>'id')::bigint AS way_id, dm.is_dc
+             FROM direct_members dm
+             JOIN power_circuit child ON child.osm_id = dm.mid
+             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(child.members, '[]'::jsonb)) AS cm
+             WHERE dm.mtype = 'r'
+               AND dm.role NOT IN ({excluded_roles})
+               AND cm->>'type' = 'w'
+               AND COALESCE(lower(trim(cm->>'role')), '') NOT IN ({excluded_roles})
+             UNION ALL
+             SELECT dm.circuit_id, unnest(child.way_ids) AS way_id, dm.is_dc
+             FROM direct_members dm
+             JOIN power_circuit child ON child.osm_id = dm.mid
+             WHERE dm.mtype = 'r'
+               AND dm.role NOT IN ({excluded_roles})
+               AND COALESCE(jsonb_array_length(child.members), 0) = 0
+             UNION ALL
+             SELECT s.circuit_id, unnest(s.way_ids) AS way_id, s.is_dc
+             FROM src s
+             WHERE COALESCE(jsonb_array_length(s.members), 0) = 0
+         ) expanded_raw
+         WHERE way_id IS NOT NULL"
+    )
+}
+
+/// Build a SQL query returning distinct parent `power_circuit.osm_id`s that reference any
+/// relation ID in `{child_table}.{child_col}` as an active `type='r'` member.
+pub(crate) fn parent_circuits_of_sql(
+    child_table: &str,
+    child_col: &str,
+    excluded_roles: &str,
+) -> String {
+    format!(
+        "SELECT DISTINCT p.osm_id
+         FROM {child_table} ch
+         JOIN power_circuit p
+           ON p.members @> '[{{\"type\": \"r\"}}]'::jsonb
+          AND p.members @> jsonb_build_array(jsonb_build_object('type', 'r', 'id', ch.{child_col}))
+         WHERE EXISTS (
+             SELECT 1
+             FROM jsonb_array_elements(p.members) AS m
+             WHERE m->>'type' = 'r'
+               AND (m->>'id')::bigint = ch.{child_col}
+               AND COALESCE(lower(trim(m->>'role')), '') NOT IN ({excluded_roles})
+         )"
+    )
 }
 
 /// Controls whether `fetch_circuit_graph_scoped` reads the entire planet or
@@ -56,7 +143,6 @@ pub(crate) enum FetchScope {
 }
 
 pub(crate) struct CircuitGraphData {
-    pub has_slim_ways: bool,
     pub lines: Vec<LineInput>,
     pub blocked_nodes: HashMap<i64, BarrierKind>,
     pub crossing_nodes: HashSet<i64>,
@@ -87,7 +173,6 @@ pub(crate) async fn fetch_circuit_graph_scoped(
         .context("checking whether delta scope is empty")?;
         if !has_any_scope {
             return Ok(CircuitGraphData {
-                has_slim_ways: true,
                 lines: Vec::new(),
                 blocked_nodes: HashMap::new(),
                 crossing_nodes: HashSet::new(),
@@ -97,11 +182,7 @@ pub(crate) async fn fetch_circuit_graph_scoped(
         }
     }
 
-    let has_slim_ways: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.planet_osm_ways') IS NOT NULL")
-            .fetch_one(&mut **conn)
-            .await
-            .context("checking planet_osm_ways")?;
+    ensure_slim_ways(conn).await?;
     let has_circuits: bool =
         sqlx::query_scalar("SELECT to_regclass('public.power_circuit') IS NOT NULL")
             .fetch_one(&mut **conn)
@@ -115,23 +196,22 @@ pub(crate) async fn fetch_circuit_graph_scoped(
     let mapped_ways_ms = t.elapsed().as_millis();
 
     let t = Instant::now();
-    materialize_barriers(conn, scope, has_slim_ways).await?;
+    materialize_barriers(conn, scope).await?;
     let barriers_ms = t.elapsed().as_millis();
 
     let t = Instant::now();
-    materialize_substation_classification(conn, scope, has_slim_ways).await?;
+    materialize_substation_classification(conn, scope).await?;
     let sub_class_ms = t.elapsed().as_millis();
 
     let t = Instant::now();
-    let (blocked_nodes, crossing_nodes) =
-        fetch_barrier_and_crossing_nodes(conn, has_slim_ways).await?;
+    let (blocked_nodes, crossing_nodes) = fetch_barrier_and_crossing_nodes(conn).await?;
     let barrier_nodes_ms = t.elapsed().as_millis();
 
     let t = Instant::now();
     let substations = fetch_substations(conn).await?;
     let subs_ms = t.elapsed().as_millis();
 
-    let (lines, lines_ms, spans_ms) = fetch_lines(conn, scope, has_slim_ways).await?;
+    let (lines, lines_ms, spans_ms) = fetch_lines(conn, scope).await?;
 
     let t = Instant::now();
     let mapped_circuits = fetch_mapped_circuits(conn, scope, has_circuits).await?;
@@ -174,7 +254,6 @@ pub(crate) async fn fetch_circuit_graph_scoped(
     }
 
     Ok(CircuitGraphData {
-        has_slim_ways,
         lines,
         blocked_nodes,
         crossing_nodes,
@@ -226,49 +305,18 @@ async fn materialize_mapped_circuit_ways(
         return Ok(());
     }
 
-    let circuit_scope_join = match scope {
-        FetchScope::Full => "",
-        FetchScope::Delta => "JOIN tmp_delta_scope_mapped sm ON sm.osm_id = c.osm_id",
+    let source_from_where = match scope {
+        FetchScope::Full => format!("WHERE {ACTIVE_CIRCUIT_PRED}"),
+        FetchScope::Delta => format!(
+            "JOIN tmp_delta_scope_mapped sm ON sm.osm_id = c.osm_id
+             WHERE {ACTIVE_CIRCUIT_PRED}"
+        ),
     };
+    let expanded_sql = expanded_circuit_ways_sql(&source_from_where, EXCLUDED_CIRCUIT_MEMBER_ROLES);
 
     let sql = format!(
-        "WITH direct_members AS (
-             SELECT
-                 c.osm_id AS circuit_id,
-                 c.is_dc,
-                 m->>'type' AS mtype,
-                 (m->>'id')::bigint AS mid,
-                 COALESCE(lower(trim(m->>'role')), '') AS role
-             FROM power_circuit c
-             {circuit_scope_join}
-             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(c.members, '[]'::jsonb)) AS m
-             WHERE {ACTIVE_CIRCUIT_PRED}
-         ),
-         expanded AS (
-             SELECT circuit_id, mid AS way_id, is_dc
-             FROM direct_members
-             WHERE mtype = 'w'
-               AND role NOT IN ({EXCLUDED_CIRCUIT_MEMBER_ROLES})
-             UNION ALL
-             SELECT dm.circuit_id, (cm->>'id')::bigint AS way_id, dm.is_dc
-             FROM direct_members dm
-             JOIN power_circuit child ON child.osm_id = dm.mid
-             CROSS JOIN LATERAL jsonb_array_elements(COALESCE(child.members, '[]'::jsonb)) AS cm
-             WHERE dm.mtype = 'r'
-               AND dm.role NOT IN ({EXCLUDED_CIRCUIT_MEMBER_ROLES})
-               AND cm->>'type' = 'w'
-               AND COALESCE(lower(trim(cm->>'role')), '') NOT IN ({EXCLUDED_CIRCUIT_MEMBER_ROLES})
-             UNION ALL
-             SELECT c.osm_id AS circuit_id, unnest(c.way_ids) AS way_id, c.is_dc
-             FROM power_circuit c
-             {circuit_scope_join}
-             WHERE {ACTIVE_CIRCUIT_PRED}
-               AND COALESCE(jsonb_array_length(c.members), 0) = 0
-         )
-         INSERT INTO tmp_mapped_circuit_expanded (circuit_id, way_id, is_dc)
-         SELECT DISTINCT circuit_id, way_id, is_dc
-         FROM expanded
-         WHERE way_id IS NOT NULL;
+        "INSERT INTO tmp_mapped_circuit_expanded (circuit_id, way_id, is_dc)
+         {expanded_sql};
          CREATE INDEX ON tmp_mapped_circuit_expanded (circuit_id);
          ANALYZE tmp_mapped_circuit_expanded;
 
@@ -287,7 +335,7 @@ async fn materialize_mapped_circuit_ways(
 }
 
 /// Exact barrier + crossing point predicate matching the partial GiST index
-/// `power_point_barriers_idx` (`0044_create_power_point_barriers_v2_idx.sql`).
+/// `power_point_barriers_idx` (`sql/01_indexes.sql`).
 const BARRIER_POINT_PREDICATE: &str = "\
     p.kind = 'converter' \
     OR (p.kind = 'transformer' AND lower(trim(COALESCE(p.transformer, ''))) = 'variable_frequency') \
@@ -302,7 +350,6 @@ const BARRIER_POINT_PREDICATE: &str = "\
 async fn materialize_barriers(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     scope: FetchScope,
-    has_slim_ways: bool,
 ) -> Result<()> {
     let from_clause = match scope {
         FetchScope::Full => format!("FROM power_point p WHERE {BARRIER_POINT_PREDICATE}"),
@@ -358,24 +405,22 @@ async fn materialize_barriers(
         .await
         .context("materializing tmp_barrier_pts")?;
 
-    if has_slim_ways {
-        sqlx::raw_sql(
-            "CREATE TEMP TABLE tmp_conv_barrier_nodes AS
-             SELECT c.osm_id AS nid, c.geom
-             FROM tmp_barrier_pts c
-             WHERE c.barrier_kind = 'converter' AND c.osm_type = 'N'
-             UNION
-             SELECT unnest(w.nodes) AS nid, c.geom
-             FROM tmp_barrier_pts c
-             JOIN planet_osm_ways w ON w.id = c.osm_id
-             WHERE c.barrier_kind = 'converter' AND c.osm_type = 'W';
-             CREATE INDEX ON tmp_conv_barrier_nodes USING gist (geom);
-             ANALYZE tmp_conv_barrier_nodes;",
-        )
-        .execute(&mut **conn)
-        .await
-        .context("materializing tmp_conv_barrier_nodes")?;
-    }
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE tmp_conv_barrier_nodes AS
+         SELECT c.osm_id AS nid, c.geom
+         FROM tmp_barrier_pts c
+         WHERE c.barrier_kind = 'converter' AND c.osm_type = 'N'
+         UNION
+         SELECT unnest(w.nodes) AS nid, c.geom
+         FROM tmp_barrier_pts c
+         JOIN planet_osm_ways w ON w.id = c.osm_id
+         WHERE c.barrier_kind = 'converter' AND c.osm_type = 'W';
+         CREATE INDEX ON tmp_conv_barrier_nodes USING gist (geom);
+         ANALYZE tmp_conv_barrier_nodes;",
+    )
+    .execute(&mut **conn)
+    .await
+    .context("materializing tmp_conv_barrier_nodes")?;
 
     Ok(())
 }
@@ -385,7 +430,6 @@ async fn materialize_barriers(
 async fn materialize_substation_classification(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     scope: FetchScope,
-    has_slim_ways: bool,
 ) -> Result<()> {
     let way_scope_join = match scope {
         FetchScope::Full => "",
@@ -397,18 +441,14 @@ async fn materialize_substation_classification(
             "JOIN tmp_delta_scope_subs ss ON ss.osm_type = poly.osm_type AND ss.osm_id = poly.osm_id"
         }
     };
-    let wired_converter_expr = if has_slim_ways {
-        "s.is_explicit_converter AND EXISTS (
-             SELECT 1
-             FROM tmp_conv_barrier_nodes cn
-             JOIN power_line l
-               ON ST_Intersects(s.geom, l.geom) AND NOT l.disused AND NOT l.construction
-             JOIN planet_osm_ways w ON w.id = l.osm_id
-             WHERE ST_Intersects(s.geom, cn.geom) AND cn.nid = ANY(w.nodes)
-         )"
-    } else {
-        "false"
-    };
+    let wired_converter_expr = "s.is_explicit_converter AND EXISTS (
+         SELECT 1
+         FROM tmp_conv_barrier_nodes cn
+         JOIN power_line l
+           ON ST_Intersects(s.geom, l.geom) AND NOT l.disused AND NOT l.construction
+         JOIN planet_osm_ways w ON w.id = l.osm_id
+         WHERE ST_Intersects(s.geom, cn.geom) AND cn.nid = ANY(w.nodes)
+     )";
 
     // In Full mode, `bulk_endpoints` already contains every bulk DC endpoint,
     // avoiding a duplicate scan of `power_line`.
@@ -692,15 +732,31 @@ async fn materialize_substation_classification(
          WHERE way_ids IS NOT NULL"
     );
 
-    let exec_sql = match scope {
-        FetchScope::Full => format!("BEGIN; SET LOCAL work_mem = '256MB'; {sql}; COMMIT;"),
-        FetchScope::Delta => sql,
-    };
-
-    sqlx::raw_sql(AssertSqlSafe(exec_sql))
-        .execute(&mut **conn)
-        .await
-        .context("materializing tmp_substation_class")?;
+    match scope {
+        FetchScope::Full => {
+            let mut tx = conn
+                .begin()
+                .await
+                .context("begin materialize tmp_substation_class")?;
+            sqlx::raw_sql("SET LOCAL work_mem = '256MB'")
+                .execute(&mut *tx)
+                .await
+                .context("setting work_mem for tmp_substation_class")?;
+            sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(&mut *tx)
+                .await
+                .context("materializing tmp_substation_class")?;
+            tx.commit()
+                .await
+                .context("commit materialize tmp_substation_class")?;
+        }
+        FetchScope::Delta => {
+            sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(&mut **conn)
+                .await
+                .context("materializing tmp_substation_class")?;
+        }
+    }
     sqlx::raw_sql(
         "CREATE UNIQUE INDEX ON tmp_substation_class (osm_type, osm_id);
          CREATE INDEX ON tmp_substation_class USING gist (geom);
@@ -715,27 +771,17 @@ async fn materialize_substation_classification(
 
 async fn fetch_barrier_and_crossing_nodes(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
-    has_slim_ways: bool,
 ) -> Result<(HashMap<i64, BarrierKind>, HashSet<i64>)> {
     let mut blocked_nodes: HashMap<i64, BarrierKind> = HashMap::new();
 
-    let explicit_sql = if has_slim_ways {
+    for r in sqlx::query(
         "SELECT osm_id AS nid, barrier_kind FROM tmp_barrier_pts WHERE osm_type = 'N' AND is_barrier
          UNION ALL
-         SELECT nid, 'converter'::text AS barrier_kind FROM tmp_conv_barrier_nodes"
-            .to_string()
-    } else {
-        format!(
-            "SELECT {} AS nid, barrier_kind
-             FROM tmp_barrier_pts
-             WHERE osm_type = 'N' AND is_barrier",
-            coord_hash_sql("geom")
-        )
-    };
-    for r in sqlx::query(AssertSqlSafe(explicit_sql))
-        .fetch_all(&mut **conn)
-        .await
-        .context("fetching explicit barrier node IDs")?
+         SELECT nid, 'converter'::text AS barrier_kind FROM tmp_conv_barrier_nodes",
+    )
+    .fetch_all(&mut **conn)
+    .await
+    .context("fetching explicit barrier node IDs")?
     {
         let nid: i64 = r.get("nid");
         let bkind = match r.get::<Option<&str>, _>("barrier_kind") {
@@ -746,36 +792,25 @@ async fn fetch_barrier_and_crossing_nodes(
         blocked_nodes.entry(nid).or_insert(bkind);
     }
 
-    let conv_poly_sql = if has_slim_ways {
-        format!(
-            "SELECT pt.osm_id
-             FROM tmp_substation_class cp
-             JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
-             WHERE cp.role = 'converter' AND cp.detail = 'coarse'
-               AND pt.osm_type = 'N'
-             UNION
-             SELECT w.nodes[(dp).path[1]]
-             FROM tmp_substation_class cp
-             JOIN power_line l
-               ON {ACTIVE_LINE_PRED} AND NOT l.is_dc
-              AND NOT l.normally_open AND NOT ({SWITCHABLE_PRED})
-              AND l.max_voltage >= {CORE_MIN_VOLTAGE} AND ST_Intersects(cp.geom, l.geom)
-             JOIN planet_osm_ways w ON w.id = l.osm_id
-             CROSS JOIN LATERAL ST_DumpPoints(l.geom) AS dp
-             WHERE cp.role = 'converter' AND cp.detail = 'coarse'
-               AND ST_Intersects(cp.geom, (dp).geom)
-               AND w.nodes[(dp).path[1]] IS NOT NULL"
-        )
-    } else {
-        format!(
-            "SELECT {}
-             FROM tmp_substation_class cp
-             JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
-             WHERE cp.role = 'converter' AND cp.detail = 'coarse'
-               AND pt.osm_type = 'N'",
-            coord_hash_sql("pt.geom")
-        )
-    };
+    let conv_poly_sql = format!(
+        "SELECT pt.osm_id
+         FROM tmp_substation_class cp
+         JOIN power_point pt ON ST_Intersects(cp.geom, pt.geom)
+         WHERE cp.role = 'converter' AND cp.detail = 'coarse'
+           AND pt.osm_type = 'N'
+         UNION
+         SELECT w.nodes[(dp).path[1]]
+         FROM tmp_substation_class cp
+         JOIN power_line l
+           ON {ACTIVE_LINE_PRED} AND NOT l.is_dc
+          AND NOT l.normally_open AND NOT ({SWITCHABLE_PRED})
+          AND l.max_voltage >= {CORE_MIN_VOLTAGE} AND ST_Intersects(cp.geom, l.geom)
+         JOIN planet_osm_ways w ON w.id = l.osm_id
+         CROSS JOIN LATERAL ST_DumpPoints(l.geom) AS dp
+         WHERE cp.role = 'converter' AND cp.detail = 'coarse'
+           AND ST_Intersects(cp.geom, (dp).geom)
+           AND w.nodes[(dp).path[1]] IS NOT NULL"
+    );
     let conv_poly_nodes: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(conv_poly_sql))
         .fetch_all(&mut **conn)
         .await
@@ -786,20 +821,13 @@ async fn fetch_barrier_and_crossing_nodes(
             .or_insert(BarrierKind::OpaqueConverterYard);
     }
 
-    let crossing_sql = if has_slim_ways {
-        "SELECT osm_id FROM tmp_barrier_pts WHERE is_crossing".to_string()
-    } else {
-        format!(
-            "SELECT {} FROM tmp_barrier_pts WHERE is_crossing",
-            coord_hash_sql("geom")
-        )
-    };
-    let crossing_nodes: HashSet<i64> = sqlx::query_scalar(AssertSqlSafe(crossing_sql))
-        .fetch_all(&mut **conn)
-        .await
-        .context("fetching line_management=cross node IDs")?
-        .into_iter()
-        .collect();
+    let crossing_nodes: HashSet<i64> =
+        sqlx::query_scalar("SELECT osm_id FROM tmp_barrier_pts WHERE is_crossing")
+            .fetch_all(&mut **conn)
+            .await
+            .context("fetching line_management=cross node IDs")?
+            .into_iter()
+            .collect();
 
     Ok((blocked_nodes, crossing_nodes))
 }
@@ -813,7 +841,7 @@ async fn fetch_substations(
              sc.osm_id,
              COALESCE(NULLIF(btrim(pt.name), ''), NULLIF(btrim(pt.ref), '')) AS name,
              pt.max_voltage,
-             pt.voltage_pretty,
+             pt.voltages,
              ST_Y(ST_Transform(ST_PointOnSurface(sc.geom), 4326)) AS lat,
              ST_X(ST_Transform(ST_PointOnSurface(sc.geom), 4326)) AS lon,
              ST_XMin(ST_Transform(ST_Envelope(sc.geom), 4326)) AS west,
@@ -865,7 +893,7 @@ async fn fetch_substations(
             osm_id: r.get("osm_id"),
             name: r.get("name"),
             max_voltage: r.get("max_voltage"),
-            voltage_pretty: r.get("voltage_pretty"),
+            voltages: r.get::<Option<Vec<i32>>, _>("voltages").unwrap_or_default(),
             lat,
             lon,
             bbox: [
@@ -891,27 +919,11 @@ async fn fetch_substations(
 async fn fetch_lines(
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     scope: FetchScope,
-    has_slim_ways: bool,
 ) -> Result<(Vec<LineInput>, u128, u128)> {
     let lines_start = Instant::now();
     let way_scope_join = match scope {
         FetchScope::Full => "",
         FetchScope::Delta => "JOIN tmp_delta_scope_ways sw ON sw.osm_id = l.osm_id",
-    };
-    let (nodes_expr, slim_join) = if has_slim_ways {
-        (
-            "w.nodes".to_string(),
-            "LEFT JOIN planet_osm_ways w ON w.id = fl.osm_id",
-        )
-    } else {
-        (
-            format!(
-                "ARRAY[{}, {}] AS nodes",
-                coord_hash_sql("ST_StartPoint(fl.geom)"),
-                coord_hash_sql("ST_EndPoint(fl.geom)"),
-            ),
-            "",
-        )
     };
 
     let sql = format!(
@@ -929,7 +941,7 @@ async fn fetch_lines(
          ),
          candidate_lines AS (
              SELECT
-                 l.osm_id, l.voltages, l.max_voltage, l.voltage_pretty, l.frequency,
+                 l.osm_id, l.voltages, l.max_voltage, l.frequency,
                  l.is_dc, l.normally_open, ({SWITCHABLE_PRED}) AS is_switchable,
                  l.line_subtype, l.geom, mcw.is_dc AS mapped_is_dc
              FROM power_line l
@@ -943,7 +955,7 @@ async fn fetch_lines(
                )
              UNION ALL
              SELECT
-                 l.osm_id, l.voltages, l.max_voltage, l.voltage_pretty, l.frequency,
+                 l.osm_id, l.voltages, l.max_voltage, l.frequency,
                  l.is_dc, l.normally_open, ({SWITCHABLE_PRED}) AS is_switchable,
                  l.line_subtype, l.geom, mcw.is_dc AS mapped_is_dc
              FROM detailed_sub_covered_ids dsl
@@ -955,7 +967,6 @@ async fn fetch_lines(
                  l.osm_id,
                  l.voltages,
                  l.max_voltage,
-                 l.voltage_pretty,
                  l.frequency,
                  l.is_dc,
                  l.normally_open,
@@ -1012,7 +1023,6 @@ async fn fetch_lines(
              fl.osm_id,
              fl.voltages,
              fl.max_voltage,
-             fl.voltage_pretty,
              fl.frequency,
              fl.is_dc,
              fl.normally_open,
@@ -1024,11 +1034,11 @@ async fn fetch_lines(
              ST_YMin(ST_Transform(ST_Envelope(fl.geom), 4326)) AS south,
              ST_XMax(ST_Transform(ST_Envelope(fl.geom), 4326)) AS east,
              ST_YMax(ST_Transform(ST_Envelope(fl.geom), 4326)) AS north,
-             {nodes_expr},
+             w.nodes,
              fl.sub_type,
              fl.sub_id
          FROM filtered_lines fl
-         {slim_join}"
+         LEFT JOIN planet_osm_ways w ON w.id = fl.osm_id"
     );
 
     let line_rows = sqlx::query(AssertSqlSafe(sql))
@@ -1069,7 +1079,6 @@ async fn fetch_lines(
             osm_id,
             voltages: r.get::<Option<Vec<i32>>, _>("voltages").unwrap_or_default(),
             max_voltage: r.get("max_voltage"),
-            voltage_pretty: r.get("voltage_pretty"),
             freq,
             frequency_raw: freq_raw,
             non_bridging_reason: NonBridgingReason::from_osm_tags(
@@ -1093,7 +1102,7 @@ async fn fetch_lines(
 
     let lines_ms = lines_start.elapsed().as_millis();
     let spans_start = Instant::now();
-    if has_slim_ways && !lines.is_empty() {
+    if !lines.is_empty() {
         let span_sql = format!(
             "WITH candidates AS (
                  SELECT l.osm_id, f.osm_type, f.osm_id AS sub_id,
@@ -1264,7 +1273,7 @@ async fn fetch_mapped_circuits(
          )
          SELECT
              c.osm_id, c.normally_open, c.transmission_system,
-             c.max_voltage, c.voltage_pretty, c.frequency, c.is_dc,
+             c.max_voltage, c.voltages, c.frequency, c.is_dc,
              COALESCE(wa.way_ids, ARRAY[]::bigint[]) AS way_ids,
              COALESCE(sa.sub_refs, ARRAY[]::text[]) AS sub_refs,
              COALESCE(sa.sub_names, ARRAY[]::text[]) AS sub_names
@@ -1302,7 +1311,7 @@ async fn fetch_mapped_circuits(
                 ts_switchable,
             ),
             max_voltage: r.get("max_voltage"),
-            voltage_pretty: r.get("voltage_pretty"),
+            voltages: r.get::<Option<Vec<i32>>, _>("voltages").unwrap_or_default(),
             freq,
             frequency_raw: freq_raw,
             way_ids: r.get("way_ids"),
@@ -1317,4 +1326,30 @@ async fn fetch_mapped_circuits(
         });
     }
     Ok(mapped_circuits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_circuit_ways_and_parent_sql_cover_child_relations_and_fallbacks() {
+        let expanded = expanded_circuit_ways_sql(
+            "WHERE c.kind IN ('circuit', 'route')",
+            EXCLUDED_CIRCUIT_MEMBER_ROLES,
+        );
+        assert!(expanded.contains("mtype = 'r'"));
+        assert!(expanded.contains("JOIN power_circuit child ON child.osm_id = dm.mid"));
+        assert!(expanded.contains("cm->>'type' = 'w'"));
+        assert!(expanded.contains("unnest(child.way_ids)"));
+        assert!(expanded.contains("unnest(s.way_ids)"));
+
+        let parents = parent_circuits_of_sql(
+            "tmp_delta_owned_mapped",
+            "osm_id",
+            EXCLUDED_CIRCUIT_MEMBER_ROLES,
+        );
+        assert!(parents.contains("p.members @> '[{\"type\": \"r\"}]'::jsonb"));
+        assert!(parents.contains("jsonb_build_object('type', 'r', 'id', ch.osm_id)"));
+    }
 }

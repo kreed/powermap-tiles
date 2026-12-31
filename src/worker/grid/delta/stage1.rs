@@ -2,16 +2,20 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use sqlx::{AssertSqlSafe, PgPool, Row};
+use sqlx::{Acquire, AssertSqlSafe, PgPool, Row};
 use tracing::info;
 
 use super::super::circuits::solve_circuits;
-use super::super::fetch::{FetchScope, fetch_circuit_graph_scoped};
+use super::super::fetch::{
+    EXCLUDED_CIRCUIT_MEMBER_ROLES, FetchScope, ensure_slim_ways, expanded_circuit_ways_sql,
+    fetch_circuit_graph_scoped, parent_circuits_of_sql,
+};
 use super::super::persist::{
     circuit_edges_agg_select_sql, circuit_summary_insert_sql, copy_and_materialize_split_lines,
     copy_solved_circuit_edges, copy_solved_circuit_members, copy_solved_circuits,
     copy_solved_substations, create_edges_agg_table_sql, create_split_staging_tables_sql,
-    enrich_stage1_coordinates, split_circuits_subquery_sql, upsert_solved_circuit_sql,
+    enrich_stage1_coordinates, reconcile_scoped_stage3, split_circuits_subquery_sql,
+    upsert_solved_circuit_sql,
 };
 use super::super::seeds::{CORE_MIN_VOLTAGE, LineFreq, classify_frequency};
 use super::super::solve::build_split_way_parts;
@@ -160,7 +164,11 @@ async fn expand_delta_scope(
     .await
     .context("creating tmp_delta_params")?;
 
-    sqlx::raw_sql(
+    let expanded_dirty_sql = expanded_circuit_ways_sql(
+        "JOIN tmp_delta_dirty d ON d.table_kind = 'C' AND d.osm_id = c.osm_id",
+        EXCLUDED_CIRCUIT_MEMBER_ROLES,
+    );
+    let seed_sql = format!(
         "CREATE TEMP TABLE tmp_delta_dirty AS
          SELECT table_kind, osm_type, osm_id, geom, way_ids
          FROM power_grid_dirty
@@ -172,9 +180,7 @@ async fn expand_delta_scope(
          UNION
          SELECT unnest(way_ids) FROM tmp_delta_dirty WHERE table_kind = 'C' AND way_ids IS NOT NULL
          UNION
-         SELECT unnest(pc.way_ids)
-         FROM tmp_delta_dirty d
-         JOIN power_circuit pc ON d.table_kind = 'C' AND pc.osm_id = d.osm_id
+         SELECT way_id FROM ({expanded_dirty_sql}) ew
          UNION
          SELECT l.osm_id
          FROM tmp_delta_dirty d
@@ -238,11 +244,12 @@ async fn expand_delta_scope(
          FROM power_solved_circuit_member m
          JOIN tmp_delta_old_owned oo ON oo.circuit_id = m.circuit_id
          WHERE m.member_kind = 'L' AND m.osm_type = 'W'
-         ON CONFLICT DO NOTHING;",
-    )
-    .execute(&mut **conn)
-    .await
-    .context("seeding Stage 1 delta owned ways")?;
+         ON CONFLICT DO NOTHING;"
+    );
+    sqlx::raw_sql(AssertSqlSafe(seed_sql))
+        .execute(&mut **conn)
+        .await
+        .context("seeding Stage 1 delta owned ways")?;
 
     let pre_walk_ways: i64 = sqlx::query_scalar("SELECT count(*) FROM tmp_delta_owned_ways")
         .fetch_one(&mut **conn)
@@ -323,7 +330,21 @@ async fn expand_delta_scope(
         }
     }
 
-    sqlx::raw_sql(
+    let parent_of_owned_sql = parent_circuits_of_sql(
+        "tmp_delta_owned_mapped",
+        "osm_id",
+        EXCLUDED_CIRCUIT_MEMBER_ROLES,
+    );
+    let expanded_owned_sql = expanded_circuit_ways_sql(
+        "JOIN tmp_delta_owned_mapped om ON om.osm_id = c.osm_id",
+        EXCLUDED_CIRCUIT_MEMBER_ROLES,
+    );
+    let parent_of_scoped_sql = parent_circuits_of_sql(
+        "tmp_delta_scope_mapped",
+        "osm_id",
+        EXCLUDED_CIRCUIT_MEMBER_ROLES,
+    );
+    let finish_scope_sql = format!(
         "INSERT INTO tmp_delta_old_owned (circuit_id)
          SELECT DISTINCT m.circuit_id
          FROM power_solved_circuit_member m
@@ -380,6 +401,10 @@ async fn expand_delta_scope(
          WHERE pc.way_ids && ARRAY(SELECT osm_id FROM tmp_delta_owned_ways)
          ON CONFLICT DO NOTHING;
 
+         INSERT INTO tmp_delta_owned_mapped (osm_id)
+         {parent_of_owned_sql}
+         ON CONFLICT DO NOTHING;
+
          CREATE TEMP TABLE tmp_delta_halo_cids (circuit_id bigint PRIMARY KEY);
          INSERT INTO tmp_delta_halo_cids (circuit_id)
          SELECT e.circuit_b FROM power_solved_circuit_edge e
@@ -399,8 +424,7 @@ async fn expand_delta_scope(
          JOIN tmp_delta_halo_cids h ON h.circuit_id = m.circuit_id
          WHERE m.member_kind = 'L' AND m.osm_type = 'W'
          UNION
-         SELECT unnest(pc.way_ids) FROM power_circuit pc
-         JOIN tmp_delta_owned_mapped om ON om.osm_id = pc.osm_id
+         SELECT way_id FROM ({expanded_owned_sql}) ew
          UNION
          SELECT l.osm_id
          FROM tmp_delta_owned_subs os
@@ -430,11 +454,16 @@ async fn expand_delta_scope(
          UNION
          SELECT pc.osm_id FROM power_circuit pc
          WHERE pc.way_ids && ARRAY(SELECT osm_id FROM tmp_delta_scope_ways)
-         ON CONFLICT DO NOTHING;",
-    )
-    .execute(&mut **conn)
-    .await
-    .context("expanding closed Stage 1 delta scope")?;
+         ON CONFLICT DO NOTHING;
+
+         INSERT INTO tmp_delta_scope_mapped (osm_id)
+         {parent_of_scoped_sql}
+         ON CONFLICT DO NOTHING;"
+    );
+    sqlx::raw_sql(AssertSqlSafe(finish_scope_sql))
+        .execute(&mut **conn)
+        .await
+        .context("expanding closed Stage 1 delta scope")?;
 
     let scope_ways: i64 = sqlx::query_scalar("SELECT count(*) FROM tmp_delta_scope_ways")
         .fetch_one(&mut **conn)
@@ -487,15 +516,7 @@ async fn run_delta_circuit_pass_locked(
         });
     }
 
-    let has_slim_ways: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.planet_osm_ways') IS NOT NULL")
-            .fetch_one(&mut **conn)
-            .await?;
-    if !has_slim_ways {
-        return Ok(DeltaCircuitOutcome::NeedsFullSolve {
-            reason: "no_planet_osm_ways",
-        });
-    }
+    ensure_slim_ways(conn).await?;
 
     let t_expand = Instant::now();
     let scope_way_count = expand_delta_scope(conn, &delta_started_at).await?;
@@ -727,7 +748,6 @@ async fn run_delta_circuit_pass_locked(
         conn,
         "tmp_delta_new_circuit",
         "tmp_delta_new_edge",
-        true,
         &graph.lines,
         new_owned_circuits.iter().copied(),
         new_owned_edges.iter().copied(),
@@ -775,8 +795,7 @@ async fn run_delta_circuit_pass_locked(
         "tmp_delta_edges",
     );
     let commit_sql = format!(
-        "BEGIN;
-         CREATE TEMP TABLE tmp_delta_touched_keys ON COMMIT DROP AS
+        "CREATE TEMP TABLE tmp_delta_touched_keys ON COMMIT DROP AS
          SELECT DISTINCT member_kind, osm_type, osm_id
          FROM power_solved_circuit_member m
          JOIN tmp_delta_old_owned oo ON oo.circuit_id = m.circuit_id
@@ -899,6 +918,39 @@ async fn run_delta_circuit_pass_locked(
                  AND cm.osm_id = m.osm_id AND cm.part_idx = -1
            );
 
+         INSERT INTO power_grid_membership (osm_type, osm_id, grid_id, grid_ids)
+         SELECT osm_type, osm_id, grids[1], CASE WHEN cardinality(grids) > 1 THEN grids END
+         FROM (
+             SELECT 'W'::char(1) AS osm_type, m.osm_id,
+                    array_agg(DISTINCT sc.grid_id ORDER BY sc.grid_id) AS grids
+             FROM tmp_delta_owned_ways ow
+             JOIN power_solved_circuit_member m
+               ON m.member_kind = 'L' AND m.osm_type = 'W'
+              AND m.osm_id = ow.osm_id AND m.part_idx = -1
+             JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
+             WHERE sc.grid_id IS NOT NULL
+             GROUP BY m.osm_id
+             UNION ALL
+             SELECT os.osm_type, os.osm_id,
+                    array_agg(DISTINCT sc.grid_id ORDER BY sc.grid_id) AS grids
+             FROM tmp_delta_owned_subs os
+             JOIN power_solved_circuit_member m
+               ON m.member_kind = 'S' AND m.osm_type = os.osm_type
+              AND m.osm_id = os.osm_id AND m.part_idx = -1
+             JOIN power_solved_circuit sc ON sc.circuit_id = m.circuit_id
+             WHERE sc.grid_id IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM power_solved_substation ss
+                   WHERE ss.osm_type = os.osm_type AND ss.osm_id = os.osm_id
+                     AND (ss.role = 'converter' OR ss.note = 'frequency_conflict')
+               )
+             GROUP BY os.osm_type, os.osm_id
+         ) q
+         ON CONFLICT (osm_type, osm_id) DO UPDATE
+         SET grid_id = EXCLUDED.grid_id, grid_ids = EXCLUDED.grid_ids
+         WHERE power_grid_membership.grid_id IS DISTINCT FROM EXCLUDED.grid_id
+            OR power_grid_membership.grid_ids IS DISTINCT FROM EXCLUDED.grid_ids;
+
          CREATE TEMP TABLE tmp_delta_summary_next (LIKE power_circuit_summary) ON COMMIT DROP;
          {delta_summary_stage_insert};
 
@@ -921,13 +973,28 @@ async fn run_delta_circuit_pass_locked(
              content_hash = EXCLUDED.content_hash
          WHERE power_circuit_summary.content_hash IS DISTINCT FROM EXCLUDED.content_hash;
 
-         DELETE FROM power_grid_dirty WHERE dirty_at <= (SELECT started_at FROM tmp_delta_params);
-         COMMIT;"
+         DELETE FROM power_grid_dirty WHERE dirty_at <= (SELECT started_at FROM tmp_delta_params);"
     );
-    sqlx::raw_sql(AssertSqlSafe(commit_sql))
-        .execute(&mut **conn)
-        .await
-        .context("applying scoped Stage 1 delta diff-upsert")?;
+    {
+        let mut tx = conn
+            .begin()
+            .await
+            .context("begin Stage 1 delta diff-upsert transaction")?;
+        sqlx::raw_sql(AssertSqlSafe(commit_sql))
+            .execute(&mut *tx)
+            .await
+            .context("applying scoped Stage 1 delta diff-upsert")?;
+        reconcile_scoped_stage3(
+            &mut tx,
+            "tmp_delta_owned_ways",
+            "tmp_delta_owned_subs",
+            Some("tmp_delta_dirty"),
+        )
+        .await?;
+        tx.commit()
+            .await
+            .context("committing Stage 1 delta diff-upsert transaction")?;
+    }
     let commit_ms = t_commit.elapsed().as_millis() as u64;
 
     sqlx::raw_sql(DROP_DELTA_TEMP_TABLES_SQL)
@@ -1015,7 +1082,6 @@ mod tests {
                 osm_id: 10,
                 voltages: vec![230_000],
                 max_voltage: Some(230_000),
-                voltage_pretty: Some("230 kV".to_owned()),
                 freq: LineFreq::Hz60,
                 frequency_raw: Some("60".to_owned()),
                 non_bridging_reason: None,
@@ -1031,7 +1097,6 @@ mod tests {
                 osm_id: 20,
                 voltages: vec![230_000],
                 max_voltage: Some(230_000),
-                voltage_pretty: Some("230 kV".to_owned()),
                 freq: LineFreq::Hz60,
                 frequency_raw: Some("60".to_owned()),
                 non_bridging_reason: None,
@@ -1049,7 +1114,7 @@ mod tests {
             osm_id: 500,
             name: Some("Boundary Sub".to_owned()),
             max_voltage: Some(230_000),
-            voltage_pretty: Some("230 kV".to_owned()),
+            voltages: vec![230_000],
             lat: 30.70,
             lon: -97.70,
             bbox: [-97.71, 30.69, -97.69, 30.71],

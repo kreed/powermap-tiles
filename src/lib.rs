@@ -24,6 +24,25 @@ pub(crate) fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// Verify that a child process exited successfully, surfacing signal numbers
+/// when terminated abnormally.
+pub(crate) fn check_exit_status(
+    label: &str,
+    status: std::process::ExitStatus,
+) -> anyhow::Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            anyhow::bail!("{label} killed by signal {sig} (status: {status})");
+        }
+    }
+    anyhow::bail!("{label} failed with status: {status}")
+}
+
 /// Escape a string for PostgreSQL `COPY` text / TSV output (stripping NUL bytes).
 pub(crate) fn copy_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

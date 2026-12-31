@@ -22,7 +22,7 @@ WITH line_parts AS (
         l.is_dc,
         l.construction,
         CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_id ELSE g.grid_id END AS grid_id,
-        power_join_multi(CASE WHEN sp.osm_id IS NOT NULL THEN sp.grid_ids ELSE g.grid_ids END) AS grid_ids,
+        CASE WHEN sp.osm_id IS NULL THEN power_join_multi(g.grid_ids) END AS grid_ids,
         COALESCE(sp.circuit_ids, cs.circuit_ids) AS circuit_ids,
         COALESCE(sp.geom, l.geom) AS geom
     FROM power_line l
