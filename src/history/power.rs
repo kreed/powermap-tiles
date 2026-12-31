@@ -56,16 +56,13 @@ impl PowerKind {
     pub fn is_area_kind(self) -> bool {
         matches!(
             self,
-            Self::Substation | Self::Switchgear | Self::Plant | Self::Generator
-        )
-    }
-
-    /// Equipment sometimes mapped as a closed-way / multipolygon footprint and
-    /// reduced to a label point in `power_point` without a polygon row.
-    pub fn is_footprint_point_kind(self) -> bool {
-        matches!(
-            self,
-            Self::Converter | Self::Compensator | Self::Transformer
+            Self::Substation
+                | Self::Switchgear
+                | Self::Plant
+                | Self::Generator
+                | Self::Converter
+                | Self::Compensator
+                | Self::Transformer
         )
     }
 
@@ -560,7 +557,8 @@ mod tests {
             let parsed = parse_power_tags([("power", eq)]).unwrap();
             assert!(parsed.kind.is_equipment());
             assert!(parsed.include_in_history_points());
-            assert!(!parsed.include_in_history_polygons());
+            let expects_polygon = matches!(eq, "transformer" | "compensator" | "converter");
+            assert_eq!(parsed.include_in_history_polygons(), expects_polygon);
         }
 
         let vft = parse_power_tags([

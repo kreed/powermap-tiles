@@ -128,11 +128,6 @@ local AREA_KINDS = {
     switchgear = true,
     plant = true,
     generator = true,
-}
-
--- Equipment sometimes mapped as a closed-way / multipolygon building or pad
--- footprint; collapsed to a label point in `power_point` without a polygon row.
-local FOOTPRINT_POINT_KINDS = {
     converter = true,
     compensator = true,
     transformer = true,
@@ -469,16 +464,14 @@ local function insert_area(kind, construction, disused, tags, geom)
     if not geom or geom:is_null() then
         return
     end
-    if AREA_KINDS[kind] then
-        power_polygon:insert({
-            kind = kind,
-            substation = trim(tags.substation),
-            fuel = parse_fuel(tags),
-            construction = construction,
-            disused = disused,
-            geom = geom,
-        })
-    end
+    power_polygon:insert({
+        kind = kind,
+        substation = trim(tags.substation),
+        fuel = parse_fuel(tags),
+        construction = construction,
+        disused = disused,
+        geom = geom,
+    })
     local label_pt = label_point_for_area(geom)
     if label_pt then
         power_point:insert(build_point_row(kind, construction, disused, tags, label_pt))
@@ -567,7 +560,7 @@ function osm2pgsql.process_way(object)
         return
     end
 
-    if object.is_closed and (AREA_KINDS[kind] or FOOTPRINT_POINT_KINDS[kind]) then
+    if object.is_closed and AREA_KINDS[kind] then
         if is_non_electric(kind, object.tags) then
             return
         end
@@ -631,7 +624,7 @@ function osm2pgsql.process_relation(object)
         return
     end
 
-    if rel_type == 'multipolygon' and (AREA_KINDS[kind] or FOOTPRINT_POINT_KINDS[kind]) then
+    if rel_type == 'multipolygon' and AREA_KINDS[kind] then
         insert_area(kind, construction, disused, object.tags, object:as_multipolygon())
     elseif rel_type == 'site' and SITE_KINDS[kind] then
         local gc = object:as_geometrycollection()
