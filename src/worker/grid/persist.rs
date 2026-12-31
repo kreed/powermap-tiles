@@ -1302,7 +1302,7 @@ pub(crate) async fn reconcile_scoped_stage3(
            ON ST_DWithin(l.geom, fg.geom, 15)
           AND l.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
           AND NOT l.is_dc
-          AND (l.max_voltage IS NULL OR l.max_voltage < $1)
+          AND (l.max_voltage IS NULL OR l.max_voltage < {CORE_MIN_VOLTAGE})
          UNION
          SELECT p.osm_type, p.osm_id
          FROM tmp_s3_focus_geoms fg
@@ -1335,8 +1335,7 @@ pub(crate) async fn reconcile_scoped_stage3(
          WHERE k.osm_type = 'W'
            AND EXISTS (SELECT 1 FROM power_grid_line_split sp WHERE sp.osm_id = k.osm_id);"
     );
-    sqlx::query(AssertSqlSafe(cand_keys_sql))
-        .bind(CORE_MIN_VOLTAGE)
+    sqlx::raw_sql(AssertSqlSafe(cand_keys_sql))
         .execute(&mut **tx)
         .await
         .context("collecting scoped Stage 3 candidate features")?;

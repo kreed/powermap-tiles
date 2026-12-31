@@ -12,6 +12,9 @@ use sqlx::{PgPool, Row};
 const FIXTURE_LAT: f64 = 49.612;
 const FIXTURE_LON: f64 = 6.132;
 
+// Serialize E2E tests that mutate power_grid_dirty or acquire the grid solver advisory lock.
+static DELTA_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn connect() -> PgPool {
     let url = std::env::var("E2E_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
@@ -1522,6 +1525,7 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
     };
     use powermap::worker::grid::{GRID_SOLVE_ADVISORY_LOCK_KEY, try_compute_and_store_grids};
 
+    let _delta_guard = DELTA_E2E_LOCK.lock().await;
     let pool = connect().await;
 
     sqlx::query("DELETE FROM power_grid_dirty")
@@ -2101,7 +2105,12 @@ async fn tiles_use_8192_extent_and_simplify_collinear_polygon_edges() {
 
 #[tokio::test]
 async fn point_move_dirty_trigger_collects_old_and_new_geometries() {
+    let _delta_guard = DELTA_E2E_LOCK.lock().await;
     let pool = connect().await;
+    sqlx::query("DELETE FROM power_point WHERE osm_type = 'N' AND osm_id = 990101")
+        .execute(&pool)
+        .await
+        .expect("cleanup stale switch N990101");
     sqlx::query("DELETE FROM power_grid_dirty")
         .execute(&pool)
         .await
@@ -2113,8 +2122,7 @@ async fn point_move_dirty_trigger_collects_old_and_new_geometries() {
          ) VALUES (
              'N', 990101, 'switch', false, false, true, false,
              ST_Transform(ST_SetSRID(ST_MakePoint(5.10, 49.05), 4326), 3857)
-         )
-         ON CONFLICT (osm_type, osm_id) DO UPDATE SET geom = EXCLUDED.geom",
+         )",
     )
     .execute(&pool)
     .await
@@ -2161,7 +2169,12 @@ async fn point_move_dirty_trigger_collects_old_and_new_geometries() {
 async fn scoped_stage3_inheritance_reconciles_nearby_point_in_delta_and_fast_stage2() {
     use powermap::worker::grid::delta::{try_run_delta_circuit_pass, try_run_fast_stage2_solve};
 
+    let _delta_guard = DELTA_E2E_LOCK.lock().await;
     let pool = connect().await;
+    sqlx::query("DELETE FROM power_point WHERE osm_type = 'N' AND osm_id = 990102")
+        .execute(&pool)
+        .await
+        .expect("cleanup stale plant point N990102");
     sqlx::query("DELETE FROM power_grid_dirty")
         .execute(&pool)
         .await
@@ -2177,8 +2190,7 @@ async fn scoped_stage3_inheritance_reconciles_nearby_point_in_delta_and_fast_sta
              'N', 990102, 'plant', false, false, false, false, 'Scoped Stage 3 Plant',
              ST_StartPoint(l.geom)
          FROM power_line l
-         WHERE l.osm_id = 2001
-         ON CONFLICT (osm_type, osm_id) DO UPDATE SET geom = EXCLUDED.geom",
+         WHERE l.osm_id = 2001",
     )
     .execute(&pool)
     .await
