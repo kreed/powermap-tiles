@@ -8,7 +8,14 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 
-static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+// `ignore_missing` allows retiring superseded one-off data-backfill migrations
+// (e.g. `0026_promote_40kv_minor_lines.sql`) without breaking databases that
+// already recorded them in `_sqlx_migrations`.
+static MIGRATOR: Migrator = {
+    let mut m = sqlx::migrate!("./migrations");
+    m.ignore_missing = true;
+    m
+};
 
 pub async fn connect_with_retry(database_url: &str, max_attempts: u32) -> Result<PgPool> {
     let mut attempt = 0;
