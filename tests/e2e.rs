@@ -2216,3 +2216,97 @@ async fn scoped_stage3_inheritance_reconciles_nearby_point_in_delta_and_fast_sta
     let _ = try_run_delta_circuit_pass(&pool).await.unwrap();
     let _ = try_run_fast_stage2_solve(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn declarative_schema_fingerprints_and_orphan_index_reconcile() {
+    use powermap::worker::reconcile::{
+        ReconcileSchemaReport, pg_index_is_valid, reconcile_declarative_schema,
+    };
+    use std::path::Path;
+
+    let pool = connect().await;
+
+    let solver_fp: Option<String> =
+        sqlx::query_scalar("SELECT value FROM powermap_meta WHERE key = 'schema_solver'")
+            .fetch_optional(&pool)
+            .await
+            .expect("read schema_solver meta key");
+    assert!(
+        solver_fp.is_some(),
+        "expected schema_solver in powermap_meta"
+    );
+
+    let mv_fp: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM powermap_meta WHERE key = 'schema_mv:power_line_lowzoom'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read schema_mv:power_line_lowzoom meta key");
+    assert!(
+        mv_fp.is_some(),
+        "expected schema_mv:power_line_lowzoom in powermap_meta"
+    );
+
+    let idx_keys: Vec<String> = sqlx::query_scalar(
+        "SELECT key FROM powermap_meta WHERE starts_with(key, 'schema_idx:') ORDER BY key",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("list schema_idx:* keys");
+    assert!(
+        idx_keys.len() >= 20,
+        "expected at least 20 schema_idx:* keys, got {}",
+        idx_keys.len()
+    );
+    for key in &idx_keys {
+        let idx_name = key.strip_prefix("schema_idx:").unwrap();
+        assert!(
+            pg_index_is_valid(&pool, idx_name)
+                .await
+                .expect("check pg_index validity"),
+            "expected valid pg_index entry for {idx_name}"
+        );
+    }
+
+    // Create an orphaned tracked index on powermap_meta so concurrent drop runs
+    // cleanly without taking locks on spatial/matview tables used by sibling E2E tests.
+    sqlx::raw_sql(
+        "CREATE INDEX IF NOT EXISTS power_reconcile_orphan_test_idx ON powermap_meta (value);",
+    )
+    .execute(&pool)
+    .await
+    .expect("create temporary orphan index");
+    sqlx::query(
+        "INSERT INTO powermap_meta (key, value)
+         VALUES ('schema_idx:power_reconcile_orphan_test_idx', 'legacy')
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed orphan schema_idx key");
+
+    let report = reconcile_declarative_schema(&pool, Path::new("sql"))
+        .await
+        .expect("reconcile declarative schema");
+    assert_eq!(
+        report,
+        ReconcileSchemaReport {
+            solver_reset: false,
+            matviews_rebuilt: Vec::new(),
+            indexes_rebuilt: Vec::new(),
+            indexes_dropped: vec!["power_reconcile_orphan_test_idx".to_owned()],
+        }
+    );
+
+    let orphan_regclass: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.power_reconcile_orphan_test_idx')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("verify orphan index dropped");
+    assert_eq!(orphan_regclass, None);
+
+    let second = reconcile_declarative_schema(&pool, Path::new("sql"))
+        .await
+        .expect("second reconcile must be a no-op");
+    assert_eq!(second, ReconcileSchemaReport::default());
+}

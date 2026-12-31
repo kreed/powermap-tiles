@@ -16,6 +16,7 @@ martin:
   # When set, an initContainer fetches it into /styles/power.json (rewriting /tiles/power/
   # to local /power/ for in-process PostGIS resolution) and enables server-side raster
   # tile rendering at /style/power/{z}/{x}/{y}[@2x].png.
+  # Leave empty ("") for headless vector-tile-only or parallel `ohmsm-staging` backends.
   styleUrl: ""
   styleFetcher:
     image:
@@ -44,10 +45,11 @@ worker:
     tag: "latest"
     pullPolicy: IfNotPresent
   # Optional PostgreSQL secret override for the worker (falls back to `database.existingSecret`).
-  # Enables zero-downtime blue-green planet re-imports or Postgres major upgrades: point
-  # `worker.database.existingSecret` and `worker.flatnodes.name` at the new cluster while
-  # `martin` keeps serving from `database.existingSecret`, then switch `database.existingSecret`
-  # once bootstrap catches up.
+  # Enables zero-downtime blue-green planet re-imports or Postgres major upgrades — either
+  # in-place (pointing `worker.database.existingSecret` + `worker.flatnodes.name` at the new
+  # cluster while `martin` serves the old cluster) or as a parallel staging backend
+  # (`fullnameOverride: ohmsm-staging`, `martin.styleUrl: ""`, dedicated `-vN` CNPG cluster +
+  # flatnodes PVC, and a Tailscale Ingress) before cutting over.
   database:
     existingSecret: ""
     uriKey: "uri"
