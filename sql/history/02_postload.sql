@@ -39,10 +39,14 @@ WHERE ST_IsEmpty(geom)
    OR GeometryType(geom) NOT IN ('POLYGON', 'MULTIPOLYGON');
 
 -- Partial btree index for polygon->point metadata joins & label refinement
--- (excludes high-volume tower/pole equipment rows).
+-- (excludes high-volume node tower/pole/transformer equipment rows).
 CREATE INDEX power_point_history_next_area_join_idx
     ON power_point_history_next (osm_type, osm_id, vf, vt)
-    WHERE kind IN ('substation', 'plant', 'generator', 'switchgear');
+    WHERE osm_type IN ('W', 'R')
+      AND kind IN (
+          'substation', 'plant', 'generator', 'switchgear',
+          'converter', 'compensator', 'transformer'
+      );
 
 -- Refine label points for area polygons using ST_PointOnSurface
 -- (single polygons) / ST_Centroid (multi-parcel MultiPolygons), matching flex/power.lua.
@@ -52,8 +56,15 @@ SET geom = CASE
     ELSE ST_Centroid(poly.geom)
 END
 FROM power_polygon_history_next poly
-WHERE p.kind IN ('substation', 'plant', 'generator', 'switchgear')
-  AND poly.kind IN ('substation', 'plant', 'generator', 'switchgear')
+WHERE p.osm_type IN ('W', 'R')
+  AND p.kind IN (
+      'substation', 'plant', 'generator', 'switchgear',
+      'converter', 'compensator', 'transformer'
+  )
+  AND poly.kind IN (
+      'substation', 'plant', 'generator', 'switchgear',
+      'converter', 'compensator', 'transformer'
+  )
   AND p.osm_type = poly.osm_type
   AND p.osm_id = poly.osm_id
   AND p.vf = poly.vf
@@ -205,13 +216,12 @@ WITH deduped AS (
         p.location,
         p.construction,
         p.disused,
+        p.voltages,
         p.max_voltage,
-        p.voltage_pretty,
         p.frequency,
         p.is_dc,
         p.fuel,
         p.capacity,
-        p.capacity_pretty,
         p.name,
         p.ref,
         p.refs,

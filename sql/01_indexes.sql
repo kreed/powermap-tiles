@@ -19,7 +19,6 @@ CREATE TABLE IF NOT EXISTS power_grid_line_split (
     osm_id      bigint NOT NULL,
     part_idx    bigint NOT NULL,
     grid_id     text,
-    grid_ids    text[],
     circuit_ids text,
     circuits    text,
     geom        geometry(LineString, 3857) NOT NULL,
@@ -49,8 +48,8 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit (
     substation_osm_id   bigint,
     bus_index           integer,
     bus_count           integer,
+    voltages            integer[],
     max_voltage         integer,
-    voltage_pretty      text,
     frequency           text,
     is_dc               boolean NOT NULL DEFAULT false,
     length_km           double precision NOT NULL DEFAULT 0.0,
@@ -195,3 +194,7 @@ CREATE INDEX IF NOT EXISTS power_circuit_osm_id_idx
 
 CREATE INDEX IF NOT EXISTS power_circuit_way_ids_idx
     ON power_circuit USING gin (way_ids);
+
+CREATE INDEX IF NOT EXISTS power_circuit_rel_members_idx
+    ON power_circuit USING gin (members jsonb_path_ops)
+    WHERE members @> '[{"type": "r"}]'::jsonb;

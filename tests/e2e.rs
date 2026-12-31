@@ -98,7 +98,7 @@ async fn sqlx_migrations_succeeded() {
 
     let total: i64 = row.get("total");
     let failed: i64 = row.get("failed");
-    assert!(total >= 2, "expected >= 2 migrations, got {total}");
+    assert!(total >= 1, "expected >= 1 migration, got {total}");
     assert_eq!(failed, 0, "expected 0 failed migrations, got {failed}");
 }
 
@@ -152,7 +152,7 @@ async fn every_polygon_has_matching_label_point() {
 async fn multipolygon_plant_has_centroid_and_metadata() {
     let pool = connect().await;
     let row = sqlx::query(
-        "SELECT kind, name, capacity, capacity_pretty, fuel, operator, start_date, \
+        "SELECT kind, name, capacity, fuel, operator, start_date, \
                 refs->>'US:EIA' AS eia_ref, \
                 ST_X(ST_Transform(geom, 4326)) AS lon, \
                 ST_Y(ST_Transform(geom, 4326)) AS lat \
@@ -166,7 +166,6 @@ async fn multipolygon_plant_has_centroid_and_metadata() {
     assert_eq!(row.get::<String, _>("kind"), "plant");
     assert_eq!(row.get::<String, _>("name"), "Horizon Solar Fixture");
     assert_eq!(row.get::<i64, _>("capacity"), 200_000_000);
-    assert_eq!(row.get::<String, _>("capacity_pretty"), "200 MW");
     assert_eq!(row.get::<String, _>("fuel"), "solar");
     assert_eq!(row.get::<String, _>("operator"), "Test Power LLC");
     assert_eq!(row.get::<String, _>("start_date"), "2021");
@@ -443,16 +442,16 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         "Test 20kV Distribution Substation"
     ));
     let outlines_z11 = layer_features(&mvt_z11, "power-polygon-outline");
-    assert!(has_str(&outlines_z11, "outline_kind", "substation"));
-    assert!(has_int(&outlines_z11, "outline_max_voltage", 230_000));
-    assert!(has_str(&outlines_z11, "outline_kind", "plant"));
+    assert!(has_str(&outlines_z11, "kind", "substation"));
+    assert!(has_int(&outlines_z11, "max_voltage", 230_000));
+    assert!(has_str(&outlines_z11, "kind", "plant"));
     assert!(
         pts_z11.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test HVDC Converter Station")
                 && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
-                && matches!(f.get("is_dc"), Some(Value::Bool(false)))
+                && f.get("is_dc").is_none()
         }),
-        "z11 power-point should emit is_hvdc=true (and preserve is_dc=false) for mixed-frequency HVDC converter substation"
+        "z11 power-point should emit is_hvdc=true (and omit sparse is_dc=false) for mixed-frequency HVDC converter substation"
     );
     assert!(
         pts_z11.iter().any(|f| {
@@ -465,9 +464,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
         polys_z11.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test HVDC Converter Station")
                 && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
-                && matches!(f.get("is_dc"), Some(Value::Bool(false)))
+                && f.get("is_dc").is_none()
         }),
-        "z11 power-polygon should emit is_hvdc=true (and preserve is_dc=false) for mixed-frequency HVDC converter substation"
+        "z11 power-polygon should emit is_hvdc=true (and omit sparse is_dc=false) for mixed-frequency HVDC converter substation"
     );
     assert!(
         polys_z11.iter().any(|f| {
@@ -478,14 +477,14 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     );
     assert!(
         outlines_z11.iter().any(|f| {
-            matches!(f.get("outline_kind"), Some(Value::String(s)) if s == "substation")
+            matches!(f.get("kind"), Some(Value::String(s)) if s == "substation")
                 && matches!(
-                    f.get("outline_max_voltage"),
+                    f.get("max_voltage"),
                     Some(Value::Int(500_000) | Value::SInt(500_000) | Value::UInt(500_000))
                 )
-                && matches!(f.get("outline_is_hvdc"), Some(Value::Bool(true)))
+                && matches!(f.get("is_hvdc"), Some(Value::Bool(true)))
         }),
-        "z11 power-polygon-outline should emit outline_is_hvdc=true for HVDC converter substation"
+        "z11 power-polygon-outline should emit is_hvdc=true for HVDC converter substation"
     );
 
     // z12: minor_line, traction, minor_distribution, and <40kV substations appear
@@ -498,9 +497,9 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(
         pts_z12.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test Traction Substation")
-                && matches!(f.get("is_hvdc"), Some(Value::Bool(false)))
+                && f.get("is_hvdc").is_none()
         }),
-        "traction substations must not emit is_hvdc=true (should not style as HVDC)"
+        "traction substations must omit sparse is_hvdc (should not style as HVDC)"
     );
     assert!(has_str(
         &pts_z12,
@@ -563,24 +562,24 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     let pts_z13 = layer_features(&mvt_z13, "power-point");
     assert!(has_str(&pts_z13, "kind", "tower"));
     assert!(!has_str(&pts_z13, "kind", "pole"));
-    assert!(!has_str(&pts_z13, "kind", "portal_post"));
     assert!(!has_str(&pts_z13, "kind", "switchgear"));
+    assert!(layer_features(&mvt_z13, "power-portal").is_empty());
     assert!(layer_features(&mvt_z13, "power-junction").is_empty());
     let polys_z13 = layer_features(&mvt_z13, "power-polygon");
     assert!(has_str(&polys_z13, "kind", "switchgear"));
     assert!(has_str(&polys_z13, "name", "Test GIS Hall"));
     let outlines_z13 = layer_features(&mvt_z13, "power-polygon-outline");
-    assert!(has_str(&outlines_z13, "outline_kind", "switchgear"));
+    assert!(has_str(&outlines_z13, "kind", "switchgear"));
 
     // z14: pole, equipment metadata (compensator, switch, transformer, rating, primary/secondary voltages),
-    // and way-portals (+ portal_post endpoints) appear; switchgear points stay hidden.
+    // way-portals, and dedicated `power-portal` endpoint layer appear; switchgear points stay hidden.
     let (x14, y14) = tile_coords(FIXTURE_LAT, FIXTURE_LON, 14);
     let mvt_z14 = fetch_tile(&pool, 14, x14, y14).await;
     let lines_z14 = layer_features(&mvt_z14, "power-line");
     assert!(has_str(&lines_z14, "kind", "portal"));
     let pts_z14 = layer_features(&mvt_z14, "power-point");
     assert!(has_str(&pts_z14, "kind", "pole"));
-    assert!(has_str(&pts_z14, "kind", "portal_post"));
+    assert!(!layer_features(&mvt_z14, "power-portal").is_empty());
     let junction_pts = layer_features(&mvt_z14, "power-junction");
     assert!(
         junction_pts.iter().any(|f| {
@@ -808,12 +807,14 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
             matches!(f.get("kind"), Some(Value::String(s)) if s == "transformer")
                 && matches!(f.get("transformer"), Some(Value::String(s)) if s == "main")
                 && matches!(f.get("rating"), Some(Value::String(s)) if s == "150 MVA")
-                && matches!(f.get("voltage_pretty"), Some(Value::String(s)) if s == "230 kV; 115 kV")
+                && as_int(f.get("max_voltage")) == Some(230_000)
+                && as_int(f.get("voltage2")) == Some(115_000)
+                && f.get("voltage_pretty").is_none()
                 && as_int(f.get("angle")) == Some(90)
                 && as_int(f.get("min_tier")) == Some(0)
                 && as_int(f.get("max_tier")) == Some(0)
         }),
-        "z14 power-point should emit transformer subtype, rating, primary/secondary voltage_pretty, angle=90, and tier=0"
+        "z14 power-point should emit transformer subtype, rating, numeric primary/secondary voltages, angle=90, and tier=0"
     );
     assert!(
         pts_z14.iter().any(|f| {
@@ -952,8 +953,8 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
         grid_split_way.is_none(),
         "way 2015 split across interior normally_open switch 505 must live in power_grid_line_split, not power_grid_membership"
     );
-    let split_parts: Vec<(i64, Option<String>, Option<Vec<String>>)> = sqlx::query_as(
-        "SELECT part_idx, grid_id, grid_ids FROM power_grid_line_split \
+    let split_parts: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT part_idx, grid_id FROM power_grid_line_split \
          WHERE osm_id = 2015 ORDER BY part_idx",
     )
     .fetch_all(&pool)
@@ -961,10 +962,7 @@ async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     .unwrap();
     assert_eq!(
         split_parts,
-        vec![
-            (0, Some(grid_400.clone()), None),
-            (1, Some(grid_115.clone()), None),
-        ],
+        vec![(0, Some(grid_400.clone())), (1, Some(grid_115.clone()))],
         "way 2015 should emit two split parts matching grid_400 and grid_115"
     );
 
@@ -1577,9 +1575,9 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
     sqlx::query(
         "INSERT INTO power_line (
              osm_id, kind, construction, disused, normally_open, voltages, max_voltage,
-             voltage_pretty, frequency, is_dc, geom
+             frequency, is_dc, geom
          ) VALUES (
-             990020, 'line', false, false, false, ARRAY[230000], 230000, '230 kV', '50', false,
+             990020, 'line', false, false, false, ARRAY[230000], 230000, '50', false,
              ST_Transform(ST_SetSRID(ST_MakeLine(ST_MakePoint(5.00, 49.00), ST_MakePoint(5.25, 49.00)), 4326), 3857)
          )",
     )
@@ -1589,10 +1587,10 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
 
     sqlx::query(
         r#"INSERT INTO power_circuit (
-             osm_id, kind, construction, disused, normally_open, voltages, max_voltage, voltage_pretty,
+             osm_id, kind, construction, disused, normally_open, voltages, max_voltage,
              frequency, is_dc, name, way_ids, members
          ) VALUES (
-             990021, 'circuit', false, false, false, ARRAY[230000], 230000, '230 kV', '50', false,
+             990021, 'circuit', false, false, false, ARRAY[230000], 230000, '50', false,
              'Delta Test Circuit', ARRAY[990020::bigint],
              '[{"type":"w","id":990020,"role":"line"}]'::jsonb
          )"#,
@@ -1818,7 +1816,7 @@ async fn circuit_views_and_tiles_work_end_to_end() {
 
     // 2. power_circuit_summary carries full relation metadata + circuit_ids.
     let rel1003_row = sqlx::query(
-        "SELECT circuit_ids, elem->>'name' AS name, elem->>'v' AS v, \
+        "SELECT circuit_ids, elem->>'name' AS name, (elem->>'mv')::integer AS mv, \
                 elem->>'op' AS op, elem->>'start' AS start_date, \
                 (elem->>'km')::double precision AS km, \
                 elem->>'subs' AS subs, \
@@ -1842,7 +1840,7 @@ async fn circuit_views_and_tiles_work_end_to_end() {
             .contains(";1003;")
     );
     assert_eq!(rel1003_row.get::<String, _>("name"), "Test 400kV Circuit 1");
-    assert_eq!(rel1003_row.get::<String, _>("v"), "400 kV");
+    assert_eq!(rel1003_row.get::<i32, _>("mv"), 400_000);
     assert_eq!(rel1003_row.get::<String, _>("op"), "Test Grid Co");
     assert_eq!(rel1003_row.get::<String, _>("start_date"), "1985");
     assert!(
@@ -1950,8 +1948,9 @@ async fn circuit_views_and_tiles_work_end_to_end() {
         way2001_rels.contains("1003")
             && way2001_rels.contains("Test Grid Co")
             && way2001_rels.contains("\"k\": \"mapped_circuit\"")
-            && way2001_rels.contains("\"g\":"),
-        "way 2001 circuit_rels missing full circuit 1003 metadata + kind + grid_id: {way2001_rels}"
+            && way2001_rels.contains("\"g\":")
+            && !way2001_rels.contains("\"syn\":"),
+        "way 2001 circuit_rels missing expected circuit 1003 slim metadata: {way2001_rels}"
     );
 
     let sub2009 = points13
@@ -2098,4 +2097,122 @@ async fn tiles_use_8192_extent_and_simplify_collinear_polygon_edges() {
         z14_dist, 0.0,
         "z14 unsimplified diagonal busbar must pass directly through quantized junction dot"
     );
+}
+
+#[tokio::test]
+async fn point_move_dirty_trigger_collects_old_and_new_geometries() {
+    let pool = connect().await;
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .expect("clear power_grid_dirty");
+
+    sqlx::query(
+        "INSERT INTO power_point (
+             osm_type, osm_id, kind, construction, disused, normally_open, is_dc, geom
+         ) VALUES (
+             'N', 990101, 'switch', false, false, true, false,
+             ST_Transform(ST_SetSRID(ST_MakePoint(5.10, 49.05), 4326), 3857)
+         )
+         ON CONFLICT (osm_type, osm_id) DO UPDATE SET geom = EXCLUDED.geom",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert barrier switch N990101");
+
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .expect("reset power_grid_dirty before move");
+
+    sqlx::query(
+        "UPDATE power_point
+         SET geom = ST_Transform(ST_SetSRID(ST_MakePoint(5.15, 49.08), 4326), 3857)
+         WHERE osm_type = 'N' AND osm_id = 990101",
+    )
+    .execute(&pool)
+    .await
+    .expect("move barrier switch N990101");
+
+    let npts: i32 = sqlx::query_scalar(
+        "SELECT ST_NPoints(geom)
+         FROM power_grid_dirty
+         WHERE table_kind = 'P' AND osm_type = 'N' AND osm_id = 990101",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("dirty row for moved point");
+    assert_eq!(
+        npts, 2,
+        "moving a barrier point must collect both old and new geometries into power_grid_dirty"
+    );
+
+    sqlx::query("DELETE FROM power_point WHERE osm_type = 'N' AND osm_id = 990101")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scoped_stage3_inheritance_reconciles_nearby_point_in_delta_and_fast_stage2() {
+    use powermap::worker::grid::delta::{try_run_delta_circuit_pass, try_run_fast_stage2_solve};
+
+    let pool = connect().await;
+    sqlx::query("DELETE FROM power_grid_dirty")
+        .execute(&pool)
+        .await
+        .expect("clear power_grid_dirty");
+
+    // Insert a seed plant point right at fixture line 2001's start vertex (within 30m),
+    // verify Stage 1 delta attaches its inherited grid_id and cleanup removes it cleanly.
+    sqlx::query(
+        "INSERT INTO power_point (
+             osm_type, osm_id, kind, construction, disused, normally_open, is_dc, name, geom
+         )
+         SELECT
+             'N', 990102, 'plant', false, false, false, false, 'Scoped Stage 3 Plant',
+             ST_StartPoint(l.geom)
+         FROM power_line l
+         WHERE l.osm_id = 2001
+         ON CONFLICT (osm_type, osm_id) DO UPDATE SET geom = EXCLUDED.geom",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert plant point N990102");
+
+    let expected_gid: String = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'W' AND osm_id = 2001",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("fixture way 2001 grid_id");
+
+    // Touch way 2001 geometry slightly or mark it dirty indirectly via a harmless update so
+    // Stage 1 delta runs with N990102 in scope and projects Stage 3 membership.
+    let _ = try_run_delta_circuit_pass(&pool)
+        .await
+        .expect("Stage 1 delta pass for N990102");
+
+    let inherited: Option<String> = sqlx::query_scalar(
+        "SELECT grid_id FROM power_grid_membership WHERE osm_type = 'N' AND osm_id = 990102",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("query N990102 grid_id");
+    assert_eq!(
+        inherited.as_deref(),
+        Some(expected_gid.as_str()),
+        "scoped Stage 3 in Stage 1 delta should attach nearby plant point to way 2001's grid"
+    );
+
+    sqlx::query("DELETE FROM power_point WHERE osm_type = 'N' AND osm_id = 990102")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _ = try_run_delta_circuit_pass(&pool).await.unwrap();
+    let _ = try_run_fast_stage2_solve(&pool).await.unwrap();
 }

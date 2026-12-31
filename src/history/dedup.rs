@@ -167,6 +167,9 @@ struct VisualSig {
     is_dc: bool,
     construction: bool,
     disused: bool,
+    normally_open: bool,
+    jumper: Option<String>,
+    line_management: Option<String>,
     circuits: Option<String>,
     cables: Option<String>,
     substation: Option<String>,
@@ -197,16 +200,25 @@ impl VisualFeature {
         let is_equip = self.power.kind.is_equipment();
         VisualSig {
             kind: self.power.kind,
-            voltages: if is_line {
-                self.power.voltages.clone()
-            } else if is_equip {
+            voltages: if is_equip {
                 Vec::new()
             } else {
-                self.power.max_voltage.into_iter().collect()
+                self.power.voltages.clone()
             },
             is_dc: !is_equip && self.power.is_dc,
             construction: self.power.construction,
             disused: self.power.disused,
+            normally_open: is_equip && self.power.normally_open,
+            jumper: if is_equip {
+                self.power.jumper.clone()
+            } else {
+                None
+            },
+            line_management: if is_equip {
+                self.power.line_management.clone()
+            } else {
+                None
+            },
             circuits: if is_line {
                 self.power.circuits.clone()
             } else {

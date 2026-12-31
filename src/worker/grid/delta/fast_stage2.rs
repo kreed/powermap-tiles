@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use sqlx::{AssertSqlSafe, PgPool, Row};
+use sqlx::{Acquire, AssertSqlSafe, PgPool, Row};
 use tracing::info;
 
 use super::super::persist::{
     circuit_edges_agg_select_sql, circuit_summary_insert_sql, copy_grid_memberships,
     copy_grid_stats, create_edges_agg_table_sql, create_stats_staging_table_sql,
-    diff_upsert_grid_stats_sql, split_circuits_subquery_sql,
+    diff_upsert_grid_stats_sql, reconcile_scoped_stage3, split_circuits_subquery_sql,
 };
 use super::super::seeds::{GRID_SEEDS, LineFreq, classify_frequency};
 use super::super::solve::{GridMembership, solve_circuit_graph};
@@ -47,7 +47,7 @@ async fn run_fast_stage2_locked(
     let circuit_rows = sqlx::query(
         "SELECT circuit_id, kind, non_bridging, grid_id,
                 substation_osm_type::text AS sub_type, substation_osm_id,
-                max_voltage, frequency, is_dc, length_km, effective_km,
+                max_voltage, voltages, frequency, is_dc, length_km, effective_km,
                 substation_names, bbox
          FROM power_solved_circuit",
     )
@@ -90,7 +90,7 @@ async fn run_fast_stage2_locked(
             bus_index: None,
             bus_count: None,
             max_voltage: r.get("max_voltage"),
-            voltage_pretty: None,
+            voltages: r.get::<Option<Vec<i32>>, _>("voltages").unwrap_or_default(),
             freq,
             frequency_raw: freq_raw,
             length_km: r.get("length_km"),
@@ -417,8 +417,7 @@ async fn run_fast_stage2_locked(
     );
     let upsert_stats = diff_upsert_grid_stats_sql("tmp_fast_stats");
     let commit_sql = format!(
-        "BEGIN;
-         UPDATE power_solved_circuit sc
+        "UPDATE power_solved_circuit sc
          SET grid_id = u.grid_id
          FROM tmp_fast_changed_circuits u
          WHERE sc.circuit_id = u.circuit_id AND sc.grid_id IS DISTINCT FROM u.grid_id;
@@ -491,13 +490,58 @@ async fn run_fast_stage2_locked(
          WHERE sp.osm_id = u.osm_id AND sp.part_idx = u.part_idx;
 
          {upsert_stats};
-         {fast_summary_upsert};
-         COMMIT;"
+         {fast_summary_upsert};"
     );
-    sqlx::raw_sql(AssertSqlSafe(commit_sql))
-        .execute(&mut **conn)
-        .await
-        .context("committing fast Stage 2 circuit-graph solve")?;
+    {
+        let mut tx = conn
+            .begin()
+            .await
+            .context("begin fast Stage 2 circuit-graph solve transaction")?;
+        sqlx::raw_sql(AssertSqlSafe(commit_sql))
+            .execute(&mut *tx)
+            .await
+            .context("committing fast Stage 2 circuit-graph solve")?;
+
+        if !changed_cids.is_empty() || !dropped_ids.is_empty() || !split_way_ids.is_empty() {
+            sqlx::raw_sql(
+                "CREATE TEMP TABLE tmp_fast_s3_ways (osm_id bigint PRIMARY KEY) ON COMMIT DROP;
+                 INSERT INTO tmp_fast_s3_ways (osm_id)
+                 SELECT DISTINCT m.osm_id
+                 FROM tmp_fast_changed_circuits fc
+                 JOIN power_solved_circuit_member m
+                   ON m.circuit_id = fc.circuit_id AND m.member_kind = 'L' AND m.osm_type = 'W'
+                 UNION
+                 SELECT osm_id FROM tmp_fast_dropped_mem WHERE osm_type = 'W'
+                 UNION
+                 SELECT osm_id FROM tmp_fast_split_updates
+                 ON CONFLICT DO NOTHING;
+
+                 CREATE TEMP TABLE tmp_fast_s3_subs (
+                     osm_type char(1) NOT NULL,
+                     osm_id bigint NOT NULL,
+                     PRIMARY KEY (osm_type, osm_id)
+                 ) ON COMMIT DROP;
+                 INSERT INTO tmp_fast_s3_subs (osm_type, osm_id)
+                 SELECT DISTINCT m.osm_type, m.osm_id
+                 FROM tmp_fast_changed_circuits fc
+                 JOIN power_solved_circuit_member m
+                   ON m.circuit_id = fc.circuit_id AND m.member_kind = 'S'
+                 UNION
+                 SELECT osm_type, osm_id
+                 FROM tmp_fast_dropped_mem
+                 WHERE osm_type IN ('W', 'R')
+                 ON CONFLICT DO NOTHING;",
+            )
+            .execute(&mut *tx)
+            .await
+            .context("building scoped Stage 3 focus scope for fast Stage 2")?;
+            reconcile_scoped_stage3(&mut tx, "tmp_fast_s3_ways", "tmp_fast_s3_subs", None).await?;
+        }
+
+        tx.commit()
+            .await
+            .context("committing fast Stage 2 circuit-graph solve")?;
+    }
     let commit_ms = t_commit.elapsed().as_millis() as u64;
 
     sqlx::raw_sql(DROP_FAST_STAGE2_TEMP_TABLES_SQL)

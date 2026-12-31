@@ -2,10 +2,11 @@
 -- osm2pgsql mutations on power_line, power_point, power_polygon, and power_circuit
 -- for real-time Stage 1 circuit delta passes and fast Stage 2 grid updates.
 -- Idempotent: safe to re-run on worker startup.
+-- squawk-ignore-file ban-char-field
 
 CREATE TABLE IF NOT EXISTS power_grid_dirty (
-    table_kind  text        NOT NULL, -- 'L' (line), 'P' (point), 'G' (polygon), 'C' (circuit)
-    osm_type    text        NOT NULL, -- 'N', 'W', 'R'
+    table_kind  char(1)     NOT NULL, -- 'L' (line), 'P' (point), 'G' (polygon), 'C' (circuit)
+    osm_type    char(1)     NOT NULL, -- 'N', 'W', 'R'
     osm_id      bigint      NOT NULL,
     geom        geometry(Geometry, 3857),
     way_ids     bigint[],
@@ -141,7 +142,7 @@ BEGIN
     INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
     SELECT 'P', r.osm_type, r.osm_id, ST_Collect(r.geom), now()
     FROM changed_rows r
-    WHERE r.kind IN ('converter', 'transformer', 'switch', 'compensator')
+    WHERE r.kind IN ('converter', 'transformer', 'switch', 'compensator', 'substation', 'plant')
        OR (r.osm_type = 'N' AND lower(trim(COALESCE(r.jumper, ''))) = 'no')
        OR (
             r.osm_type = 'N'
@@ -168,12 +169,22 @@ BEGIN
     END IF;
 
     INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
-    SELECT 'P', n.osm_type, n.osm_id, ST_Collect(n.geom), now()
+    SELECT
+        'P',
+        n.osm_type,
+        n.osm_id,
+        ST_Collect(
+            CASE
+                WHEN ST_OrderingEquals(n.geom, o.geom) THEN n.geom
+                ELSE ST_Collect(o.geom, n.geom)
+            END
+        ),
+        now()
     FROM new_rows n
     JOIN old_rows o ON o.osm_type = n.osm_type AND o.osm_id = n.osm_id
     WHERE (
-            n.kind IN ('converter', 'transformer', 'switch', 'compensator')
-            OR o.kind IN ('converter', 'transformer', 'switch', 'compensator')
+            n.kind IN ('converter', 'transformer', 'switch', 'compensator', 'substation', 'plant')
+            OR o.kind IN ('converter', 'transformer', 'switch', 'compensator', 'substation', 'plant')
             OR (n.osm_type = 'N' AND lower(trim(COALESCE(n.jumper, ''))) = 'no')
             OR (o.osm_type = 'N' AND lower(trim(COALESCE(o.jumper, ''))) = 'no')
             OR (
@@ -217,7 +228,7 @@ BEGIN
     INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
     SELECT 'G', r.osm_type, r.osm_id, ST_Collect(r.geom), now()
     FROM changed_rows r
-    WHERE r.kind = 'substation'
+    WHERE r.kind IN ('substation', 'plant')
     GROUP BY r.osm_type, r.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
@@ -251,7 +262,7 @@ BEGIN
         now()
     FROM new_rows n
     JOIN old_rows o ON o.osm_type = n.osm_type AND o.osm_id = n.osm_id
-    WHERE (n.kind = 'substation' OR o.kind = 'substation')
+    WHERE (n.kind IN ('substation', 'plant') OR o.kind IN ('substation', 'plant'))
       AND (
             n.kind IS DISTINCT FROM o.kind
             OR n.substation IS DISTINCT FROM o.substation
@@ -348,7 +359,7 @@ BEGIN
        OR n.disused IS DISTINCT FROM o.disused
        OR n.normally_open IS DISTINCT FROM o.normally_open
        OR n.max_voltage IS DISTINCT FROM o.max_voltage
-       OR n.voltage_pretty IS DISTINCT FROM o.voltage_pretty
+       OR n.voltages IS DISTINCT FROM o.voltages
        OR n.frequency IS DISTINCT FROM o.frequency
        OR n.is_dc IS DISTINCT FROM o.is_dc
        OR n.cables IS DISTINCT FROM o.cables

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sqlx::migrate::Migrator;
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
@@ -45,6 +46,80 @@ pub async fn ensure_postgis(pool: &PgPool) -> Result<()> {
         .await
         .context("failed to ensure postgis extension")?;
     Ok(())
+}
+
+/// Session-level PostgreSQL advisory lock guard tying the lock lifetime to an
+/// acquired pooled connection.
+pub struct SessionAdvisoryLock {
+    conn: PoolConnection<sqlx::Postgres>,
+    key: i64,
+    label: &'static str,
+}
+
+impl SessionAdvisoryLock {
+    /// Attempt a non-blocking acquire via `pg_try_advisory_lock`.
+    pub async fn try_acquire(pool: &PgPool, key: i64, label: &'static str) -> Result<Option<Self>> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .with_context(|| format!("acquiring connection for {label} advisory lock"))?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *conn)
+            .await
+            .with_context(|| format!("acquiring {label} advisory lock"))?;
+        if locked {
+            Ok(Some(Self { conn, key, label }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Blocking acquire via fast-path `pg_try_advisory_lock` followed by `pg_advisory_lock`.
+    pub async fn acquire(pool: &PgPool, key: i64, label: &'static str) -> Result<Self> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .with_context(|| format!("acquiring connection for {label} advisory lock"))?;
+        let immediate: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *conn)
+            .await
+            .with_context(|| format!("trying {label} advisory lock"))?;
+        if !immediate {
+            info!(
+                lock = label,
+                "waiting for active run to release advisory lock"
+            );
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(key)
+                .execute(&mut *conn)
+                .await
+                .with_context(|| format!("waiting for {label} advisory lock"))?;
+        }
+        Ok(Self { conn, key, label })
+    }
+
+    pub fn conn_mut(&mut self) -> &mut PoolConnection<sqlx::Postgres> {
+        &mut self.conn
+    }
+
+    /// Release the advisory lock explicitly, closing the connection if unlock
+    /// fails so PostgreSQL releases it server-side.
+    pub async fn release(mut self) {
+        if let Err(err) = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(self.key)
+            .execute(&mut *self.conn)
+            .await
+        {
+            warn!(
+                %err,
+                lock = self.label,
+                "failed to release advisory lock; closing connection"
+            );
+            let _ = self.conn.close().await;
+        }
+    }
 }
 
 pub async fn is_import_completed(pool: &PgPool) -> Result<bool> {

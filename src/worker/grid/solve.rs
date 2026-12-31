@@ -813,7 +813,7 @@ pub fn project_child_memberships(
 
 #[cfg(test)]
 mod tests {
-    use super::super::circuits::{format_voltage_pretty, solve_circuits};
+    use super::super::circuits::solve_circuits;
     use super::super::seeds::{GRID_SEEDS, LineFreq};
     use super::*;
 
@@ -829,7 +829,6 @@ mod tests {
             osm_id,
             voltages: max_voltage.into_iter().collect(),
             max_voltage,
-            voltage_pretty: max_voltage.map(format_voltage_pretty),
             freq,
             frequency_raw: match freq {
                 LineFreq::Hz50 => Some("50".to_owned()),
@@ -859,7 +858,7 @@ mod tests {
             osm_id,
             name: Some(format!("Sub {osm_id}")),
             max_voltage: None,
-            voltage_pretty: None,
+            voltages: Vec::new(),
             lat: 30.65,
             lon: -97.70,
             bbox: [-97.71, 30.64, -97.69, 30.66],
@@ -882,7 +881,7 @@ mod tests {
             osm_id,
             non_bridging_reason: non_bridging.then_some(NonBridgingReason::TaggedOpen),
             max_voltage,
-            voltage_pretty: max_voltage.map(format_voltage_pretty),
+            voltages: max_voltage.into_iter().collect(),
             freq,
             frequency_raw: None,
             way_ids: way_ids.to_vec(),
@@ -1765,7 +1764,7 @@ mod tests {
             bus_index: None,
             bus_count: None,
             max_voltage: Some(345_000),
-            voltage_pretty: Some("345 kV".to_owned()),
+            voltages: vec![345_000],
             freq: LineFreq::Hz60,
             frequency_raw: Some("60".to_owned()),
             length_km: 500.0,

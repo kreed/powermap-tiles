@@ -10,16 +10,17 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sqlx::PgPool;
-use tracing::{info, warn};
+use tracing::info;
 
+use super::db::SessionAdvisoryLock;
 pub use seeds::{GRID_SEEDS, GRID_SOLVE_ADVISORY_LOCK_KEY, GridSeed, LineFreq, classify_frequency};
 pub use solve::{
     GraphSolveOutput, GridMembership, GridRunSummary, GridStatRow, LineSplitPart, Stage2Output,
     project_child_memberships, solve_circuit_graph, solve_grids_from_circuits,
 };
 
-/// Acquire the global grid-solver PostgreSQL advisory lock, run `f`, roll back
-/// on error, and cleanly release the lock (closing the connection if unlock fails).
+/// Acquire the global grid-solver PostgreSQL advisory lock, run `f`, and cleanly
+/// release the lock (closing the connection if unlock fails).
 pub(crate) async fn with_grid_advisory_lock<T, F>(
     pool: &PgPool,
     label: &str,
@@ -32,36 +33,18 @@ where
         Box<dyn std::future::Future<Output = Result<T>> + Send + 'c>,
     >,
 {
-    let mut conn = pool
-        .acquire()
-        .await
-        .with_context(|| format!("acquiring connection for {label}"))?;
-
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
-        .fetch_one(&mut *conn)
-        .await
-        .with_context(|| format!("acquiring grid solver advisory lock for {label}"))?;
-    if !locked {
+    let Some(mut lock) =
+        SessionAdvisoryLock::try_acquire(pool, GRID_SOLVE_ADVISORY_LOCK_KEY, "grid solver").await?
+    else {
         info!(
             pass = label,
             "another grid solver pass holds the advisory lock; skipping"
         );
         return Ok(None);
-    }
+    };
 
-    let result = f(&mut conn).await;
-    if result.is_err() {
-        let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
-    }
-    if let Err(err) = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(GRID_SOLVE_ADVISORY_LOCK_KEY)
-        .execute(&mut *conn)
-        .await
-    {
-        warn!(%err, pass = label, "failed to release grid solver advisory lock; closing connection");
-        let _ = conn.close().await;
-    }
+    let result = f(lock.conn_mut()).await;
+    lock.release().await;
     result.map(Some)
 }
 
@@ -113,7 +96,6 @@ async fn compute_and_store_grids_locked(
     let counts = persist::stage_and_commit_full_solve(
         conn,
         &solve_started_at,
-        graph.has_slim_ways,
         &graph.lines,
         &circuit_out,
         &stage2,

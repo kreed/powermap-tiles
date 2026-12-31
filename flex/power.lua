@@ -17,9 +17,8 @@ local power_line = osm2pgsql.define_table({
         { column = 'disused',        type = 'bool', not_null = true },
         { column = 'normally_open',  type = 'bool', not_null = true },
         { column = 'transmission_system', type = 'text' },
-        { column = 'voltages',       sql_type = 'int4[]', not_null = true },
+        { column = 'voltages',       sql_type = 'int4[]' },
         { column = 'max_voltage',    type = 'int4' },
-        { column = 'voltage_pretty', type = 'text' },
         { column = 'frequency',      type = 'text' },
         { column = 'is_dc',          type = 'bool', not_null = true },
         { column = 'cables',         type = 'text' },
@@ -53,13 +52,12 @@ local power_point = osm2pgsql.define_table({
         { column = 'normally_open',   type = 'bool', not_null = true },
         { column = 'jumper',          type = 'text' },
         { column = 'line_management', type = 'text' },
+        { column = 'voltages',        sql_type = 'int4[]' },
         { column = 'max_voltage',     type = 'int4' },
-        { column = 'voltage_pretty',  type = 'text' },
         { column = 'frequency',       type = 'text' },
         { column = 'is_dc',           type = 'bool', not_null = true },
         { column = 'fuel',            type = 'text' },
         { column = 'capacity',        type = 'int8' },
-        { column = 'capacity_pretty', type = 'text' },
         { column = 'name',            type = 'text' },
         { column = 'ref',             type = 'text' },
         { column = 'refs',            type = 'jsonb' },
@@ -94,9 +92,8 @@ local power_circuit = osm2pgsql.define_table({
         { column = 'construction',        type = 'bool', not_null = true },
         { column = 'disused',             type = 'bool', not_null = true },
         { column = 'normally_open',       type = 'bool', not_null = true },
-        { column = 'voltages',            sql_type = 'int4[]', not_null = true },
+        { column = 'voltages',            sql_type = 'int4[]' },
         { column = 'max_voltage',         type = 'int4' },
-        { column = 'voltage_pretty',      type = 'text' },
         { column = 'frequency',           type = 'text' },
         { column = 'is_dc',               type = 'bool', not_null = true },
         { column = 'cables',              type = 'text' },
@@ -215,18 +212,9 @@ local function resolve_power(tags)
     return kind, construction, disused
 end
 
-local function format_single_voltage(volts)
-    if volts >= 1000 then
-        local kv = volts / 1000.0
-        local formatted = string.format('%.1f', kv):gsub('%.0$', '')
-        return formatted .. ' kV'
-    end
-    return tostring(volts) .. ' V'
-end
-
-local function parse_voltages(raw, with_pg)
+local function parse_voltages(raw)
     if not raw then
-        return nil, nil, with_pg and '{}' or nil
+        return nil, nil
     end
 
     local seen = {}
@@ -246,40 +234,17 @@ local function parse_voltages(raw, with_pg)
     end
 
     if #list == 0 then
-        return nil, nil, with_pg and '{}' or nil
+        return nil, nil
     end
 
     table.sort(list, function(a, b) return a > b end)
 
-    local pg_parts = with_pg and {} or nil
-    local pretty_parts = {}
+    local pg_parts = {}
     for i = 1, #list do
-        if pg_parts then
-            pg_parts[i] = tostring(list[i])
-        end
-        pretty_parts[i] = format_single_voltage(list[i])
+        pg_parts[i] = tostring(list[i])
     end
 
-    return list[1],
-        table.concat(pretty_parts, '; '),
-        pg_parts and ('{' .. table.concat(pg_parts, ',') .. '}') or nil
-end
-
-local function format_capacity(watts)
-    if not watts then
-        return nil
-    end
-    if watts >= 1000000000 then
-        local gw = string.format('%.2f', watts / 1000000000.0):gsub('0+$', ''):gsub('%.$', '')
-        return gw .. ' GW'
-    elseif watts >= 1000000 then
-        local mw = string.format('%.2f', watts / 1000000.0):gsub('0+$', ''):gsub('%.$', '')
-        return mw .. ' MW'
-    elseif watts >= 1000 then
-        local kw = string.format('%.1f', watts / 1000.0):gsub('%.0$', '')
-        return kw .. ' kW'
-    end
-    return tostring(watts) .. ' W'
+    return list[1], '{' .. table.concat(pg_parts, ',') .. '}'
 end
 
 local function parse_capacity(tags)
@@ -287,17 +252,17 @@ local function parse_capacity(tags)
         or tags['generator:output:electricity']
         or tags.capacity
     if not raw then
-        return nil, nil
+        return nil
     end
 
     local num, unit = raw:match('^%s*([0-9]+%.?[0-9]*)%s*([gGmMkK]?[wW])%s*$')
     if not num then
-        return nil, nil
+        return nil
     end
 
     local value = tonumber(num)
     if not value or value <= 0 then
-        return nil, nil
+        return nil
     end
 
     local mult = 1.0
@@ -312,10 +277,9 @@ local function parse_capacity(tags)
 
     local watts = value * mult
     if not (watts > 0 and watts < 9e18) then
-        return nil, nil
+        return nil
     end
-    watts = math.floor(watts)
-    return watts, format_capacity(watts)
+    return math.floor(watts)
 end
 
 local FUEL_ALIASES = {
@@ -413,7 +377,7 @@ local function parse_point_voltages(tags)
     if #parts == 0 then
         return nil, nil
     end
-    return parse_voltages(table.concat(parts, ';'), false)
+    return parse_voltages(table.concat(parts, ';'))
 end
 
 local function common_metadata(row, tags)
@@ -430,8 +394,8 @@ local function common_metadata(row, tags)
 end
 
 local function build_point_row(kind, construction, disused, tags, geom)
-    local max_voltage, voltage_pretty = parse_point_voltages(tags)
-    local capacity, capacity_pretty = parse_capacity(tags)
+    local max_voltage, voltages_pg = parse_point_voltages(tags)
+    local capacity = parse_capacity(tags)
     local frequency = trim(tags.frequency)
 
     return common_metadata({
@@ -449,13 +413,12 @@ local function build_point_row(kind, construction, disused, tags, geom)
         normally_open = (trim(tags.normally_open) == 'yes'),
         jumper = trim(tags.jumper),
         line_management = trim(tags.line_management),
+        voltages = voltages_pg,
         max_voltage = max_voltage,
-        voltage_pretty = voltage_pretty,
         frequency = frequency,
         is_dc = (kind ~= 'portal' and frequency == '0'),
         fuel = parse_fuel(tags),
         capacity = capacity,
-        capacity_pretty = capacity_pretty,
         geom = geom,
     }, tags)
 end
@@ -527,7 +490,7 @@ function osm2pgsql.process_way(object)
     end
 
     if LINE_KINDS[kind] then
-        local max_voltage, voltage_pretty, voltages_pg = parse_voltages(object.tags.voltage, true)
+        local max_voltage, voltages_pg = parse_voltages(object.tags.voltage)
 
         local frequency = trim(object.tags.frequency)
         power_line:insert(common_metadata({
@@ -541,7 +504,6 @@ function osm2pgsql.process_way(object)
             transmission_system = trim(object.tags.transmission_system),
             voltages = voltages_pg,
             max_voltage = max_voltage,
-            voltage_pretty = voltage_pretty,
             frequency = frequency,
             is_dc = (kind ~= 'portal' and frequency == '0'),
             cables = trim(object.tags.cables),
@@ -575,7 +537,7 @@ end
 function osm2pgsql.process_relation(object)
     local circuit_kind, circuit_construction, circuit_disused = resolve_circuit(object.tags)
     if circuit_kind then
-        local max_voltage, voltage_pretty, voltages_pg = parse_voltages(object.tags.voltage, true)
+        local max_voltage, voltages_pg = parse_voltages(object.tags.voltage)
         local frequency = trim(object.tags.frequency)
         local way_id_parts = {}
         local members = {}
@@ -598,7 +560,6 @@ function osm2pgsql.process_relation(object)
             normally_open = (trim(object.tags.normally_open) == 'yes'),
             voltages = voltages_pg,
             max_voltage = max_voltage,
-            voltage_pretty = voltage_pretty,
             frequency = frequency,
             is_dc = (frequency == '0'),
             cables = trim(object.tags.cables),

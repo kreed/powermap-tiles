@@ -11,15 +11,15 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir src \
     && echo "" > src/lib.rs \
     && echo "fn main() {}" > src/main.rs \
-    && cargo build --release --bin powermap \
+    && cargo build --release --bin powermap-worker \
     && rm -rf src /usr/local/cargo/registry/cache \
-       target/release/powermap target/release/libpowermap* \
+       target/release/powermap-worker target/release/libpowermap* \
        target/release/deps/powermap* target/release/deps/libpowermap* \
        target/release/.fingerprint/powermap-*
 COPY build.rs ./
 COPY migrations ./migrations
 COPY src ./src
-RUN cargo build --release --bin powermap
+RUN cargo build --release --bin powermap-worker
 
 FROM debian:trixie-slim AS osm2pgsql-builder
 ARG OSM2PGSQL_VERSION
@@ -71,7 +71,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY --from=osm2pgsql-builder /usr/local/bin/osm2pgsql /usr/local/bin/osm2pgsql
 COPY --from=osm2pgsql-builder /usr/local/bin/osm2pgsql-replication /usr/local/bin/osm2pgsql-replication
-COPY --from=rust-builder /src/target/release/powermap /usr/local/bin/powermap-worker
+COPY --from=rust-builder /src/target/release/powermap-worker /usr/local/bin/powermap-worker
 COPY flex/ /app/flex/
 COPY sql/ /app/sql/
 
