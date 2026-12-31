@@ -78,7 +78,7 @@ BEGIN
         FROM power_line l
         WHERE z <= 11
           AND l.geom && bounds
-          AND l.kind IN ('line', 'cable')
+          AND l.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
           AND (l.max_voltage >= 40000 OR l.is_dc)
         UNION ALL
         -- z12-z14: matches power_line_geom_idx (way portals only at z14+)

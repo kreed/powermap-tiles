@@ -20,8 +20,7 @@ const SUB_WIDE_TOL_M: f64 = 30.0;
 const DETAILED_HULL_BUFFER_M: f64 = 10.0;
 
 /// Active (non-disused, non-construction) `power_line` predicate on table alias `l`.
-pub(crate) const ACTIVE_LINE_PRED: &str =
-    "l.kind IN ('line', 'cable') AND NOT l.disused AND NOT l.construction";
+pub(crate) const ACTIVE_LINE_PRED: &str = "l.kind IN ('line', 'minor_line', 'cable', 'minor_cable') AND NOT l.disused AND NOT l.construction";
 
 /// Switchable transmission-system predicate on table alias `l`.
 pub(crate) const SWITCHABLE_PRED: &str =
@@ -916,7 +915,19 @@ async fn fetch_lines(
     };
 
     let sql = format!(
-        "WITH candidate_lines AS (
+        "WITH detailed_sub_covered_ids AS (
+             SELECT DISTINCT l.osm_id
+             FROM tmp_substation_class f
+             JOIN power_line l
+               ON {ACTIVE_LINE_PRED}
+              AND NOT l.is_dc
+              AND (l.max_voltage IS NULL OR l.max_voltage < $1)
+              AND COALESCE(l.line_subtype, '') NOT IN ('busbar', 'bay')
+              AND ST_Covers(f.geom, l.geom)
+             {way_scope_join}
+             WHERE f.detail = 'detailed' AND f.role <> 'transition'
+         ),
+         candidate_lines AS (
              SELECT
                  l.osm_id, l.voltages, l.max_voltage, l.voltage_pretty, l.frequency,
                  l.is_dc, l.normally_open, ({SWITCHABLE_PRED}) AS is_switchable,
@@ -930,6 +941,14 @@ async fn fetch_lines(
                    OR (NOT l.is_dc AND COALESCE(l.line_subtype, '') IN ('busbar', 'bay'))
                    OR (l.is_dc AND mcw.is_dc IS TRUE)
                )
+             UNION ALL
+             SELECT
+                 l.osm_id, l.voltages, l.max_voltage, l.voltage_pretty, l.frequency,
+                 l.is_dc, l.normally_open, ({SWITCHABLE_PRED}) AS is_switchable,
+                 l.line_subtype, l.geom, mcw.is_dc AS mapped_is_dc
+             FROM detailed_sub_covered_ids dsl
+             JOIN power_line l ON l.osm_id = dsl.osm_id
+             LEFT JOIN tmp_mapped_circuit_ways mcw ON mcw.osm_id = l.osm_id
          ),
          filtered_lines AS (
              SELECT
@@ -975,7 +994,7 @@ async fn fetch_lines(
              ) cs ON true
              WHERE (
                  l.max_voltage >= $1
-                 OR (NOT l.is_dc AND COALESCE(l.line_subtype, '') IN ('busbar', 'bay') AND fs.sub_id IS NOT NULL)
+                 OR (NOT l.is_dc AND fs.sub_id IS NOT NULL)
                  OR (l.is_dc AND l.mapped_is_dc IS TRUE)
              )
                AND (

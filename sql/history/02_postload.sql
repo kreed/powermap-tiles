@@ -62,7 +62,7 @@ WHERE p.kind IN ('substation', 'plant', 'generator', 'switchgear')
 -- Spatial indexes matching power_history_tile's zoom-tiered queries
 CREATE INDEX power_line_history_next_40kv_idx
     ON power_line_history_next USING gist (geom)
-    WHERE kind IN ('line', 'cable')
+    WHERE kind IN ('line', 'minor_line', 'cable', 'minor_cable')
       AND (max_voltage >= 40000 OR is_dc);
 
 CREATE INDEX power_line_history_next_geom_idx
@@ -121,7 +121,7 @@ WITH merged AS (
         l.vt,
         (ST_Dump(ST_LineMerge(ST_Collect(l.geom)))).geom AS geom
     FROM power_line_history_next l
-    WHERE l.kind IN ('line', 'cable')
+    WHERE l.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
       AND (l.max_voltage >= 40000 OR l.is_dc)
       AND NOT l.disused
     GROUP BY

@@ -1,6 +1,5 @@
 /// Minimum transmission voltage (Volts) for edges in the core synchronous
-/// Union-Find graph — matches the 40 kV `line` / `minor_line` threshold in
-/// `flex/power.lua` and `power_line_40kv_idx`. Keeping <40 kV and untagged
+/// Union-Find graph — matches `power_line_40kv_idx`. Keeping <40 kV and untagged
 /// external lines in the non-bridging secondary pass avoids distribution
 /// feeders bridging distinct interconnections.
 pub(crate) const CORE_MIN_VOLTAGE: i32 = 40_000;

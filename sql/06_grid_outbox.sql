@@ -25,10 +25,21 @@ BEGIN
     INSERT INTO power_grid_dirty (table_kind, osm_type, osm_id, geom, dirty_at)
     SELECT 'L', 'W', r.osm_id, ST_Collect(r.geom), now()
     FROM changed_rows r
-    WHERE (r.kind IN ('line', 'cable') AND (r.max_voltage >= 40000 OR r.is_dc))
+    WHERE (r.kind IN ('line', 'minor_line', 'cable', 'minor_cable') AND (r.max_voltage >= 40000 OR r.is_dc))
        OR COALESCE(r.line_subtype, '') IN ('busbar', 'bay')
        OR r.normally_open
        OR lower(trim(COALESCE(r.transmission_system, ''))) = 'switchable'
+       OR (
+            r.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
+            AND NOT r.is_dc
+            AND EXISTS (
+                SELECT 1 FROM power_polygon s
+                WHERE s.kind = 'substation'
+                  AND NOT s.disused AND NOT s.construction
+                  AND s.geom && r.geom
+                  AND ST_Covers(s.geom, r.geom)
+            )
+          )
     GROUP BY r.osm_id
     ON CONFLICT (table_kind, osm_type, osm_id)
     DO UPDATE SET
@@ -63,14 +74,36 @@ BEGIN
     FROM new_rows n
     JOIN old_rows o ON o.osm_id = n.osm_id
     WHERE (
-            (n.kind IN ('line', 'cable') AND (n.max_voltage >= 40000 OR n.is_dc))
+            (n.kind IN ('line', 'minor_line', 'cable', 'minor_cable') AND (n.max_voltage >= 40000 OR n.is_dc))
             OR COALESCE(n.line_subtype, '') IN ('busbar', 'bay')
             OR n.normally_open
             OR lower(trim(COALESCE(n.transmission_system, ''))) = 'switchable'
-            OR (o.kind IN ('line', 'cable') AND (o.max_voltage >= 40000 OR o.is_dc))
+            OR (
+                n.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
+                AND NOT n.is_dc
+                AND EXISTS (
+                    SELECT 1 FROM power_polygon s
+                    WHERE s.kind = 'substation'
+                      AND NOT s.disused AND NOT s.construction
+                      AND s.geom && n.geom
+                      AND ST_Covers(s.geom, n.geom)
+                )
+            )
+            OR (o.kind IN ('line', 'minor_line', 'cable', 'minor_cable') AND (o.max_voltage >= 40000 OR o.is_dc))
             OR COALESCE(o.line_subtype, '') IN ('busbar', 'bay')
             OR o.normally_open
             OR lower(trim(COALESCE(o.transmission_system, ''))) = 'switchable'
+            OR (
+                o.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
+                AND NOT o.is_dc
+                AND EXISTS (
+                    SELECT 1 FROM power_polygon s
+                    WHERE s.kind = 'substation'
+                      AND NOT s.disused AND NOT s.construction
+                      AND s.geom && o.geom
+                      AND ST_Covers(s.geom, o.geom)
+                )
+            )
           )
       AND (
             n.kind IS DISTINCT FROM o.kind
