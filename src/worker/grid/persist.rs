@@ -326,6 +326,28 @@ pub(crate) fn circuit_edges_agg_select_sql(
                      'lk', d.link_kind,
                      'n', CASE WHEN d.link_count > 1 THEN d.link_count END,
                      'it', NULLIF(d.is_intertie, false),
+                     'ur', CASE
+                         WHEN spc.osm_id IS NOT NULL
+                          AND nsc.substation_osm_id IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM jsonb_array_elements(COALESCE(spc.members, '[]'::jsonb)) AS rm
+                              WHERE rm->>'type' = lower(btrim(nsc.substation_osm_type::text))
+                                AND (rm->>'id')::bigint = nsc.substation_osm_id
+                                AND COALESCE(lower(trim(rm->>'role')), '') NOT IN ('historic', 'disused', 'abandoned', 'proposed', 'construction')
+                          )
+                             THEN true
+                         WHEN ssc.substation_osm_id IS NOT NULL
+                          AND npc.osm_id IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM jsonb_array_elements(COALESCE(npc.members, '[]'::jsonb)) AS rm
+                              WHERE rm->>'type' = lower(btrim(ssc.substation_osm_type::text))
+                                AND (rm->>'id')::bigint = ssc.substation_osm_id
+                                AND COALESCE(lower(trim(rm->>'role')), '') NOT IN ('historic', 'disused', 'abandoned', 'proposed', 'construction')
+                          )
+                             THEN true
+                     END,
                      'vt', NULLIF(btrim(d.via_osm_type::text), ''),
                      'vid', NULLIF(d.via_osm_id, 0),
                      'pts', d.pts,
@@ -338,6 +360,8 @@ pub(crate) fn circuit_edges_agg_select_sql(
                      END
                  )) AS edge_obj
              FROM circuit_edges_dedup d
+             JOIN {circuit_table} ssc ON ssc.circuit_id = d.circuit_id
+             LEFT JOIN power_circuit spc ON NOT ssc.is_synthetic AND spc.osm_id = ssc.circuit_id
              JOIN {circuit_table} nsc ON nsc.circuit_id = d.peer_id
              LEFT JOIN power_circuit npc ON NOT nsc.is_synthetic AND npc.osm_id = nsc.circuit_id
          )
@@ -1427,11 +1451,25 @@ pub(crate) fn circuit_summary_insert_sql(
                  wl.osm_id,
                  ';' || string_agg(ai.circuit_id::text, ';' ORDER BY ai.circuit_id) || ';' AS circuit_ids,
                  '[' || string_agg(
-                     ai.info_text, ','
+                     CASE
+                         WHEN wpc.osm_id IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM jsonb_array_elements(COALESCE(wpc.members, '[]'::jsonb)) AS rm
+                              WHERE rm->>'type' = lower(btrim(wl.osm_type::text))
+                                AND (rm->>'id')::bigint = wl.osm_id
+                                AND COALESCE(lower(trim(rm->>'role')), '') NOT IN ('historic', 'disused', 'abandoned', 'proposed', 'construction')
+                          )
+                         THEN left(ai.info_text, length(ai.info_text) - 1) || ',\"ur\":true}}'
+                         ELSE ai.info_text
+                     END,
+                     ','
                      ORDER BY ai.max_voltage DESC NULLS LAST, (ai.circuit_id < 0) ASC, ai.name NULLS LAST, ai.circuit_id
                  ) || ']' AS circuits
              FROM whole_links wl
              JOIN all_info ai ON ai.circuit_id = wl.circuit_id
+             LEFT JOIN power_circuit wpc
+               ON wl.member_kind = 'S' AND wl.circuit_id > 0 AND wpc.osm_id = wl.circuit_id
              GROUP BY wl.member_kind, wl.osm_type, wl.osm_id
          )
          INSERT INTO {target_table} (member_kind, osm_type, osm_id, circuit_ids, circuits, content_hash)
@@ -1716,5 +1754,10 @@ mod tests {
         );
         assert!(summary.contains("'nb', NULLIF(c.normally_open, false)"));
         assert!(!summary.contains("'open', NULLIF(c.normally_open, false)"));
+        assert!(summary.contains(r#","ur":true}"#));
+
+        let edges_sql =
+            circuit_edges_agg_select_sql("power_solved_circuit", "power_solved_circuit_edge", None);
+        assert!(edges_sql.contains("'ur', CASE"));
     }
 }
