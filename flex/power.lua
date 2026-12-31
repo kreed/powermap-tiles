@@ -528,15 +528,6 @@ function osm2pgsql.process_way(object)
 
     if LINE_KINDS[kind] then
         local max_voltage, voltage_pretty, voltages_pg = parse_voltages(object.tags.voltage, true)
-        if kind == 'line' and max_voltage and max_voltage < 40000 then
-            kind = 'minor_line'
-        elseif kind == 'cable' and max_voltage and max_voltage < 40000 then
-            kind = 'minor_cable'
-        elseif kind == 'minor_line' and max_voltage and max_voltage >= 40000 then
-            kind = 'line'
-        elseif kind == 'minor_cable' and max_voltage and max_voltage >= 40000 then
-            kind = 'cable'
-        end
 
         local frequency = trim(object.tags.frequency)
         power_line:insert(common_metadata({

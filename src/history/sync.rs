@@ -170,7 +170,7 @@ const POLYGON_VISUAL_CHANGED_EXPR: &str = "(
 /// Wrapped in `COALESCE(..., false)` so `RETURNING` decoded into `bool` never sees SQL `NULL`.
 fn line_lowzoom_eligible(prefix: &str) -> String {
     format!(
-        "COALESCE({prefix}kind IN ('line', 'cable') \
+        "COALESCE({prefix}kind IN ('line', 'minor_line', 'cable', 'minor_cable') \
          AND ({prefix}max_voltage >= 40000 OR {prefix}is_dc) \
          AND NOT {prefix}disused, false)"
     )

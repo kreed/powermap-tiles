@@ -32,7 +32,7 @@ WITH line_parts AS (
         ON g.osm_type = 'W' AND g.osm_id = l.osm_id AND sp.osm_id IS NULL
     LEFT JOIN power_circuit_summary cs
         ON cs.member_kind = 'L' AND cs.osm_type = 'W' AND cs.osm_id = l.osm_id AND sp.osm_id IS NULL
-    WHERE l.kind IN ('line', 'cable')
+    WHERE l.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
       AND (l.max_voltage >= 40000 OR l.is_dc)
       AND NOT l.disused
 ),

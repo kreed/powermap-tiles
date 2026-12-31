@@ -120,11 +120,11 @@ CREATE TABLE IF NOT EXISTS power_circuit_summary (
 -- Partial GiST indexes matching Martin's zoom-tiered queries
 CREATE INDEX IF NOT EXISTS power_line_40kv_idx
     ON power_line USING gist (geom)
-    WHERE kind IN ('line', 'cable') AND (max_voltage >= 40000 OR is_dc);
+    WHERE kind IN ('line', 'minor_line', 'cable', 'minor_cable') AND (max_voltage >= 40000 OR is_dc);
 
 CREATE INDEX IF NOT EXISTS power_line_busbar_bay_idx
     ON power_line USING gist (geom)
-    WHERE kind IN ('line', 'cable')
+    WHERE kind IN ('line', 'minor_line', 'cable', 'minor_cable')
       AND NOT is_dc AND NOT disused AND NOT construction
       AND COALESCE(line_subtype, '') IN ('busbar', 'bay');
 

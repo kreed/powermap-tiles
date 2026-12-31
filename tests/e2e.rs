@@ -368,16 +368,16 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
     assert!(
         lines_z8.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test 69kV Promoted Minor Line")
-                && matches!(f.get("kind"), Some(Value::String(s)) if s == "line")
+                && matches!(f.get("kind"), Some(Value::String(s)) if s == "minor_line")
         }),
-        "z8 should emit >=40kV minor_line promoted to kind=line"
+        "z8 should emit >=40kV minor_line with raw kind=minor_line"
     );
     assert!(
         lines_z8.iter().any(|f| {
             matches!(f.get("name"), Some(Value::String(s)) if s == "Test 66kV Promoted Minor Cable")
-                && matches!(f.get("kind"), Some(Value::String(s)) if s == "cable")
+                && matches!(f.get("kind"), Some(Value::String(s)) if s == "minor_cable")
         }),
-        "z8 should emit >=40kV minor_cable promoted to kind=cable"
+        "z8 should emit >=40kV minor_cable with raw kind=minor_cable"
     );
     assert!(!has_str(&lines_z8, "name", "Test 20kV Minor Line"));
     let pts_z8 = layer_features(&mvt_z8, "power-point");
@@ -1531,15 +1531,15 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
         .await
         .expect("clear power_grid_dirty");
 
-    // 1. Trigger noise rejection: <40 kV line, minor_line, plain tower, and pure power_line.name
-    //    metadata update must not enqueue into power_grid_dirty.
+    // 1. Trigger noise rejection: <40 kV line/minor_line outside substations, plain tower, and
+    //    pure power_line.name metadata update must not enqueue into power_grid_dirty.
     sqlx::query(
         "INSERT INTO power_line (
              osm_id, kind, construction, disused, normally_open, voltages, max_voltage, is_dc, geom
          ) VALUES
              (990001, 'line', false, false, false, ARRAY[20000], 20000, false,
               ST_Transform(ST_SetSRID(ST_MakeLine(ST_MakePoint(5.50, 49.10), ST_MakePoint(5.55, 49.10)), 4326), 3857)),
-             (990002, 'minor_line', false, false, false, ARRAY[110000], 110000, false,
+             (990002, 'minor_line', false, false, false, ARRAY[20000], 20000, false,
               ST_Transform(ST_SetSRID(ST_MakeLine(ST_MakePoint(5.50, 49.12), ST_MakePoint(5.55, 49.12)), 4326), 3857))",
     )
     .execute(&pool)
