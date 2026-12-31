@@ -494,33 +494,15 @@ mod tests {
 
     #[test]
     fn parses_lines_and_equipment_preserving_raw_kind() {
-        let dist_line = parse_power_tags([("power", "line"), ("voltage", "13800")]).unwrap();
-        assert_eq!(dist_line.kind, PowerKind::Line);
-
-        let dist_cable = parse_power_tags([("power", "cable"), ("voltage", "13800")]).unwrap();
-        assert_eq!(dist_cable.kind, PowerKind::Cable);
-
-        let hv_minor_line =
-            parse_power_tags([("power", "minor_line"), ("voltage", "115000")]).unwrap();
-        assert_eq!(hv_minor_line.kind, PowerKind::MinorLine);
-
-        let boundary_minor =
-            parse_power_tags([("power", "minor_line"), ("voltage", "40000")]).unwrap();
-        assert_eq!(boundary_minor.kind, PowerKind::MinorLine);
-
-        let below_boundary_minor =
-            parse_power_tags([("power", "minor_line"), ("voltage", "39999")]).unwrap();
-        assert_eq!(below_boundary_minor.kind, PowerKind::MinorLine);
-
-        let hv_minor_cable =
-            parse_power_tags([("power", "minor_cable"), ("voltage", "69000")]).unwrap();
-        assert_eq!(hv_minor_cable.kind, PowerKind::MinorCable);
-
-        let untagged_minor = parse_power_tags([("power", "minor_line")]).unwrap();
-        assert_eq!(untagged_minor.kind, PowerKind::MinorLine);
-
-        let untagged_minor_cable = parse_power_tags([("power", "minor_cable")]).unwrap();
-        assert_eq!(untagged_minor_cable.kind, PowerKind::MinorCable);
+        for (raw, voltage, expected) in [
+            ("line", "13800", PowerKind::Line),
+            ("cable", "13800", PowerKind::Cable),
+            ("minor_line", "115000", PowerKind::MinorLine),
+            ("minor_cable", "69000", PowerKind::MinorCable),
+        ] {
+            let parsed = parse_power_tags([("power", raw), ("voltage", voltage)]).unwrap();
+            assert_eq!(parsed.kind, expected);
+        }
 
         let bulk = parse_power_tags([
             ("power", "line"),

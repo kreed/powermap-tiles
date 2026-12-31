@@ -1531,7 +1531,7 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
         .await
         .expect("clear power_grid_dirty");
 
-    // 1. Trigger noise rejection: <40 kV line/minor_line outside substations, plain tower, and
+    // 1. Trigger noise rejection: <40 kV or untagged lines outside substations, plain tower, and
     //    pure power_line.name metadata update must not enqueue into power_grid_dirty.
     sqlx::query(
         "INSERT INTO power_line (
@@ -1539,7 +1539,7 @@ async fn delta_circuit_pass_fast_stage2_and_advisory_lock() {
          ) VALUES
              (990001, 'line', false, false, false, ARRAY[20000], 20000, false,
               ST_Transform(ST_SetSRID(ST_MakeLine(ST_MakePoint(5.50, 49.10), ST_MakePoint(5.55, 49.10)), 4326), 3857)),
-             (990002, 'minor_line', false, false, false, ARRAY[20000], 20000, false,
+             (990002, 'minor_line', false, false, false, ARRAY[]::int4[], NULL, false,
               ST_Transform(ST_SetSRID(ST_MakeLine(ST_MakePoint(5.50, 49.12), ST_MakePoint(5.55, 49.12)), 4326), 3857))",
     )
     .execute(&pool)
