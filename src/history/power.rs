@@ -60,6 +60,15 @@ impl PowerKind {
         )
     }
 
+    /// Equipment sometimes mapped as a closed-way / multipolygon footprint and
+    /// reduced to a label point in `power_point` without a polygon row.
+    pub fn is_footprint_point_kind(self) -> bool {
+        matches!(
+            self,
+            Self::Converter | Self::Compensator | Self::Transformer
+        )
+    }
+
     pub fn is_equipment(self) -> bool {
         matches!(
             self,
@@ -136,18 +145,6 @@ impl ParsedPower {
     /// Whether a closed way or multipolygon relation belongs in `power_polygon_history`.
     pub fn include_in_history_polygons(&self) -> bool {
         self.kind.is_area_kind()
-    }
-
-    /// Whether a closed way or multipolygon relation emits an area or label point
-    /// (mirrors `is_area_or_point_feature` in `flex/power.lua`).
-    pub fn is_area_or_point_feature(&self) -> bool {
-        self.kind.is_area_kind()
-            || matches!(self.kind, PowerKind::Converter | PowerKind::Compensator)
-            || (self.kind == PowerKind::Transformer
-                && self
-                    .transformer
-                    .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("variable_frequency")))
     }
 }
 

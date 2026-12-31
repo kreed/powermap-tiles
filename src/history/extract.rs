@@ -398,7 +398,7 @@ impl<WL: Write, WP: Write, WG: Write> Extractor<WL, WP, WG> {
                             power: p.clone(),
                             geom: Geom::LineString(pts),
                         })
-                    } else if p.is_area_or_point_feature() {
+                    } else if p.kind.is_area_kind() || p.kind.is_footprint_point_kind() {
                         let is_closed = v.refs.len() >= 4 && v.refs.first() == v.refs.last();
                         if !is_closed || pts.len() < 4 {
                             return None;
@@ -500,7 +500,9 @@ impl<WL: Write, WP: Write, WG: Write> Extractor<WL, WP, WG> {
                 v.power.as_ref().and_then(|p| {
                     let rel_type = v.rel_type.as_deref()?;
                     match rel_type {
-                        "multipolygon" if p.is_area_or_point_feature() => {
+                        "multipolygon"
+                            if p.kind.is_area_kind() || p.kind.is_footprint_point_kind() =>
+                        {
                             let emit_point = p.include_in_history_points();
                             let emit_polygon = p.include_in_history_polygons();
                             if !emit_point && !emit_polygon {
