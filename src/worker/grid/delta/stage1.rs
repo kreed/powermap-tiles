@@ -183,8 +183,15 @@ async fn expand_delta_scope(
           AND (
               (l.kind IN ('line', 'minor_line', 'cable', 'minor_cable') AND (l.max_voltage >= (SELECT min_v FROM tmp_delta_params) OR l.is_dc))
               OR COALESCE(l.line_subtype, '') IN ('busbar', 'bay')
-              OR (d.table_kind = 'G' AND l.kind IN ('line', 'minor_line', 'cable', 'minor_cable') AND NOT l.is_dc AND ST_Covers(d.geom, l.geom))
           )
+         UNION
+         SELECT l.osm_id
+         FROM tmp_delta_dirty d
+         JOIN power_line l
+           ON d.table_kind = 'G' AND d.geom IS NOT NULL
+          AND l.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
+          AND NOT l.disused AND NOT l.construction AND NOT l.is_dc
+          AND l.geom && d.geom AND ST_Covers(d.geom, l.geom)
          ON CONFLICT DO NOTHING;
 
          CREATE TEMP TABLE tmp_delta_seed_subs (
@@ -272,15 +279,6 @@ async fn expand_delta_scope(
                       (l2.kind IN ('line', 'minor_line', 'cable', 'minor_cable') AND NOT l2.disused AND NOT l2.construction
                        AND (l2.max_voltage >= $1 OR l2.is_dc))
                       OR COALESCE(l2.line_subtype, '') IN ('busbar', 'bay')
-                      OR (
-                          l2.kind IN ('line', 'minor_line', 'cable', 'minor_cable')
-                          AND NOT l2.disused AND NOT l2.construction AND NOT l2.is_dc
-                          AND EXISTS (
-                              SELECT 1 FROM power_polygon sp
-                              WHERE sp.kind = 'substation' AND NOT sp.disused AND NOT sp.construction
-                                AND sp.geom && l2.geom AND ST_Covers(sp.geom, l2.geom)
-                          )
-                      )
                   )
                   AND NOT EXISTS (
                       SELECT 1 FROM tmp_delta_owned_ways ex WHERE ex.osm_id = l2.osm_id
