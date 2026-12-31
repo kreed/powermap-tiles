@@ -288,9 +288,10 @@ async fn materialize_mapped_circuit_ways(
 }
 
 /// Exact barrier + crossing point predicate matching the partial GiST index
-/// `power_point_barriers_idx` (`0036_create_power_point_barriers_idx.sql`).
+/// `power_point_barriers_idx` (`0044_create_power_point_barriers_v2_idx.sql`).
 const BARRIER_POINT_PREDICATE: &str = "\
     p.kind = 'converter' \
+    OR (p.kind = 'transformer' AND lower(trim(COALESCE(p.transformer, ''))) = 'variable_frequency') \
     OR (p.osm_type = 'N' AND ((p.normally_open AND p.kind = 'switch') \
         OR lower(trim(COALESCE(p.jumper, ''))) = 'no')) \
     OR ( \
@@ -330,13 +331,16 @@ async fn materialize_barriers(
              p.osm_id,
              p.kind,
              CASE
-                 WHEN p.kind = 'converter' THEN 'converter'
+                 WHEN p.kind = 'converter'
+                   OR (p.kind = 'transformer' AND lower(trim(COALESCE(p.transformer, ''))) = 'variable_frequency')
+                     THEN 'converter'
                  WHEN p.osm_type = 'N' AND p.normally_open AND p.kind = 'switch' THEN 'switch'
                  WHEN p.osm_type = 'N' AND lower(trim(COALESCE(p.jumper, ''))) = 'no' THEN 'jumper_no'
                  ELSE NULL
              END AS barrier_kind,
              (
                  p.kind = 'converter'
+                 OR (p.kind = 'transformer' AND lower(trim(COALESCE(p.transformer, ''))) = 'variable_frequency')
                  OR (p.osm_type = 'N' AND ((p.normally_open AND p.kind = 'switch')
                      OR lower(trim(COALESCE(p.jumper, ''))) = 'no'))
              ) AS is_barrier,
@@ -360,12 +364,12 @@ async fn materialize_barriers(
             "CREATE TEMP TABLE tmp_conv_barrier_nodes AS
              SELECT c.osm_id AS nid, c.geom
              FROM tmp_barrier_pts c
-             WHERE c.kind = 'converter' AND c.osm_type = 'N'
+             WHERE c.barrier_kind = 'converter' AND c.osm_type = 'N'
              UNION
              SELECT unnest(w.nodes) AS nid, c.geom
              FROM tmp_barrier_pts c
              JOIN planet_osm_ways w ON w.id = c.osm_id
-             WHERE c.kind = 'converter' AND c.osm_type = 'W';
+             WHERE c.barrier_kind = 'converter' AND c.osm_type = 'W';
              CREATE INDEX ON tmp_conv_barrier_nodes USING gist (geom);
              ANALYZE tmp_conv_barrier_nodes;",
         )
@@ -643,17 +647,23 @@ async fn materialize_substation_classification(
                      ELSE NULL
                  END AS note,
                  CASE
+                     WHEN NOT sr.is_transition
+                      AND d.can_be_detailed
+                      AND (sr.has_internal_wiring OR sr.has_barriers)
+                      AND sr.inner_way_ids IS NOT NULL
+                         THEN sr.inner_way_ids
                      WHEN sr.is_transition OR sr.is_explicit_converter OR sr.is_inferred_converter
                          THEN sr.wide_way_ids
-                     WHEN (sr.has_internal_wiring OR sr.has_barriers) AND sr.inner_way_ids IS NOT NULL
-                         THEN sr.inner_way_ids
                      ELSE sr.std_way_ids
                  END AS way_ids,
                  CASE
+                     WHEN NOT sr.is_transition
+                      AND d.can_be_detailed
+                      AND (sr.has_internal_wiring OR sr.has_barriers)
+                      AND sr.inner_way_ids IS NOT NULL
+                         THEN sr.inner_way_is_start
                      WHEN sr.is_transition OR sr.is_explicit_converter OR sr.is_inferred_converter
                          THEN sr.wide_way_is_start
-                     WHEN (sr.has_internal_wiring OR sr.has_barriers) AND sr.inner_way_ids IS NOT NULL
-                         THEN sr.inner_way_is_start
                      ELSE sr.std_way_is_start
                  END AS way_is_start
              FROM sub_resolved sr

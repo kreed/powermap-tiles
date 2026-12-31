@@ -128,6 +128,9 @@ local AREA_KINDS = {
     switchgear = true,
     plant = true,
     generator = true,
+    converter = true,
+    compensator = true,
+    transformer = true,
 }
 
 -- Substations are intentionally omitted from POINT_KINDS so only closed ways,
@@ -204,11 +207,6 @@ local function resolve_power(tags)
         kind, construction, disused = normalize_kind(tags['construction:power']), true, false
     elseif tags['disused:power'] then
         kind, construction, disused = normalize_kind(tags['disused:power']), false, true
-    end
-
-    -- Variable-frequency transformers (VFTs) are asynchronous grid ties just like HVDC converters.
-    if kind == 'transformer' and trim(tags.transformer) == 'variable_frequency' then
-        kind = 'converter'
     end
 
     if not kind then
@@ -466,16 +464,14 @@ local function insert_area(kind, construction, disused, tags, geom)
     if not geom or geom:is_null() then
         return
     end
-    if AREA_KINDS[kind] then
-        power_polygon:insert({
-            kind = kind,
-            substation = trim(tags.substation),
-            fuel = parse_fuel(tags),
-            construction = construction,
-            disused = disused,
-            geom = geom,
-        })
-    end
+    power_polygon:insert({
+        kind = kind,
+        substation = trim(tags.substation),
+        fuel = parse_fuel(tags),
+        construction = construction,
+        disused = disused,
+        geom = geom,
+    })
     local label_pt = label_point_for_area(geom)
     if label_pt then
         power_point:insert(build_point_row(kind, construction, disused, tags, label_pt))
@@ -564,7 +560,7 @@ function osm2pgsql.process_way(object)
         return
     end
 
-    if object.is_closed and (AREA_KINDS[kind] or kind == 'converter' or kind == 'compensator') then
+    if object.is_closed and AREA_KINDS[kind] then
         if is_non_electric(kind, object.tags) then
             return
         end
@@ -628,7 +624,7 @@ function osm2pgsql.process_relation(object)
         return
     end
 
-    if rel_type == 'multipolygon' and (AREA_KINDS[kind] or kind == 'converter' or kind == 'compensator') then
+    if rel_type == 'multipolygon' and AREA_KINDS[kind] then
         insert_area(kind, construction, disused, object.tags, object:as_multipolygon())
     elseif rel_type == 'site' and SITE_KINDS[kind] then
         local gc = object:as_geometrycollection()

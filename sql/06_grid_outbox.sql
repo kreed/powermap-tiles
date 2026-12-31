@@ -154,6 +154,7 @@ BEGIN
           )
       AND (
             n.kind IS DISTINCT FROM o.kind
+            OR n.transformer IS DISTINCT FROM o.transformer
             OR n.normally_open IS DISTINCT FROM o.normally_open
             OR n.jumper IS DISTINCT FROM o.jumper
             OR n.line_management IS DISTINCT FROM o.line_management

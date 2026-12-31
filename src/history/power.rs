@@ -56,7 +56,13 @@ impl PowerKind {
     pub fn is_area_kind(self) -> bool {
         matches!(
             self,
-            Self::Substation | Self::Switchgear | Self::Plant | Self::Generator
+            Self::Substation
+                | Self::Switchgear
+                | Self::Plant
+                | Self::Generator
+                | Self::Converter
+                | Self::Compensator
+                | Self::Transformer
         )
     }
 
@@ -419,10 +425,6 @@ where
         None => return None,
     };
 
-    if kind == PowerKind::Transformer && trim_non_empty(transformer) == Some("variable_frequency") {
-        kind = PowerKind::Converter;
-    }
-
     // Exclude non-electric plants/generators (heating, biogas-only, etc.)
     if kind == PowerKind::Generator && gen_output == Some("no") {
         return None;
@@ -555,7 +557,8 @@ mod tests {
             let parsed = parse_power_tags([("power", eq)]).unwrap();
             assert!(parsed.kind.is_equipment());
             assert!(parsed.include_in_history_points());
-            assert!(!parsed.include_in_history_polygons());
+            let expects_polygon = matches!(eq, "transformer" | "compensator" | "converter");
+            assert_eq!(parsed.include_in_history_polygons(), expects_polygon);
         }
 
         let vft = parse_power_tags([
@@ -563,7 +566,8 @@ mod tests {
             ("transformer", "variable_frequency"),
         ])
         .unwrap();
-        assert_eq!(vft.kind, PowerKind::Converter);
+        assert_eq!(vft.kind, PowerKind::Transformer);
+        assert_eq!(vft.transformer.as_deref(), Some("variable_frequency"));
 
         let comp = parse_power_tags([
             ("power", "compensator"),

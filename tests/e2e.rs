@@ -851,15 +851,19 @@ async fn power_tile_zoom_tiers_and_lowzoom_to_raw_continuity() {
 async fn synchronous_grids_populate_ac_lines_and_exclude_hvdc() {
     let pool = connect().await;
 
-    let vft_kind: Option<String> =
-        sqlx::query_scalar("SELECT kind FROM power_point WHERE osm_type = 'N' AND osm_id = 503")
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
+    let vft: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind, transformer FROM power_point WHERE osm_type = 'N' AND osm_id = 503",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
     assert_eq!(
-        vft_kind.as_deref(),
-        Some("converter"),
-        "transformer=variable_frequency must be normalized to converter"
+        vft,
+        Some((
+            "transformer".to_owned(),
+            Some("variable_frequency".to_owned())
+        )),
+        "transformer=variable_frequency must preserve raw transformer tags instead of mutating to converter"
     );
 
     let grid_400: Option<String> = sqlx::query_scalar(

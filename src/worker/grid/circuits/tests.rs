@@ -956,3 +956,62 @@ fn endpoint_substation_names_include_placeholder_only_for_multi_substation_circu
         s(&["Alpha", "Beta", "3 unnamed substations"])
     );
 }
+
+#[test]
+fn pass5_never_attaches_neighbor_substation_internal_path_as_member() {
+    // Statcom substation (W100) owns internal busbar way 10. Nearby yard (W200)
+    // owns internal busbar way 20, and way 10 also appears in W200.way_ends
+    // (simulating a wide spatial buffer catching an adjacent yard's busbar).
+    let mut w10 = make_line(10, Some(138_000), &[1, 2]);
+    w10.in_substation = Some(('W', 100));
+    let mut w20 = make_line(20, Some(138_000), &[3, 4]);
+    w20.in_substation = Some(('W', 200));
+
+    let subs = vec![
+        SubstationInput {
+            osm_type: 'W',
+            osm_id: 100,
+            name: Some("Statcom Yard".to_owned()),
+            max_voltage: Some(138_000),
+            voltage_pretty: Some("138 kV".to_owned()),
+            lat: 27.5687,
+            lon: -99.5086,
+            bbox: [-99.509, 27.568, -99.508, 27.569],
+            role: SubstationRole::Standard,
+            detail: SubstationDetail::Detailed,
+            note: Some(SubstationSolverNote::InternalWiring),
+            way_ends: vec![(10, Some(true))],
+        },
+        SubstationInput {
+            osm_type: 'W',
+            osm_id: 200,
+            name: Some("VFT South Yard".to_owned()),
+            max_voltage: Some(138_000),
+            voltage_pretty: Some("138 kV".to_owned()),
+            lat: 27.5698,
+            lon: -99.5095,
+            bbox: [-99.510, 27.569, -99.509, 27.571],
+            role: SubstationRole::Converter,
+            detail: SubstationDetail::Detailed,
+            note: Some(SubstationSolverNote::InternalWiringWithBarriers),
+            way_ends: vec![(20, Some(true)), (10, Some(true))],
+        },
+    ];
+
+    let out = solve_circuits(&[w10, w20], &HashMap::new(), &HashSet::new(), &subs, &[]);
+    let statcom_bus = out
+        .circuits
+        .iter()
+        .find(|c| c.substation_osm_id == Some(100))
+        .expect("Statcom internal path");
+    let vft_members: Vec<i64> = out
+        .members
+        .iter()
+        .filter(|m| m.member_kind == 'S' && m.osm_id == 200)
+        .map(|m| m.circuit_id)
+        .collect();
+    assert!(
+        !vft_members.contains(&statcom_bus.circuit_id),
+        "VFT South Yard must not attach Statcom's internal path as an 'S' member"
+    );
+}
