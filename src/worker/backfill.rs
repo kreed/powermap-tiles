@@ -1,6 +1,5 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -331,7 +330,12 @@ async fn fetch_overpass_xml(overpass_url: &str, query: &str, timeout_secs: u32) 
     String::from_utf8(output.stdout).context("Overpass API returned non-UTF-8 response")
 }
 
-async fn read_local_osm_xml(file: &Path, tags: &[String], exact_tags: bool) -> Result<String> {
+async fn read_local_osm_xml(
+    file: &Path,
+    tags: &[String],
+    exact_tags: bool,
+    work_dir: &Path,
+) -> Result<String> {
     let is_plain_xml = file.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
         let l = n.to_ascii_lowercase();
         l.ends_with(".osm") || l.ends_with(".xml")
@@ -356,42 +360,32 @@ async fn read_local_osm_xml(file: &Path, tags: &[String], exact_tags: bool) -> R
                 ?post_filters,
                 "filtering local OSM file via two-stage osmium tags-filter"
             );
-            let mut child1 = Command::new("osmium")
-                .args(["tags-filter", "--no-progress", "-f", "pbf", "-o", "-"])
-                .arg(file)
-                .args(&pre_filters)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("failed to spawn stage-1 osmium")?;
-            let stage1_stdout: Stdio = child1
-                .stdout
-                .take()
-                .context("missing stage-1 osmium stdout")?
-                .try_into()
-                .context("converting stage-1 osmium stdout pipe")?;
-            let child2 = Command::new("osmium")
+            tokio::fs::create_dir_all(work_dir).await?;
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let stage1_pbf = work_dir.join(format!(
+                "backfill-stage1-{}-{nonce}.osm.pbf",
+                std::process::id()
+            ));
+            let out1 = Command::new("osmium")
                 .args([
                     "tags-filter",
                     "--no-progress",
-                    "-F",
-                    "pbf",
+                    "--overwrite",
                     "-f",
-                    "osm",
+                    "pbf",
                     "-o",
-                    "-",
-                    "-",
                 ])
-                .args(&post_filters)
-                .stdin(stage1_stdout)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("failed to spawn stage-2 osmium")?;
-            let (out1, out2) =
-                tokio::try_join!(child1.wait_with_output(), child2.wait_with_output())
-                    .context("waiting for two-stage osmium filter")?;
+                .arg(&stage1_pbf)
+                .arg(file)
+                .args(&pre_filters)
+                .output()
+                .await
+                .context("failed to spawn stage-1 osmium")?;
             if !out1.status.success() {
+                let _ = tokio::fs::remove_file(&stage1_pbf).await;
                 bail!(
                     "osmium stage-1 failed on {} with {}: {}",
                     file.display(),
@@ -399,6 +393,14 @@ async fn read_local_osm_xml(file: &Path, tags: &[String], exact_tags: bool) -> R
                     String::from_utf8_lossy(&out1.stderr).trim()
                 );
             }
+            let out2 = Command::new("osmium")
+                .args(["tags-filter", "--no-progress", "-f", "osm", "-o", "-"])
+                .arg(&stage1_pbf)
+                .args(&post_filters)
+                .output()
+                .await;
+            let _ = tokio::fs::remove_file(&stage1_pbf).await;
+            let out2 = out2.context("failed to spawn stage-2 osmium")?;
             if !out2.status.success() {
                 bail!(
                     "osmium stage-2 failed on {} with {}: {}",
@@ -449,7 +451,7 @@ pub async fn run_backfill(pool: Option<&PgPool>, opts: &BackfillOpts) -> Result<
         (file.clone(), true, OscSummary::default())
     } else {
         let xml = if let Some(file) = &opts.file {
-            read_local_osm_xml(file, &opts.tags, opts.exact_tags).await?
+            read_local_osm_xml(file, &opts.tags, opts.exact_tags, &opts.work_dir).await?
         } else {
             let query = match &opts.overpass {
                 Some(raw) => {
