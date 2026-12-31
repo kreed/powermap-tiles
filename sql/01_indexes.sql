@@ -161,6 +161,7 @@ CREATE INDEX IF NOT EXISTS power_point_geom_idx
 CREATE INDEX IF NOT EXISTS power_point_barriers_idx
     ON power_point USING gist (geom)
     WHERE kind = 'converter'
+       OR (kind = 'transformer' AND lower(trim(COALESCE(transformer, ''))) = 'variable_frequency')
        OR (osm_type = 'N' AND ((normally_open AND kind = 'switch') OR lower(trim(COALESCE(jumper, ''))) = 'no'))
        OR (
            osm_type = 'N'

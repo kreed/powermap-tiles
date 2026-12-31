@@ -867,6 +867,13 @@ impl Stage1Ctx<'_> {
                 if let Some(&li) = self.way_to_idx.get(&wid) {
                     let end_nids = way_end_nodes(&self.lines[li].nodes, is_start);
                     for cid in self.circuits_at_way_end(li, is_start) {
+                        if self.circuit_id_to_idx.get(&cid).is_some_and(|&ci| {
+                            let c = &self.circuits[ci];
+                            c.kind.is_internal_path()
+                                && c.substation_osm_type.zip(c.substation_osm_id) != Some(sub_key)
+                        }) {
+                            continue;
+                        }
                         incident_cids.push(cid);
                         if !end_nids.is_empty() {
                             cid_to_end_nodes

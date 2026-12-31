@@ -206,11 +206,6 @@ local function resolve_power(tags)
         kind, construction, disused = normalize_kind(tags['disused:power']), false, true
     end
 
-    -- Variable-frequency transformers (VFTs) are asynchronous grid ties just like HVDC converters.
-    if kind == 'transformer' and trim(tags.transformer) == 'variable_frequency' then
-        kind = 'converter'
-    end
-
     if not kind then
         return nil, false, false
     end
@@ -462,6 +457,13 @@ local function build_point_row(kind, construction, disused, tags, geom)
     }, tags)
 end
 
+local function is_area_or_point_feature(kind, tags)
+    return AREA_KINDS[kind]
+        or kind == 'converter'
+        or kind == 'compensator'
+        or (kind == 'transformer' and string.lower(trim(tags.transformer) or '') == 'variable_frequency')
+end
+
 local function insert_area(kind, construction, disused, tags, geom)
     if not geom or geom:is_null() then
         return
@@ -564,7 +566,7 @@ function osm2pgsql.process_way(object)
         return
     end
 
-    if object.is_closed and (AREA_KINDS[kind] or kind == 'converter' or kind == 'compensator') then
+    if object.is_closed and is_area_or_point_feature(kind, object.tags) then
         if is_non_electric(kind, object.tags) then
             return
         end
@@ -628,7 +630,7 @@ function osm2pgsql.process_relation(object)
         return
     end
 
-    if rel_type == 'multipolygon' and (AREA_KINDS[kind] or kind == 'converter' or kind == 'compensator') then
+    if rel_type == 'multipolygon' and is_area_or_point_feature(kind, object.tags) then
         insert_area(kind, construction, disused, object.tags, object:as_multipolygon())
     elseif rel_type == 'site' and SITE_KINDS[kind] then
         local gc = object:as_geometrycollection()

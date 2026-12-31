@@ -137,6 +137,18 @@ impl ParsedPower {
     pub fn include_in_history_polygons(&self) -> bool {
         self.kind.is_area_kind()
     }
+
+    /// Whether a closed way or multipolygon relation emits an area or label point
+    /// (mirrors `is_area_or_point_feature` in `flex/power.lua`).
+    pub fn is_area_or_point_feature(&self) -> bool {
+        self.kind.is_area_kind()
+            || matches!(self.kind, PowerKind::Converter | PowerKind::Compensator)
+            || (self.kind == PowerKind::Transformer
+                && self
+                    .transformer
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("variable_frequency")))
+    }
 }
 
 fn trim_non_empty(s: Option<&str>) -> Option<&str> {
@@ -419,10 +431,6 @@ where
         None => return None,
     };
 
-    if kind == PowerKind::Transformer && trim_non_empty(transformer) == Some("variable_frequency") {
-        kind = PowerKind::Converter;
-    }
-
     // Exclude non-electric plants/generators (heating, biogas-only, etc.)
     if kind == PowerKind::Generator && gen_output == Some("no") {
         return None;
@@ -563,7 +571,8 @@ mod tests {
             ("transformer", "variable_frequency"),
         ])
         .unwrap();
-        assert_eq!(vft.kind, PowerKind::Converter);
+        assert_eq!(vft.kind, PowerKind::Transformer);
+        assert_eq!(vft.transformer.as_deref(), Some("variable_frequency"));
 
         let comp = parse_power_tags([
             ("power", "compensator"),
