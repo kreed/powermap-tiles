@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tracing::{info, warn};
 
 use super::extract::{ExtractOpts, run_extract};
@@ -22,9 +22,10 @@ pub const OSMIUM_TAG_FILTERS: &[&str] = &[
     "nwr/power=substation,sub_station,station,switchgear,plant,generator,compensator,converter,transformer,construction,disused",
     "nwr/construction:power=substation,sub_station,station,switchgear,plant,generator,compensator,converter,transformer",
     "nwr/disused:power=substation,sub_station,station,switchgear,plant,generator,compensator,converter,transformer",
-    "n/power=tower,pole,portal,switch",
-    "n/construction:power=tower,pole,portal,switch",
-    "n/disused:power=tower,pole,portal,switch",
+    "n/power=tower,pole,portal,switch,connection,tap,insulator",
+    "n/construction:power=tower,pole,portal,switch,connection,tap,insulator",
+    "n/disused:power=tower,pole,portal,switch,connection,tap,insulator",
+    "n/jumper=no",
 ];
 
 #[derive(Debug, Clone)]
@@ -42,10 +43,7 @@ fn run_command(mut cmd: Command, label: &str) -> Result<()> {
     let status = cmd
         .status()
         .with_context(|| format!("failed to spawn `{label}` (is it installed and on PATH?)"))?;
-    if !status.success() {
-        bail!("`{label}` exited with {status}");
-    }
-    Ok(())
+    crate::check_exit_status(label, status)
 }
 
 /// Stage 1: pre-filter a full OSM history file down to power infrastructure objects

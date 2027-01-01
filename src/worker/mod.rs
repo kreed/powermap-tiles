@@ -3,6 +3,7 @@ pub(crate) mod db;
 pub mod grid;
 mod metrics;
 pub mod query;
+pub mod reconcile;
 pub(crate) mod replication;
 pub mod status;
 
@@ -35,7 +36,7 @@ pub struct Cli {
 #[derive(Args, Debug)]
 pub struct CliArgs {
     /// PostgreSQL connection URI (required for all commands except `history extract` and `ctl backfill --dry-run`)
-    #[arg(long, global = true, env = "DATABASE_URL")]
+    #[arg(long, global = true, env = "DATABASE_URL", hide_env_values = true)]
     pub database_url: Option<String>,
 
     /// Path to osm2pgsql Flex Lua script
@@ -407,9 +408,16 @@ async fn run_bootstrap(
     disable_replication: bool,
 ) -> Result<()> {
     if db::is_bootstrapped(client).await? {
-        info!("completed bootstrap marker detected; skipping bootstrap");
+        info!("completed bootstrap marker detected; reconciling migrations and declarative schema");
         db::apply_migrations(client).await?;
-        db::apply_sql_dir(client, sql_dir).await?;
+        let report = reconcile::reconcile_declarative_schema(client, sql_dir).await?;
+        info!(
+            solver_reset = report.solver_reset,
+            matviews_rebuilt = report.matviews_rebuilt.len(),
+            indexes_rebuilt = report.indexes_rebuilt.len(),
+            indexes_dropped = report.indexes_dropped.len(),
+            "declarative schema reconciliation complete"
+        );
         return Ok(());
     }
 
@@ -493,8 +501,9 @@ async fn run_bootstrap(
     if should_delete && let Some(pbf) = effective_pbf {
         let _ = tokio::fs::remove_file(&pbf).await;
     }
-    db::apply_migrations(client).await?;
+    db::stamp_migrations_at_head(client).await?;
     db::apply_sql_dir(client, sql_dir).await?;
+    reconcile::record_declarative_fingerprints(client, sql_dir).await?;
     db::mark_bootstrapped(client).await?;
     Ok(())
 }

@@ -5,7 +5,6 @@ fn make_line(osm_id: i64, max_voltage: Option<i32>, nodes: &[i64]) -> LineInput 
         osm_id,
         voltages: max_voltage.into_iter().collect(),
         max_voltage,
-        voltage_pretty: max_voltage.map(format_voltage_pretty),
         freq: LineFreq::Hz60,
         frequency_raw: Some("60".to_owned()),
         non_bridging_reason: None,
@@ -24,7 +23,7 @@ fn make_mapped(osm_id: i64, max_voltage: Option<i32>, way_ids: Vec<i64>) -> Mapp
         osm_id,
         non_bridging_reason: None,
         max_voltage,
-        voltage_pretty: max_voltage.map(format_voltage_pretty),
+        voltages: max_voltage.into_iter().collect(),
         freq: LineFreq::Hz60,
         frequency_raw: Some("60".to_owned()),
         way_ids,
@@ -147,7 +146,7 @@ fn mapped_circuit_without_relation_voltage_takes_max_across_member_ways() {
     let out = solve_circuits(&lines, &HashMap::new(), &HashSet::new(), &[], &mapped);
     let c = out.circuits.iter().find(|c| c.circuit_id == 3001).unwrap();
     assert_eq!(c.max_voltage, Some(345_000));
-    assert_eq!(c.voltage_pretty.as_deref(), Some("345 kV; 230 kV; 115 kV"));
+    assert_eq!(c.voltages, vec![345_000, 230_000, 115_000]);
 }
 
 #[test]
@@ -169,7 +168,7 @@ fn fine_substation_splits_busbar_at_open_breaker_into_two_buses_and_coarse_subst
             osm_id: 5000,
             name: Some("Fine Yard".to_owned()),
             max_voltage: Some(138_000),
-            voltage_pretty: Some("138 kV".to_owned()),
+            voltages: vec![138_000],
             lat: 30.65,
             lon: -97.70,
             bbox: [-97.71, 30.64, -97.69, 30.66],
@@ -183,7 +182,7 @@ fn fine_substation_splits_busbar_at_open_breaker_into_two_buses_and_coarse_subst
             osm_id: 6000,
             name: Some("Coarse Yard".to_owned()),
             max_voltage: Some(230_000),
-            voltage_pretty: Some("230 kV".to_owned()),
+            voltages: vec![230_000],
             lat: 30.70,
             lon: -97.60,
             bbox: [-97.61, 30.69, -97.59, 30.71],
@@ -248,7 +247,7 @@ fn coarse_substation_suppresses_redundant_shared_node_bypass_edge() {
         osm_id: 7000,
         name: Some("Hub Sub".to_owned()),
         max_voltage: Some(230_000),
-        voltage_pretty: Some("230 kV".to_owned()),
+        voltages: vec![230_000],
         lat: 30.65,
         lon: -97.70,
         bbox: [-97.71, 30.64, -97.69, 30.66],
@@ -296,7 +295,7 @@ fn covered_internal_way_inside_coarse_substation_is_absorbed_with_consistent_mem
         osm_id: 5179,
         name: Some("Transformer Yard".to_owned()),
         max_voltage: Some(345_000),
-        voltage_pretty: Some("345 kV; 230 kV".to_owned()),
+        voltages: vec![345_000, 230_000],
         lat: 45.66,
         lon: -122.655,
         bbox: [-122.656, 45.659, -122.655, 45.660],
@@ -374,7 +373,7 @@ fn fine_bus_and_synthetic_circuit_report_all_distinct_voltages_descending() {
         osm_id: 9001,
         name: Some("Multi-Voltage Sub".to_owned()),
         max_voltage: Some(345_000),
-        voltage_pretty: Some("345 kV; 230 kV; 115 kV".to_owned()),
+        voltages: vec![345_000, 230_000, 115_000],
         lat: 47.92,
         lon: -122.10,
         bbox: [-122.11, 47.91, -122.09, 47.93],
@@ -398,10 +397,7 @@ fn fine_bus_and_synthetic_circuit_report_all_distinct_voltages_descending() {
         .find(|c| c.kind == SolvedCircuitKind::InternalPathDetailed)
         .expect("expected 1 fine bus");
     assert_eq!(bus.max_voltage, Some(345_000));
-    assert_eq!(
-        bus.voltage_pretty.as_deref(),
-        Some("345 kV; 230 kV; 115 kV")
-    );
+    assert_eq!(bus.voltages, vec![345_000, 230_000, 115_000]);
 
     let ext = out
         .circuits
@@ -409,7 +405,7 @@ fn fine_bus_and_synthetic_circuit_report_all_distinct_voltages_descending() {
         .find(|c| c.kind == SolvedCircuitKind::SyntheticCircuit)
         .expect("expected 1 synthetic circuit");
     assert_eq!(ext.max_voltage, Some(230_000));
-    assert_eq!(ext.voltage_pretty.as_deref(), Some("230 kV; 115 kV"));
+    assert_eq!(ext.voltages, vec![230_000, 115_000]);
 }
 
 #[test]
@@ -439,7 +435,7 @@ fn emits_substation_provenance_frequency_barriers_open_synthetic_circuits_and_no
             osm_id: 7001,
             name: Some("50/60 Border".to_owned()),
             max_voltage: Some(500_000),
-            voltage_pretty: Some("500 kV".to_owned()),
+            voltages: vec![500_000],
             lat: 35.0,
             lon: 138.0,
             bbox: [137.9, 34.9, 138.1, 35.1],
@@ -453,7 +449,7 @@ fn emits_substation_provenance_frequency_barriers_open_synthetic_circuits_and_no
             osm_id: 7002,
             name: Some("Cable Transition".to_owned()),
             max_voltage: Some(500_000),
-            voltage_pretty: Some("500 kV".to_owned()),
+            voltages: vec![500_000],
             lat: 45.0,
             lon: -72.0,
             bbox: [-72.1, 44.9, -71.9, 45.1],
@@ -632,7 +628,7 @@ fn unsplit_line_entering_detailed_substation_splits_and_records_boundary_split()
         osm_id: 51799304,
         name: Some("Ross Substation".to_owned()),
         max_voltage: Some(230_000),
-        voltage_pretty: Some("230 kV".to_owned()),
+        voltages: vec![230_000],
         lat: 45.66,
         lon: -122.66,
         bbox: [-122.67, 45.65, -122.65, 45.67],
@@ -753,7 +749,7 @@ fn detailed_converter_station_does_not_emit_cartesian_polygon_dc_converter_edges
         osm_id: 8000,
         name: Some("Detailed Converter".to_owned()),
         max_voltage: Some(500_000),
-        voltage_pretty: Some("500 kV".to_owned()),
+        voltages: vec![500_000],
         lat: 45.0,
         lon: -73.0,
         bbox: [-73.1, 44.9, -72.9, 45.1],
@@ -851,7 +847,7 @@ fn coarse_substation_frequency_conflict_does_not_drop_covered_internal_ways() {
         osm_id: 7010,
         name: Some("Border Coarse Sub".to_owned()),
         max_voltage: Some(500_000),
-        voltage_pretty: Some("500 kV".to_owned()),
+        voltages: vec![500_000],
         lat: 35.0,
         lon: 138.0,
         bbox: [137.9, 34.9, 138.1, 35.1],
@@ -897,7 +893,7 @@ fn endpoint_substation_names_include_placeholder_only_for_multi_substation_circu
             osm_id: id,
             name: name.map(str::to_owned),
             max_voltage: Some(230_000),
-            voltage_pretty: Some("230 kV".to_owned()),
+            voltages: vec![230_000],
             lat: 45.0,
             lon: -122.0,
             bbox: [-122.1, 44.9, -121.9, 45.1],
@@ -973,7 +969,7 @@ fn pass5_never_attaches_neighbor_substation_internal_path_as_member() {
             osm_id: 100,
             name: Some("Statcom Yard".to_owned()),
             max_voltage: Some(138_000),
-            voltage_pretty: Some("138 kV".to_owned()),
+            voltages: vec![138_000],
             lat: 27.5687,
             lon: -99.5086,
             bbox: [-99.509, 27.568, -99.508, 27.569],
@@ -987,7 +983,7 @@ fn pass5_never_attaches_neighbor_substation_internal_path_as_member() {
             osm_id: 200,
             name: Some("VFT South Yard".to_owned()),
             max_voltage: Some(138_000),
-            voltage_pretty: Some("138 kV".to_owned()),
+            voltages: vec![138_000],
             lat: 27.5698,
             lon: -99.5095,
             bbox: [-99.510, 27.569, -99.509, 27.571],

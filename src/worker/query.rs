@@ -115,32 +115,27 @@ pub fn resolve_sql_input(sql_arg: Option<String>) -> Result<String> {
 ///    not `raw_sql`), which rejects multi-statement inputs (`;`) at the wire-protocol parser.
 /// 4. The transaction is always rolled back (never committed).
 pub async fn execute_readonly_query(pool: &PgPool, opts: &QueryOpts) -> Result<QueryResult> {
+    use sqlx::Connection;
+
     let mut conn = pool
         .acquire()
         .await
         .context("failed to acquire database connection")?;
 
-    sqlx::query("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY")
-        .persistent(false)
-        .execute(&mut *conn)
+    let mut tx = conn
+        .begin_with("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY")
         .await
         .context("failed to start READ ONLY transaction")?;
 
     let timeout_ms = opts.timeout_secs.saturating_mul(1000).to_string();
-    let setup_res = sqlx::query(
+    sqlx::query(
         "SELECT set_config('statement_timeout', $1, true), count(*) FROM pg_class WHERE false",
     )
     .bind(&timeout_ms)
     .persistent(false)
-    .execute(&mut *conn)
-    .await;
-    if let Err(err) = setup_res {
-        let _ = sqlx::query("ROLLBACK")
-            .persistent(false)
-            .execute(&mut *conn)
-            .await;
-        return Err(err).context("failed to configure READ ONLY query session");
-    }
+    .execute(&mut *tx)
+    .await
+    .context("failed to configure READ ONLY query session")?;
 
     let preview_binary = opts.format == OutputFormat::Table;
     let mut columns: Vec<String> = Vec::new();
@@ -150,7 +145,7 @@ pub async fn execute_readonly_query(pool: &PgPool, opts: &QueryOpts) -> Result<Q
     let stream_res: Result<(), sqlx::Error> = async {
         let mut stream = sqlx::query(sqlx::AssertSqlSafe(opts.sql.as_str()))
             .persistent(false)
-            .fetch(&mut *conn);
+            .fetch(&mut *tx);
         while let Some(pg_row) = stream.try_next().await? {
             if columns.is_empty() {
                 columns = pg_row
@@ -173,10 +168,7 @@ pub async fn execute_readonly_query(pool: &PgPool, opts: &QueryOpts) -> Result<Q
     }
     .await;
 
-    let _ = sqlx::query("ROLLBACK")
-        .persistent(false)
-        .execute(&mut *conn)
-        .await;
+    let _ = tx.rollback().await;
 
     stream_res.context("read-only query failed")?;
 

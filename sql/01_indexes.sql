@@ -19,7 +19,6 @@ CREATE TABLE IF NOT EXISTS power_grid_line_split (
     osm_id      bigint NOT NULL,
     part_idx    bigint NOT NULL,
     grid_id     text,
-    grid_ids    text[],
     circuit_ids text,
     circuits    text,
     geom        geometry(LineString, 3857) NOT NULL,
@@ -49,8 +48,8 @@ CREATE TABLE IF NOT EXISTS power_solved_circuit (
     substation_osm_id   bigint,
     bus_index           integer,
     bus_count           integer,
+    voltages            integer[],
     max_voltage         integer,
-    voltage_pretty      text,
     frequency           text,
     is_dc               boolean NOT NULL DEFAULT false,
     length_km           double precision NOT NULL DEFAULT 0.0,
@@ -190,8 +189,24 @@ CREATE INDEX IF NOT EXISTS power_polygon_plant_idx
     ON power_polygon USING gist (geom)
     WHERE kind = 'plant' AND NOT disused AND NOT construction;
 
+-- Expression btree indexes for osm2pgsql `type = 'any'` tables (`osm_type char(1)`).
+-- osm2pgsql's multi-row replication `DELETE ... USING (VALUES ('W', ...), ...)` types
+-- the literal column as `text` (`(osm_type)::text = column1`), which cannot match the
+-- leading `bpchar` column of osm2pgsql's `(osm_type, osm_id)` index and degrades into
+-- a multi-descent B-tree skip scan. Indexing `((osm_type::text), osm_id)` puts both
+-- predicates into `Index Cond` with zero false heap fetches.
+CREATE INDEX IF NOT EXISTS power_point_osm_type_text_id_idx
+    ON power_point ((osm_type::text), osm_id);
+
+CREATE INDEX IF NOT EXISTS power_polygon_osm_type_text_id_idx
+    ON power_polygon ((osm_type::text), osm_id);
+
 CREATE INDEX IF NOT EXISTS power_circuit_osm_id_idx
     ON power_circuit (osm_id);
 
 CREATE INDEX IF NOT EXISTS power_circuit_way_ids_idx
     ON power_circuit USING gin (way_ids);
+
+CREATE INDEX IF NOT EXISTS power_circuit_rel_members_idx
+    ON power_circuit USING gin (members jsonb_path_ops)
+    WHERE members @> '[{"type": "r"}]'::jsonb;

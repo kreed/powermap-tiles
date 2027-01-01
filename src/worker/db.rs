@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migrate, Migrator};
+use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use tracing::{info, warn};
@@ -45,6 +46,80 @@ pub async fn ensure_postgis(pool: &PgPool) -> Result<()> {
         .await
         .context("failed to ensure postgis extension")?;
     Ok(())
+}
+
+/// Session-level PostgreSQL advisory lock guard tying the lock lifetime to an
+/// acquired pooled connection.
+pub struct SessionAdvisoryLock {
+    conn: PoolConnection<sqlx::Postgres>,
+    key: i64,
+    label: &'static str,
+}
+
+impl SessionAdvisoryLock {
+    /// Attempt a non-blocking acquire via `pg_try_advisory_lock`.
+    pub async fn try_acquire(pool: &PgPool, key: i64, label: &'static str) -> Result<Option<Self>> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .with_context(|| format!("acquiring connection for {label} advisory lock"))?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *conn)
+            .await
+            .with_context(|| format!("acquiring {label} advisory lock"))?;
+        if locked {
+            Ok(Some(Self { conn, key, label }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Blocking acquire via fast-path `pg_try_advisory_lock` followed by `pg_advisory_lock`.
+    pub async fn acquire(pool: &PgPool, key: i64, label: &'static str) -> Result<Self> {
+        let mut conn = pool
+            .acquire()
+            .await
+            .with_context(|| format!("acquiring connection for {label} advisory lock"))?;
+        let immediate: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *conn)
+            .await
+            .with_context(|| format!("trying {label} advisory lock"))?;
+        if !immediate {
+            info!(
+                lock = label,
+                "waiting for active run to release advisory lock"
+            );
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(key)
+                .execute(&mut *conn)
+                .await
+                .with_context(|| format!("waiting for {label} advisory lock"))?;
+        }
+        Ok(Self { conn, key, label })
+    }
+
+    pub fn conn_mut(&mut self) -> &mut PoolConnection<sqlx::Postgres> {
+        &mut self.conn
+    }
+
+    /// Release the advisory lock explicitly, closing the connection if unlock
+    /// fails so PostgreSQL releases it server-side.
+    pub async fn release(mut self) {
+        if let Err(err) = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(self.key)
+            .execute(&mut *self.conn)
+            .await
+        {
+            warn!(
+                %err,
+                lock = self.label,
+                "failed to release advisory lock; closing connection"
+            );
+            let _ = self.conn.close().await;
+        }
+    }
 }
 
 pub async fn is_import_completed(pool: &PgPool) -> Result<bool> {
@@ -89,6 +164,61 @@ pub async fn apply_migrations(pool: &PgPool) -> Result<()> {
         elapsed_ms = start.elapsed().as_millis(),
         count = MIGRATOR.migrations.len(),
         "database migrations up to date"
+    );
+    Ok(())
+}
+
+/// Stamp `_sqlx_migrations` at the current compiled `MIGRATOR` head for freshly
+/// bootstrapped databases (whose live and history schemas are already built from
+/// `flex/power.lua` and `sql/`) and verify via `MIGRATOR.run`.
+pub async fn stamp_migrations_at_head(pool: &PgPool) -> Result<()> {
+    ensure_postgis(pool).await?;
+    crate::meta::ensure_table(pool).await?;
+
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("acquiring connection for migration stamping")?;
+    conn.lock()
+        .await
+        .context("locking database for migration stamping")?;
+
+    let stamp_res: Result<()> = async {
+        conn.ensure_migrations_table("_sqlx_migrations")
+            .await
+            .context("ensuring _sqlx_migrations table")?;
+        for m in MIGRATOR.migrations.iter() {
+            if m.migration_type.is_down_migration() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+                 VALUES ($1, $2, true, $3, 0)
+                 ON CONFLICT (version) DO NOTHING",
+            )
+            .bind(m.version)
+            .bind(&*m.description)
+            .bind(&*m.checksum)
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("stamping migration version {}", m.version))?;
+        }
+        Ok(())
+    }
+    .await;
+
+    let unlock_res = conn.unlock().await;
+    drop(conn);
+    stamp_res?;
+    unlock_res.context("unlocking database after migration stamping")?;
+
+    MIGRATOR
+        .run(pool)
+        .await
+        .context("verifying stamped sqlx migrations")?;
+    info!(
+        count = MIGRATOR.migrations.len(),
+        "stamped database migrations at current head"
     );
     Ok(())
 }
@@ -196,58 +326,6 @@ mod tests {
         );
     }
 
-    /// Count top-level SQL statements while ignoring semicolons inside single-quoted
-    /// string literals and `--` line comments.
-    fn count_sql_statements(sql: &str) -> usize {
-        let bytes = sql.as_bytes();
-        let mut i = 0;
-        let mut in_single_quote = false;
-        let mut has_token = false;
-        let mut stmts = 0;
-
-        while i < bytes.len() {
-            if in_single_quote {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_single_quote = false;
-                }
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                in_single_quote = true;
-                has_token = true;
-                i += 1;
-                continue;
-            }
-            if bytes[i] == b';' {
-                if has_token {
-                    stmts += 1;
-                    has_token = false;
-                }
-                i += 1;
-                continue;
-            }
-            if !bytes[i].is_ascii_whitespace() {
-                has_token = true;
-            }
-            i += 1;
-        }
-        if has_token {
-            stmts += 1;
-        }
-        stmts
-    }
-
     #[test]
     fn embedded_migrations_are_ordered_and_concurrent_safe() {
         assert!(!MIGRATOR.migrations.is_empty());
@@ -264,7 +342,7 @@ mod tests {
                     "migration {} uses CONCURRENTLY and must start with `-- no-transaction`",
                     m.version
                 );
-                let stmt_count = count_sql_statements(sql);
+                let stmt_count = super::super::reconcile::split_sql_statements(sql).len();
                 assert_eq!(
                     stmt_count, 1,
                     "migration {} uses CONCURRENTLY and must contain a single SQL statement (Postgres wraps multi-statement simple queries in an implicit transaction)",

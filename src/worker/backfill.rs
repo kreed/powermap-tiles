@@ -143,23 +143,54 @@ pub fn normalize_overpass_query(
     ))
 }
 
-fn build_osmium_tag_filters(tags: &[String], exact_tags: bool) -> Result<Vec<String>> {
-    let mut filters = Vec::new();
+/// Build `osmium tags-filter` arguments matching [`build_overpass_query_from_tags`].
+///
+/// When lifecycle expansion is active (`power=<v>` without `exact_tags`), Stage 1
+/// scopes the input down to matching `power` tags plus `nwr/power={construction,disused}`,
+/// and an optional Stage 2 narrows those lifecycle objects to `construction=<v>` /
+/// `disused=<v>` so non-power `highway=construction` / `railway=disused` elements are
+/// never pulled into backfill.
+fn build_osmium_tag_filter_stages(
+    tags: &[String],
+    exact_tags: bool,
+) -> Result<(Vec<String>, Option<Vec<String>>)> {
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    let mut has_lifecycle_power = false;
+
     for raw in tags {
         match parse_tag_expr(raw)? {
             (k, Some(v)) => {
-                filters.push(format!("nwr/{k}={v}"));
+                let expr = format!("nwr/{k}={v}");
+                pre.push(expr.clone());
+                post.push(expr);
                 if !exact_tags && k == "power" {
-                    filters.push(format!("nwr/construction:power={v}"));
-                    filters.push(format!("nwr/disused:power={v}"));
-                    filters.push(format!("nwr/construction={v}"));
-                    filters.push(format!("nwr/disused={v}"));
+                    has_lifecycle_power = true;
+                    let cp = format!("nwr/construction:power={v}");
+                    let dp = format!("nwr/disused:power={v}");
+                    pre.push(cp.clone());
+                    pre.push(dp.clone());
+                    post.push(cp);
+                    post.push(dp);
+                    post.push(format!("nwr/construction={v}"));
+                    post.push(format!("nwr/disused={v}"));
                 }
             }
-            (k, None) => filters.push(format!("nwr/{k}")),
+            (k, None) => {
+                let expr = format!("nwr/{k}");
+                pre.push(expr.clone());
+                post.push(expr);
+            }
         }
     }
-    Ok(filters)
+
+    if has_lifecycle_power {
+        pre.push("nwr/power=construction".to_owned());
+        pre.push("nwr/power=disused".to_owned());
+        Ok((pre, Some(post)))
+    } else {
+        Ok((pre, None))
+    }
 }
 
 fn is_osc_filename(path: &Path) -> bool {
@@ -299,7 +330,12 @@ async fn fetch_overpass_xml(overpass_url: &str, query: &str, timeout_secs: u32) 
     String::from_utf8(output.stdout).context("Overpass API returned non-UTF-8 response")
 }
 
-async fn read_local_osm_xml(file: &Path, tags: &[String], exact_tags: bool) -> Result<String> {
+async fn read_local_osm_xml(
+    file: &Path,
+    tags: &[String],
+    exact_tags: bool,
+    work_dir: &Path,
+) -> Result<String> {
     let is_plain_xml = file.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
         let l = n.to_ascii_lowercase();
         l.ends_with(".osm") || l.ends_with(".xml")
@@ -316,11 +352,69 @@ async fn read_local_osm_xml(file: &Path, tags: &[String], exact_tags: bool) -> R
         cmd.args(["cat", "--no-progress", "-f", "osm", "-o", "-"])
             .arg(file);
     } else {
-        let filters = build_osmium_tag_filters(tags, exact_tags)?;
-        info!(file = %file.display(), ?filters, "filtering local OSM file via osmium tags-filter");
+        let (pre_filters, post_filters) = build_osmium_tag_filter_stages(tags, exact_tags)?;
+        if let Some(post_filters) = post_filters {
+            info!(
+                file = %file.display(),
+                ?pre_filters,
+                ?post_filters,
+                "filtering local OSM file via two-stage osmium tags-filter"
+            );
+            tokio::fs::create_dir_all(work_dir).await?;
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let stage1_pbf = work_dir.join(format!(
+                "backfill-stage1-{}-{nonce}.osm.pbf",
+                std::process::id()
+            ));
+            let out1 = Command::new("osmium")
+                .args([
+                    "tags-filter",
+                    "--no-progress",
+                    "--overwrite",
+                    "-f",
+                    "pbf",
+                    "-o",
+                ])
+                .arg(&stage1_pbf)
+                .arg(file)
+                .args(&pre_filters)
+                .output()
+                .await
+                .context("failed to spawn stage-1 osmium")?;
+            if !out1.status.success() {
+                let _ = tokio::fs::remove_file(&stage1_pbf).await;
+                bail!(
+                    "osmium stage-1 failed on {} with {}: {}",
+                    file.display(),
+                    out1.status,
+                    String::from_utf8_lossy(&out1.stderr).trim()
+                );
+            }
+            let out2 = Command::new("osmium")
+                .args(["tags-filter", "--no-progress", "-f", "osm", "-o", "-"])
+                .arg(&stage1_pbf)
+                .args(&post_filters)
+                .output()
+                .await;
+            let _ = tokio::fs::remove_file(&stage1_pbf).await;
+            let out2 = out2.context("failed to spawn stage-2 osmium")?;
+            if !out2.status.success() {
+                bail!(
+                    "osmium stage-2 failed on {} with {}: {}",
+                    file.display(),
+                    out2.status,
+                    String::from_utf8_lossy(&out2.stderr).trim()
+                );
+            }
+            return String::from_utf8(out2.stdout).context("osmium produced non-UTF-8 XML");
+        }
+        info!(file = %file.display(), ?pre_filters, "filtering local OSM file via osmium tags-filter");
         cmd.args(["tags-filter", "--no-progress", "-f", "osm", "-o", "-"])
             .arg(file)
-            .args(&filters);
+            .args(&pre_filters);
     }
     let output = cmd.output().await.context("failed to spawn osmium")?;
     if !output.status.success() {
@@ -357,7 +451,7 @@ pub async fn run_backfill(pool: Option<&PgPool>, opts: &BackfillOpts) -> Result<
         (file.clone(), true, OscSummary::default())
     } else {
         let xml = if let Some(file) = &opts.file {
-            read_local_osm_xml(file, &opts.tags, opts.exact_tags).await?
+            read_local_osm_xml(file, &opts.tags, opts.exact_tags, &opts.work_dir).await?
         } else {
             let query = match &opts.overpass {
                 Some(raw) => {
@@ -547,5 +641,29 @@ mod tests {
             err.to_string()
                 .contains("Overpass API returned error remark")
         );
+    }
+
+    #[test]
+    fn osmium_tag_filter_stages_scope_lifecycle_tags_to_power() {
+        let (pre, post) = build_osmium_tag_filter_stages(
+            &["power=switchgear".into(), "compensator".into()],
+            false,
+        )
+        .unwrap();
+        assert!(pre.contains(&"nwr/power=switchgear".to_owned()));
+        assert!(pre.contains(&"nwr/construction:power=switchgear".to_owned()));
+        assert!(pre.contains(&"nwr/power=construction".to_owned()));
+        assert!(pre.contains(&"nwr/power=disused".to_owned()));
+        assert!(!pre.contains(&"nwr/construction=switchgear".to_owned()));
+        assert!(!pre.contains(&"nwr/disused=switchgear".to_owned()));
+
+        let post = post.expect("lifecycle power tags should use stage-2 filter");
+        assert!(post.contains(&"nwr/construction=switchgear".to_owned()));
+        assert!(post.contains(&"nwr/disused=switchgear".to_owned()));
+
+        let (exact_pre, exact_post) =
+            build_osmium_tag_filter_stages(&["power=switchgear".into()], true).unwrap();
+        assert_eq!(exact_pre, vec!["nwr/power=switchgear"]);
+        assert!(exact_post.is_none());
     }
 }

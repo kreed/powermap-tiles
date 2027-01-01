@@ -91,6 +91,7 @@ const LINE_VISUAL_CHANGED_EXPR: &str = "(
     OR h.is_dc IS DISTINCT FROM l.is_dc
     OR h.construction IS DISTINCT FROM l.construction
     OR h.disused IS DISTINCT FROM l.disused
+    OR h.normally_open IS DISTINCT FROM l.normally_open
     OR h.circuits IS DISTINCT FROM l.circuits
     OR h.cables IS DISTINCT FROM l.cables
     OR NOT (
@@ -116,9 +117,17 @@ const POINT_VISUAL_CHANGED_EXPR: &str = "(
     OR h.construction IS DISTINCT FROM l.construction
     OR h.disused IS DISTINCT FROM l.disused
     OR (
+        l.kind IN ('tower', 'pole', 'portal', 'switch', 'insulator', 'transformer', 'compensator', 'converter', 'connection', 'tap')
+        AND (
+            h.normally_open IS DISTINCT FROM l.normally_open
+            OR h.jumper IS DISTINCT FROM l.jumper
+            OR h.line_management IS DISTINCT FROM l.line_management
+        )
+    )
+    OR (
         l.kind NOT IN ('tower', 'pole', 'portal', 'switch', 'insulator', 'transformer', 'compensator', 'converter', 'connection', 'tap')
         AND (
-            h.max_voltage IS DISTINCT FROM l.max_voltage
+            h.voltages IS DISTINCT FROM l.voltages
             OR h.is_dc IS DISTINCT FROM l.is_dc
         )
     )
@@ -251,8 +260,8 @@ const LINE_SYNC_SPEC: SyncTableSpec = SyncTableSpec {
     live_table: "power_line",
     history_table: "power_line_history",
     has_osm_type: false,
-    data_cols: "kind, line_subtype, location, layer, construction, disused, \
-                voltages, max_voltage, voltage_pretty, frequency, is_dc, cables, circuits, \
+    data_cols: "kind, line_subtype, location, layer, construction, disused, normally_open, \
+                voltages, max_voltage, frequency, is_dc, cables, circuits, \
                 name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, geom",
     visual_changed_expr: LINE_VISUAL_CHANGED_EXPR,
     lowzoom_eligible: Some(line_lowzoom_eligible),
@@ -272,8 +281,8 @@ const POINT_SYNC_SPEC: SyncTableSpec = SyncTableSpec {
     history_table: "power_point_history",
     has_osm_type: true,
     data_cols: "kind, substation, compensator, switch, transformer, rating, \
-                location, construction, disused, max_voltage, voltage_pretty, frequency, is_dc, \
-                fuel, capacity, capacity_pretty, \
+                location, construction, disused, normally_open, jumper, line_management, \
+                voltages, max_voltage, frequency, is_dc, fuel, capacity, \
                 name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, geom",
     visual_changed_expr: POINT_VISUAL_CHANGED_EXPR,
     lowzoom_eligible: Some(point_lowzoom_eligible),
@@ -879,11 +888,12 @@ mod tests {
     fn sync_specs_cover_all_metadata_columns_in_reconcile_expr() {
         let line_expr = LINE_SYNC_SPEC.any_col_changed_expr();
         for col in [
+            "normally_open",
             "refs",
             "wikidata",
             "wikipedia",
             "website",
-            "voltage_pretty",
+            "voltages",
             "geom",
         ] {
             assert!(line_expr.contains(&format!("h.{col} IS DISTINCT FROM l.{col}")));
@@ -894,6 +904,10 @@ mod tests {
             "switch",
             "transformer",
             "rating",
+            "normally_open",
+            "jumper",
+            "line_management",
+            "voltages",
             "refs",
             "website",
             "geom",

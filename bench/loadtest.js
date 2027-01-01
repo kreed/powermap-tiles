@@ -3,6 +3,7 @@ import { check } from "k6";
 import { Trend } from "k6/metrics";
 
 const BASE_URL = (__ENV.BASE_URL || "http://localhost:3000").replace(/\/$/, "");
+const SOURCE = __ENV.SOURCE || "power";
 const CORPUS_FILE = __ENV.CORPUS || "./tiles.json";
 const corpus = JSON.parse(open(CORPUS_FILE));
 
@@ -31,6 +32,7 @@ export const options = {
   vus: Number(__ENV.VUS || 4),
   duration: __ENV.DURATION || "20s",
   thresholds: {
+    checks: ["rate==1"],
     http_req_failed: ["rate==0"],
     tile_latency_z0_z5: ["p(95)<250"],
     tile_latency_z6_z9: ["p(95)<250"],
@@ -45,7 +47,7 @@ export const options = {
 
 export default function () {
   const tile = ALL_TILES[Math.floor(Math.random() * ALL_TILES.length)];
-  const url = `${BASE_URL}/power/${tile.z}/${tile.x}/${tile.y}`;
+  const url = `${BASE_URL}/${SOURCE}/${tile.z}/${tile.x}/${tile.y}`;
   const res = http.get(url, {
     headers: { "Accept-Encoding": "gzip" },
     responseType: "binary",

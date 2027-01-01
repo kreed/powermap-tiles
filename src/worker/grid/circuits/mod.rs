@@ -85,30 +85,13 @@ pub(super) fn alloc_synthetic_id(
     id
 }
 
-pub fn format_voltage_pretty(volts: i32) -> String {
-    if volts >= 1_000 {
-        let kv = f64::from(volts) / 1_000.0;
-        let formatted = format!("{kv:.1}");
-        let trimmed = formatted.strip_suffix(".0").unwrap_or(&formatted);
-        format!("{trimmed} kV")
-    } else {
-        format!("{volts} V")
-    }
-}
-
-pub fn format_voltages_pretty(voltages: impl IntoIterator<Item = i32>) -> Option<String> {
+pub(super) fn collect_distinct_voltages(
+    voltages: impl IntoIterator<Item = i32>,
+) -> (Option<i32>, Vec<i32>) {
     let mut vals: Vec<i32> = voltages.into_iter().filter(|&v| v > 0).collect();
-    if vals.is_empty() {
-        return None;
-    }
     vals.sort_unstable_by(|a, b| b.cmp(a));
     vals.dedup();
-    Some(
-        vals.into_iter()
-            .map(format_voltage_pretty)
-            .collect::<Vec<_>>()
-            .join("; "),
-    )
+    (vals.first().copied(), vals)
 }
 
 pub(super) fn push_line_voltages(dst: &mut Vec<i32>, line: &LineInput) {

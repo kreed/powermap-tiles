@@ -8,7 +8,7 @@ description = "Bootstrap, minutely OSM replication, synchronous grid solver, and
 e2e = []
 
 [[bin]]
-name = "powermap"
+name = "powermap-worker"
 path = "src/main.rs"
 
 [dependencies]

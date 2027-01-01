@@ -76,14 +76,14 @@ pub async fn load_into_postgis(
 
     let lines_loaded = copy_tsv(
         &pool,
-        "COPY power_line_history_next (osm_id, kind, line_subtype, location, layer, construction, disused, voltages, max_voltage, voltage_pretty, frequency, is_dc, cables, circuits, name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, vf, vt, geom) FROM STDIN",
+        "COPY power_line_history_next (osm_id, kind, line_subtype, location, layer, construction, disused, normally_open, voltages, max_voltage, frequency, is_dc, cables, circuits, name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, vf, vt, geom) FROM STDIN",
         &tsv_dir.join(LINES_TSV_NAME),
     )
     .await?;
 
     let points_loaded = copy_tsv(
         &pool,
-        "COPY power_point_history_next (osm_type, osm_id, kind, substation, compensator, switch, transformer, rating, location, construction, disused, max_voltage, voltage_pretty, frequency, is_dc, fuel, capacity, capacity_pretty, name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, vf, vt, geom) FROM STDIN",
+        "COPY power_point_history_next (osm_type, osm_id, kind, substation, compensator, switch, transformer, rating, location, construction, disused, normally_open, jumper, line_management, voltages, max_voltage, frequency, is_dc, fuel, capacity, name, ref, refs, operator, operator_wikidata, start_date, wikidata, wikipedia, website, vf, vt, geom) FROM STDIN",
         &tsv_dir.join(POINTS_TSV_NAME),
     )
     .await?;
@@ -98,6 +98,7 @@ pub async fn load_into_postgis(
     apply_sql_file(&pool, &history_sql_dir.join("02_postload.sql")).await?;
     apply_sql_file(&pool, &history_sql_dir.join("03_swap.sql")).await?;
     apply_sql_file(&pool, &sql_dir.join("04_history_tile_function.sql")).await?;
+    crate::worker::reconcile::record_history_declarative_fingerprints(&pool, sql_dir).await?;
 
     pool.close().await;
     Ok(LoadStats {

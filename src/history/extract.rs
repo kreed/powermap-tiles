@@ -10,7 +10,7 @@ use tracing::info;
 
 use super::dedup::{CandidateVer, Geom, MAX_VT_TS, VisualFeature, build_intervals};
 use super::pg_copy::{CopyWriters, EmitCounts, LINES_TSV_NAME, POINTS_TSV_NAME, POLYGONS_TSV_NAME};
-use super::power::{ParsedPower, PowerKind, parse_power_tags};
+use super::power::{ParsedPower, PowerKind, parse_node_power_tags, parse_power_tags};
 use super::store::{CoordHistoryStore, CoordVer, WayRingHistoryStore};
 
 /// Window for coalescing rapid node-move bursts (e.g. modified nodes uploaded
@@ -583,7 +583,7 @@ impl<WL: Write, WP: Write, WG: Write> Extractor<WL, WP, WG> {
                     Some(i) => (millis_to_u32(Some(i.milli_timestamp())), i.visible()),
                     None => (0, true),
                 };
-                let power = visible.then(|| parse_power_tags(n.tags())).flatten();
+                let power = visible.then(|| parse_node_power_tags(n.tags())).flatten();
                 self.push_node(
                     n.id(),
                     RawNodeVer {
@@ -599,7 +599,7 @@ impl<WL: Write, WP: Write, WG: Write> Extractor<WL, WP, WG> {
                 let info = n.info();
                 let ts = millis_to_u32(info.milli_timestamp());
                 let visible = info.visible();
-                let power = visible.then(|| parse_power_tags(n.tags())).flatten();
+                let power = visible.then(|| parse_node_power_tags(n.tags())).flatten();
                 self.push_node(
                     n.id(),
                     RawNodeVer {
