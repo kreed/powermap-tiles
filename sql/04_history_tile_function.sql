@@ -415,7 +415,9 @@ BEGIN
             p
         FROM power_polygon_history poly
         LEFT JOIN power_point_history p
-            ON p.kind IN ('substation', 'plant', 'generator', 'switchgear')
+            -- Match the partial area_join_idx predicate even for empty tiles.
+            ON p.osm_type IN ('W', 'R')
+           AND p.kind IN ('substation', 'plant', 'generator', 'switchgear')
            AND p.osm_type = poly.osm_type
            AND p.osm_id = poly.osm_id
            AND p.vf = poly.vf
