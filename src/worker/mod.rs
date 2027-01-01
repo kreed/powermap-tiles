@@ -36,7 +36,7 @@ pub struct Cli {
 #[derive(Args, Debug)]
 pub struct CliArgs {
     /// PostgreSQL connection URI (required for all commands except `history extract` and `ctl backfill --dry-run`)
-    #[arg(long, global = true, env = "DATABASE_URL")]
+    #[arg(long, global = true, env = "DATABASE_URL", hide_env_values = true)]
     pub database_url: Option<String>,
 
     /// Path to osm2pgsql Flex Lua script
