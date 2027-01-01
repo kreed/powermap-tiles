@@ -1174,8 +1174,8 @@ mod tests {
             ]
         );
 
-        // 20 live indexes from 01_indexes.sql + 9 history table indexes from history/02_postload.sql
-        assert_eq!(specs.indexes.len(), 29);
+        // 22 live indexes from 01_indexes.sql + 9 history table indexes from history/02_postload.sql
+        assert_eq!(specs.indexes.len(), 31);
         assert_eq!(
             specs
                 .indexes
